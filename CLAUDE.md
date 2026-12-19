@@ -47,3 +47,17 @@ repo for reference. When you port logic, keep the attribution comment at the top
 of the file and list the file in `NOTICE` with the OpenAlgo commit used.
 Useful paths: `broker/nuvama`, `broker/dhan`, `broker/dhan_sandbox`,
 `broker/zerodha`, `services/history_service.py`, `restx_api/`.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for `ganesh31/prism` (use the `gh` CLI); `docs/TICKETS.md` remains the MVP roadmap. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels are used as-is (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
