@@ -15,6 +15,8 @@
 
 **Build order:** P-01, then P-34, then P-02, P-03 and P-04 in any order, then P-05.
 
+**GitHub issues:** P-01 #2, P-34 #3, P-02 #4, P-03 #5, P-04 #6, P-05 #7.
+
 **M1 is done when:**
 
 1. CI passes on Linux, macOS and Windows: fmt, clippy, tests and the desktop build.
