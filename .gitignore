@@ -1,0 +1,5 @@
+/target
+/apps/desktop/target
+config.toml
+.env
+*.db

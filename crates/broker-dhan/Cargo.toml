@@ -1,0 +1,18 @@
+[package]
+name = "td-broker-dhan"
+description = "Dhan (DhanHQ v2) adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+td-core.workspace = true
+td-broker.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "prism"
+description = "GPUI desktop client for prism-engine"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+# GPUI Kit pins the matching GPUI release; GPUI API changes only arrive in
+# Kit minor releases, so a caret on 1.x is safe. Commit Cargo.lock.
+gpui-kit = { version = "1", features = ["decimal"] }
+td-core = { path = "../../crates/core" }

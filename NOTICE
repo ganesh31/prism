@@ -1,0 +1,16 @@
+prism
+Copyright (C) 2026 prism contributors
+Licensed under the GNU Affero General Public License v3.0 only (see LICENSE).
+
+This project adapts broker field mappings and API conventions from:
+
+  OpenAlgo — https://github.com/marketcalls/openalgo
+  Copyright (C) Rajandran R / marketcalls and contributors
+  Licensed under the GNU Affero General Public License v3.0
+
+  Used in: crates/broker-dhan (from broker/dhan), crates/broker-kite
+  (from broker/zerodha), and the /api/v1 request shapes in crates/engine.
+  Reference commit: 166c16a
+
+Third-party libraries keep their own licenses, including GPUI and GPUI Kit
+(Apache-2.0).

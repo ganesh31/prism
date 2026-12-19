@@ -1,0 +1,186 @@
+//! prism-engine: holds the broker session and exposes a small
+//! OpenAlgo-style REST API (`/api/v1/...`) that the desktop app, scripts
+//! and TradingView-style webhooks call.
+//!
+//! Broker orders must originate from the VPS's whitelisted static IP, so
+//! this binary — not the desktop app — is what talks to Dhan or Kite.
+
+mod config;
+
+use anyhow::Context;
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+use td_core::*;
+use td_oms::{Oms, OmsError};
+
+struct AppState {
+    oms: Oms,
+    api_key: String,
+}
+
+type Shared = Arc<AppState>;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?),
+        )
+        .init();
+
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "config.toml".into());
+    let cfg = config::load(&path).with_context(|| format!("reading {path}"))?;
+    let broker = cfg.build_broker()?;
+    tracing::info!(broker = broker.id(), "broker ready");
+
+    let state = Arc::new(AppState {
+        oms: Oms::new(broker, cfg.risk.clone()),
+        api_key: config::secret("TD_API_KEY")?,
+    });
+
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/api/v1/placeorder", post(place_order))
+        .route("/api/v1/orderbook", get(order_book))
+        .route("/api/v1/positionbook", get(position_book))
+        .route("/api/v1/killswitch", post(kill_switch))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&cfg.server.bind).await?;
+    tracing::info!("listening on {}", cfg.server.bind);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            tokio::signal::ctrl_c().await.ok();
+        })
+        .await?;
+    Ok(())
+}
+
+fn authorized(state: &AppState, headers: &HeaderMap, body_key: Option<&str>) -> bool {
+    let header_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    header_key.or(body_key) == Some(state.api_key.as_str())
+}
+
+fn error(code: StatusCode, msg: impl ToString) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        code,
+        Json(json!({ "status": "error", "message": msg.to_string() })),
+    )
+}
+
+/// Request body in OpenAlgo's `/api/v1/placeorder` shape, so existing
+/// webhook templates work unchanged.
+#[derive(Deserialize)]
+struct PlaceOrderBody {
+    apikey: Option<String>,
+    #[serde(default)]
+    strategy: Option<String>,
+    symbol: String,
+    exchange: Exchange,
+    action: Side,
+    pricetype: OrderType,
+    product: Product,
+    #[serde(with = "rust_decimal::serde::str")]
+    quantity: rust_decimal::Decimal,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    price: Option<rust_decimal::Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    trigger_price: Option<rust_decimal::Decimal>,
+}
+
+async fn place_order(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(b): Json<PlaceOrderBody>,
+) -> impl IntoResponse {
+    if !authorized(&st, &headers, b.apikey.as_deref()) {
+        return error(StatusCode::UNAUTHORIZED, "invalid api key");
+    }
+    let Ok(quantity) = u32::try_from(b.quantity.trunc().mantissa()) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "quantity must be a positive whole number",
+        );
+    };
+    let zero_to_none = |p: Option<rust_decimal::Decimal>| p.filter(|v| !v.is_zero());
+    let req = OrderRequest {
+        instrument: InstrumentKey::new(b.exchange, b.symbol),
+        side: b.action,
+        quantity,
+        order_type: b.pricetype,
+        product: b.product,
+        price: zero_to_none(b.price),
+        trigger_price: zero_to_none(b.trigger_price),
+        validity: Validity::Day,
+        tag: b.strategy,
+    };
+    match st.oms.submit(&req, None).await {
+        Ok(id) => (
+            StatusCode::OK,
+            Json(json!({ "status": "success", "orderid": id.0 })),
+        ),
+        Err(OmsError::Halted) => error(StatusCode::SERVICE_UNAVAILABLE, OmsError::Halted),
+        Err(e @ OmsError::Risk(_)) => error(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn order_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
+    if !authorized(&st, &headers, None) {
+        return error(StatusCode::UNAUTHORIZED, "invalid api key");
+    }
+    match st.oms.broker().orders().await {
+        Ok(orders) => (
+            StatusCode::OK,
+            Json(json!({ "status": "success", "data": orders })),
+        ),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
+    if !authorized(&st, &headers, None) {
+        return error(StatusCode::UNAUTHORIZED, "invalid api key");
+    }
+    match st.oms.broker().positions().await {
+        Ok(p) => (
+            StatusCode::OK,
+            Json(json!({ "status": "success", "data": p })),
+        ),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct KillBody {
+    halt: bool,
+}
+
+async fn kill_switch(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(b): Json<KillBody>,
+) -> impl IntoResponse {
+    if !authorized(&st, &headers, None) {
+        return error(StatusCode::UNAUTHORIZED, "invalid api key");
+    }
+    if b.halt {
+        st.oms.halt()
+    } else {
+        st.oms.resume()
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "success", "halted": st.oms.is_halted() })),
+    )
+}

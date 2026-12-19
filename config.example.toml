@@ -1,0 +1,21 @@
+# Copy to config.toml. Secrets go in environment variables, never here:
+#   TD_API_KEY           key the desktop app and webhooks send as x-api-key
+#   DHAN_CLIENT_ID, DHAN_ACCESS_TOKEN
+#   KITE_API_KEY, KITE_ACCESS_TOKEN
+
+[server]
+# Keep this on localhost and reach it over an SSH tunnel or WireGuard.
+bind = "127.0.0.1:5005"
+
+[broker]
+# paper | dhan_sandbox | dhan | kite
+execution = "paper"
+
+[risk]
+max_quantity = 5000
+max_order_value = "200000"
+require_price_for_market = true
+
+[dhan.symbols]
+# Until the scrip-master loader lands, map symbols to Dhan security ids here.
+"NSE:INFY" = "1594"
