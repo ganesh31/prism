@@ -6,12 +6,24 @@
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-01 | Rename crates to `prism-*`, update README and NOTICE | Overview | — | To do |
-| P-02 | Broker plugin model: capability flags, `HistorySource` trait, `modify_order`, `OrderUpdate` stream, client order ids | Broker plugins and picker; Orders | P-01 | To do |
-| P-03 | SQLite storage with migrations: instruments, candles, orders, fills, watchlists, settings; candles behind a CandleStore trait | Symbol master; Nuvama data | P-01 | To do |
-| P-04 | OS keychain secrets module and local API key | Broker login and secrets | P-01 | To do |
-| P-05 | Broker picker: data and order slots, switch without restart, paper as an order broker | Broker plugins and picker | P-02 | To do |
-| P-34 | CI: fmt, clippy, tests, build on Windows, macOS, Linux | Testing and release | P-01 | To do |
+| P-01 | Rename packages to `prism-*` (directories keep short names; app becomes `prism-desktop`, binary `prism`); remove the Kite crate, the live Dhan URL and `config.toml`; update README, NOTICE and the repository URL | Overview; Decision log | — | To do |
+| P-02 | Broker plugin model: `BrokerPlugin` descriptor, capabilities, session status, registry, `HistorySource` trait, `modify_order`, `OrderUpdate` stream, engine-owned client order ids with duplicate check | Broker plugins and picker; Orders | P-01 | To do |
+| P-03 | `prism-store` crate: SQLite with migrations, `candles` behind a CandleStore trait, `settings`; OS data directory and `--port`/`--data-dir` flags. Other tables arrive with P-06, P-13 and P-24 | Storage and settings | P-01 | To do |
+| P-04 | `SecretStore` (keychain and in-memory), local API key, `prism-engine secrets` subcommand, redaction; refuse to start without a keychain | Broker login and secrets | P-01 | To do |
+| P-05 | Broker picker (engine only): data and order slots, switch without restart, paper as an order broker | Broker plugins and picker | P-02, P-03, P-04 | To do |
+| P-34 | CI: fmt, clippy, tests, build on Windows, macOS, Linux; then require the checks on `main` | Testing and release | P-01 | To do |
+
+**Build order:** P-01, then P-34, then P-02, P-03 and P-04 in any order, then P-05.
+
+**M1 is done when:**
+
+1. CI passes on Linux, macOS and Windows: fmt, clippy, tests and the desktop build.
+2. A fresh `prism-engine` run creates its API key in the keychain and the SQLite database in the OS data directory, and refuses to start when no keychain is available.
+3. With `curl` and the key, a paper order is placed and shows in the order book with an engine-made UUIDv7 id; sending the same `client_order_id` again returns the same order.
+4. `prism-engine secrets set`, `list` and `delete` work, and no secret appears in logs, files or SQLite.
+5. Picker unit tests pass: only capable brokers are offered, switching keeps old orders visible, and paper works with a fake data feed.
+
+**Known gap:** the Dhan sandbox places no real orders in M1, because its security ids come from the symbol master (P-06); until then it is tested only against recorded JSON.
 
 ## M2 · Data
 

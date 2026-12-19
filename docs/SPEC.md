@@ -24,7 +24,7 @@ Prism MVP is a desktop app for NSE equity and index F&O where you trade from the
 
 ## Decision log
 
-All MVP decisions were settled in the grill session on 19 Dec 2026; changing one means updating the matching spec below.
+All MVP decisions were settled in the grill session on 19 Dec 2026, and the M1 foundations decisions in a second session the same day; changing one means updating the matching spec below. Hard-to-reverse decisions also have an ADR in `docs/adr/`.
 
 | Area | Decision |
 | --- | --- |
@@ -53,6 +53,12 @@ All MVP decisions were settled in the grill session on 19 Dec 2026; changing one
 | Testing | Unit tests |
 | Release | GitHub Releases installers built by CI on each tag |
 | Name | Prism |
+| Dhan adapter | Sandbox URL only; the code holds no live Dhan URL and no live/sandbox switch until Phase 2 (ADR-0003) |
+| Kite | Crate removed for the MVP; it returns as `prism-broker-kite` in Phase 2 |
+| Order ids | The engine owns every order id: a UUIDv7 client order id created before the broker is called; the broker's id is stored alongside (ADR-0001) |
+| Storage library | `prism-store` crate on rusqlite with bundled SQLite and rusqlite_migration (ADR-0002) |
+| Config | No config file: settings live in SQLite; the engine takes only `--port` (default 5005) and `--data-dir` |
+| Keychain scope | The keychain is the laptop's own; a headless VPS needs another secret store in Phase 2 (ADR-0003) |
 
 ## Architecture
 
@@ -88,6 +94,13 @@ Every broker is a plugin that declares what it can do, and you pick which broker
 
 **Plugin shape:** one crate per broker (`prism-broker-<name>`) implementing `MarketData`, `HistorySource` and `ExecutionBroker` as far as it can, plus its own login flow and symbol-file loader for the symbol master.
 
+**Plugin descriptor:** each broker crate exposes a `BrokerPlugin` with an id, a display name, `capabilities()`, `session_status()` and optional constructors for its `MarketData`, `HistorySource` and `ExecutionBroker`.
+
+- `Capabilities` is a plain struct of bools: `live_data`, `history`, `orders`, `sandbox`, `order_updates`. `order_updates` means the broker pushes order updates itself; brokers without it are polled, and every broker still emits `OrderUpdate` events.
+- `SessionStatus` is `LoggedIn`, `Expired` or `NotSetUp`. Dhan sandbox is `LoggedIn` when its client id and token are in the keychain and turns `Expired` on a 401; paper is always `LoggedIn`.
+- The registry of plugins lives in `prism-broker`: paper and Dhan sandbox in M1, Nuvama from M2.
+- The picker lives in `prism-oms`: it filters brokers by capability, applies the one-broker-for-both rule, saves the choice in the `settings` table and swaps the order route without a restart. Until Nuvama lands the data slot may be empty; the feed is rebuilt on a switch once the feed bus exists.
+
 **MVP coverage**
 
 | Broker | Live data | History | Orders |
@@ -97,7 +110,7 @@ Every broker is a plugin that declares what it can do, and you pick which broker
 | Kite | Phase 2 (paid plan) | Phase 2 (paid plan) | Phase 2 |
 | Paper | — | — | MVP |
 
-**Acceptance:** unit tests check that the picker only offers capable brokers, that switching the order broker leaves old orders visible, and that paper works with the Nuvama feed.
+**Acceptance:** unit tests check that the picker only offers capable brokers, that switching the order broker leaves old orders visible, and that paper works with the Nuvama feed (a fake data plugin stands in for Nuvama until M2).
 
 ## Symbol master
 
@@ -128,6 +141,7 @@ A `prism-broker-nuvama` crate implements `MarketData` for live ticks and a `Hist
 
 - First open of a symbol fetches 60 days of 1m candles and 5 years of daily candles, paging backwards through the charts endpoint.
 - Later opens fetch only the gap since the last stored candle.
+- `HistorySource::fetch_candles(instrument, timeframe, from, to)` is one bounded request; `Timeframe` is `Minute1` or `Day1`, and `Candle` (in `prism-core`) has `Decimal` OHLC, `u64` volume and a bar-start time in UTC. Paging backwards, pacing and 429 back-off live once in the history service, not in each plugin.
 - Candles are written through the CandleStore trait into SQLite table `candles` (instrument, timeframe `1m` or `1D`, time, OHLCV), primary key on the first three; a re-fetch overwrites the same rows.
 - Pace requests to stay under the endpoint’s limits; back off on HTTP 429.
 
@@ -232,6 +246,11 @@ Orders follow one lifecycle whichever broker gets them, and the engine pushes ev
 - Add `modify_order(id, price, trigger_price, quantity)` to `ExecutionBroker`.
 - Add an order-update stream: each broker emits `OrderUpdate` events (status, filled quantity, average price, reason).
 - Every order carries a client order id, so a retried request never places a second order.
+- The engine owns the id (ADR-0001): the OMS creates a UUIDv7 `client_order_id` before calling the broker, and that is the id the API and app use. Once the broker acknowledges, the order also stores `(broker_id, broker_order_id)`.
+- `placeorder` accepts an optional `client_order_id` (an addition to the OpenAlgo body); a repeated id returns the existing order instead of placing another. The engine generates one when it is missing.
+- Adapters pass the client id to the broker where it supports one (Dhan `correlationId`); after a network error they look the order up by it before retrying.
+- `ExecutionBroker::order_updates()` returns a broadcast receiver of `OrderUpdate { client_order_id, broker_order_id, status, filled_quantity, average_price, reason, time }`.
+- The OMS keeps every order in one book keyed by client order id, whichever broker it went to; that book is what keeps old orders visible after a broker switch. It is in memory in M1 and stored in SQLite from P-13.
 
 **Paper broker**
 
@@ -244,7 +263,7 @@ Orders follow one lifecycle whichever broker gets them, and the engine pushes ev
 
 **Dhan sandbox**
 
-- Same adapter as live Dhan, pointed at the sandbox URL with sandbox credentials.
+- The adapter only knows the sandbox URL (`https://sandbox.dhan.co`) and uses sandbox credentials; no live URL exists in the code (ADR-0003). Its request mapping matches live Dhan, so Phase 2 adds a URL, not a new adapter.
 - Order updates by polling the order book every 2 s if the sandbox has no push feed.
 - Symbols map through the symbol master’s Dhan security id.
 
@@ -319,6 +338,18 @@ The app has one fixed layout in the MVP: watchlists on the left, the chart in th
 
 **Acceptance:** unit tests cover watchlist storage and the 50-symbol cap; the app starts, connects to a local engine and renders the default layout on all three OSes in CI.
 
+## Storage and settings
+
+All engine state lives in one SQLite file in the OS data directory (for example `~/.local/share/prism/prism.db`), reached through the `prism-store` crate (ADR-0002).
+
+- **Library:** rusqlite with SQLite bundled, migrations by rusqlite_migration; the engine calls it through `spawn_blocking`.
+- **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, `orders` and `fills` in P-13, `watchlists` in P-24. Each is a new migration.
+- **Encoding:** money and prices are `TEXT` holding the `Decimal` string; timestamps are `INTEGER` Unix milliseconds in UTC.
+- **Settings:** `settings(key TEXT PRIMARY KEY, value TEXT)`, one JSON row per section (`risk`, `picker`, `trading`) read into a typed struct with defaults; a missing row means defaults, and new fields need no migration.
+- **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`.
+
+**Acceptance:** unit tests run migrations on a fresh database, round-trip `Decimal` and UTC values, and read defaults for a missing settings row.
+
 ## Broker login and secrets
 
 You log in to each broker once each morning in your own browser; the engine catches the redirect, stores the session token in the OS keychain, and never sees your password or TOTP.
@@ -331,14 +362,19 @@ You log in to each broker once each morning in your own browser; the engine catc
 4. The engine receives the request id or token, completes the broker’s session calls (Nuvama: vendor session, then session for the request id), and stores the result.
 5. The toolbar turns green; data and orders start.
 
-**Dhan sandbox:** the sandbox client id and access token are pasted once into settings and kept until they expire.
+**Dhan sandbox:** the sandbox client id and access token are pasted once into settings and kept until they expire. Until the settings screen exists, `prism-engine secrets set <owner>.<field>` stores them.
 
 **Secrets**
 
 - API keys, API secrets and session tokens live in the OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service) under the service name `prism`.
 - Nothing secret is written to config files, logs or SQLite; logs redact tokens.
 - The app talks to the engine with a random local API key, created on first run and kept in the keychain.
-- If the keychain is unavailable (for example a Linux session without Secret Service), the engine refuses to store secrets and says so.
+- If the keychain is unavailable (for example a Linux session without Secret Service), the engine refuses to start and says what is missing and how to fix it, since without the keychain the app cannot get the local API key.
+- Secrets are reached through a `SecretStore` trait: a keychain implementation (`keyring` crate) and an in-memory one for unit tests. Accounts are named `<owner>.<field>`, for example `engine.api_key`, `dhan_sandbox.client_id`, `dhan_sandbox.access_token`, `nuvama.session_token`.
+- The local API key is 32 random bytes from the OS, base64url-encoded, checked in constant time. The desktop app reads it from the same keychain entry through the shared secrets crate.
+- Secrets in memory are wrapped in `secrecy::SecretString`, so `Debug` and `Display` are redacted.
+- `prism-engine secrets set <name>` reads the value from stdin with echo off (never from an argument); `secrets list` shows names only; `secrets delete <name>` removes one.
+- The keychain is the laptop's (ADR-0003). A headless VPS in Phase 2 needs another `SecretStore` backend and another way for the app to get the key.
 
 **Expiry:** a 401 from a broker marks it Expired, stops new orders to it, and prompts you to log in again.
 
@@ -381,7 +417,7 @@ Every crate ships with unit tests that run in CI on each push, and each version 
 
 - Unit tests only, per the decision log; each spec section lists its acceptance tests.
 - Broker adapters are tested against recorded JSON responses saved under `testdata/`, never against live APIs in CI.
-- CI runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` for the workspace, and builds the app on all three OSes.
+- CI runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` for the workspace, and builds the app, on Linux, macOS and Windows, on latest stable Rust with no toolchain pin. `main` requires these checks to pass before a merge.
 - Before each release, a manual checklist run on a trading day: log in, chart live, place and drag each order type on paper and in the Dhan sandbox.
 
 **Release**
