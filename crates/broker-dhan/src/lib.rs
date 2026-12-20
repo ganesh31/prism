@@ -75,22 +75,56 @@ impl Dhan {
     }
 
     async fn send(&self, req: reqwest::RequestBuilder) -> BrokerResult<Value> {
+        let (status, body) = self.send_raw(req).await?;
+        self.note_session(status);
+        read_response(status, body)
+    }
+
+    /// The HTTP status and body; only a failure to get an answer is an
+    /// error here.
+    async fn send_raw(&self, req: reqwest::RequestBuilder) -> BrokerResult<(u16, Value)> {
         let resp = req
             .headers(self.headers()?)
             .send()
             .await
             .map_err(|e| BrokerError::Network(e.to_string()))?;
-        let status = resp.status();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
-        match status.as_u16() {
-            200..=299 => Ok(body),
-            401 | 403 => {
-                self.session.set(SessionStatus::Expired);
-                Err(BrokerError::Unauthorized)
-            }
-            429 => Err(BrokerError::RateLimited),
-            _ => Err(BrokerError::Rejected(body.to_string())),
+        let status = resp.status().as_u16();
+        Ok((status, resp.json().await.unwrap_or(Value::Null)))
+    }
+
+    fn note_session(&self, status: u16) {
+        if matches!(status, 401 | 403) {
+            self.session.set(SessionStatus::Expired);
         }
+    }
+}
+
+/// How a Dhan answer is read. A server error (5xx) is a `Network` error,
+/// not a rejection: the request may still have taken effect.
+pub fn read_response(status: u16, body: Value) -> BrokerResult<Value> {
+    match status {
+        200..=299 => Ok(body),
+        401 | 403 => Err(BrokerError::Unauthorized),
+        429 => Err(BrokerError::RateLimited),
+        500..=599 => Err(BrokerError::Network(format!(
+            "Dhan server error {status}: {body}"
+        ))),
+        _ => Err(BrokerError::Rejected(body.to_string())),
+    }
+}
+
+/// Reads the answer to a lookup by tag. Only a 404 proves Dhan holds no
+/// such order; any other failure leaves it unknown, so the caller must not
+/// place the order again.
+pub fn read_lookup(status: u16, body: Value) -> BrokerResult<Option<BrokerOrder>> {
+    match status {
+        200..=299 => decode_order_by_correlation(body),
+        404 => Ok(None),
+        401 | 403 => Err(BrokerError::Unauthorized),
+        429 => Err(BrokerError::RateLimited),
+        _ => Err(BrokerError::Network(format!(
+            "lookup by tag answered {status}: {body}"
+        ))),
     }
 }
 
@@ -352,12 +386,9 @@ impl Dhan {
     /// The order Dhan holds under this correlation id, if any.
     async fn order_by_correlation(&self, correlation: &str) -> BrokerResult<Option<BrokerOrder>> {
         let path = format!("/v2/orders/external/{correlation}");
-        match self.send(self.http.get(self.url(&path))).await {
-            Ok(v) => decode_order_by_correlation(v),
-            // Dhan answers an unknown id with an error body.
-            Err(BrokerError::Rejected(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
+        let (status, body) = self.send_raw(self.http.get(self.url(&path))).await?;
+        self.note_session(status);
+        read_lookup(status, body)
     }
 }
 
@@ -636,6 +667,44 @@ mod tests {
             expired.reason.as_deref(),
             Some("Order expired at end of day")
         );
+    }
+
+    #[test]
+    fn only_a_404_proves_the_order_is_not_there() {
+        assert_eq!(
+            read_lookup(404, json!({"errorCode": "DH-905"})).unwrap(),
+            None
+        );
+        let found = read_lookup(200, fixture("order_by_correlation.json")).unwrap();
+        assert_eq!(found.unwrap().broker_order_id.0, "112111182198");
+        // Anything else is inconclusive, never "not there", so no retry.
+        for status in [400, 500, 502, 503] {
+            assert!(
+                matches!(read_lookup(status, json!({})), Err(BrokerError::Network(_))),
+                "{status}"
+            );
+        }
+        assert!(matches!(
+            read_lookup(401, Value::Null),
+            Err(BrokerError::Unauthorized)
+        ));
+        assert!(matches!(
+            read_lookup(429, Value::Null),
+            Err(BrokerError::RateLimited)
+        ));
+    }
+
+    #[test]
+    fn a_server_error_is_not_a_rejection() {
+        assert!(matches!(
+            read_response(500, json!({})),
+            Err(BrokerError::Network(_))
+        ));
+        assert!(matches!(
+            read_response(400, json!({})),
+            Err(BrokerError::Rejected(_))
+        ));
+        assert!(read_response(200, json!({"orderId": "1"})).is_ok());
     }
 
     #[test]
