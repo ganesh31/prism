@@ -49,6 +49,7 @@
     "quantity": 1,
     "price": 4000,
     "triggerPrice": 3990,
-    "tradedQuantity": 0
+    "tradedQuantity": 0,
+    "omsErrorDescription": "Order expired at end of day"
   }
 ]

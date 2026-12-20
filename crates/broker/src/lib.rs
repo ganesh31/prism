@@ -1,15 +1,14 @@
 //! Broker plugins and the traits they implement.
 //!
-//! Execution, market data and history are separate on purpose: on Indian
-//! brokers the order APIs are free and data is a paid add-on, so one broker
-//! can supply data (say Nuvama) while another receives the orders (say the
-//! Dhan sandbox). Each broker crate exposes a [`BrokerPlugin`] that says
-//! which of these it offers.
+//! Execution, market data and history are separate traits: in the MVP
+//! Nuvama supplies the data while the active broker (the Dhan sandbox) or
+//! paper takes the orders (docs/adr/0005). Each broker crate exposes a
+//! [`BrokerPlugin`] that says which of these it offers.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use prism_core::{
-    BrokerOrder, BrokerOrderId, Candle, ClientOrderId, InstrumentKey, OrderRequest, OrderUpdate,
+    BrokerOrder, BrokerOrderId, Candle, InstrumentKey, OrderRequest, OrderTag, OrderUpdate,
     Position, Tick, Timeframe,
 };
 use std::sync::Arc;
@@ -39,13 +38,11 @@ pub trait ExecutionBroker: Send + Sync {
     /// The plugin id, e.g. `"dhan_sandbox"`.
     fn id(&self) -> &'static str;
 
-    /// Places an order under Prism's id. Placing the same `client_order_id`
-    /// twice must not create a second order at the broker.
-    async fn place_order(
-        &self,
-        client_order_id: &ClientOrderId,
-        req: &OrderRequest,
-    ) -> BrokerResult<BrokerOrderId>;
+    /// Places an order carrying Prism's tag. Placing the same tag twice must
+    /// not create a second order: after a network error the adapter looks
+    /// the order up by its tag before retrying, and answers `Network` when
+    /// it cannot tell whether the order exists.
+    async fn place_order(&self, tag: &OrderTag, req: &OrderRequest) -> BrokerResult<BrokerOrderId>;
 
     /// Changes an open order to `updated` (new price, trigger price or
     /// quantity); the broker keeps the same order.
@@ -53,7 +50,8 @@ pub trait ExecutionBroker: Send + Sync {
 
     async fn cancel_order(&self, id: &BrokerOrderId) -> BrokerResult<()>;
 
-    /// The broker's own order book for today.
+    /// The broker's own order book for today: the record (docs/adr/0004),
+    /// including orders placed outside Prism.
     async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>>;
 
     async fn positions(&self) -> BrokerResult<Vec<Position>>;
@@ -97,8 +95,8 @@ impl SymbolMap for std::collections::HashMap<InstrumentKey, String> {
     }
 }
 
-/// What a broker plugin can do. The engine only offers a broker in a picker
-/// slot it supports.
+/// What a broker plugin can do. Only a broker with `orders` can be the
+/// active broker.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub live_data: bool,
