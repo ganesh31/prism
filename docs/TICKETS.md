@@ -44,6 +44,8 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 
 **Build order:** P-06, P-07, P-10 and P-38 in any order; then P-08 and P-09; then P-11; then P-12. P-07, P-08 and P-09 each wait on answers recorded once from a real Nuvama account (an API Connect app with its redirect URL set to `http://127.0.0.1:5005/nuvama/callback`), redacted into `testdata/nuvama/`.
 
+**GitHub issues:** P-06 #20, P-38 #21, P-07 #22, P-08 #23, P-09 #24, P-10 #25, P-11 #26, P-12 #27.
+
 **M2 is done when:**
 
 1. Searching "INFY" or "NIFTY" through `/api/v1/search` in Bruno returns joined instruments with lot and tick sizes, and an expired contract can't be ordered.
