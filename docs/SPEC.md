@@ -56,7 +56,7 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Dhan adapter | Sandbox URL only; the code holds no live Dhan URL and no live/sandbox switch until Phase 2 (ADR-0003) |
 | Kite | Crate removed for the MVP; it returns as `prism-broker-kite` in Phase 2 |
 | Order book | The broker's order book is the record; Prism keeps none of its own and names orders by `(broker, orderid)` (ADR-0004, superseding ADR-0001) |
-| Order tag | A UUIDv7 sent to the broker with each order (Dhan `correlationId`), never stored, so a retry never places a second order |
+| Order tag | A UUIDv7 sent to the broker with each order (Dhan `correlationId`); the broker holds it and the engine never stores it, so a retry never places a second order |
 | Active broker | One broker logged in for orders at a time; changing broker is logging in to another; Nuvama stays the data source in the MVP (ADR-0005) |
 | Session isolation | Broker sessions share no secrets, HTTP state, callbacks, loss limits or P&L (ADR-0005) |
 | Parked for Phase 2 | A merged order book across brokers; several accounts or one window per broker |
@@ -259,7 +259,7 @@ Orders follow one lifecycle whichever broker gets them. The broker's order book 
 - Add `modify_order(id, price, trigger_price, quantity)` to `ExecutionBroker`.
 - Add an order-update stream: each broker emits `OrderUpdate` events (status, filled quantity, average price, reason).
 - Orders are named `(broker, orderid)` with the broker's own order id, as OpenAlgo returns it; every order row and every modify or cancel carries `broker`, and a request for a broker that is not active (or paper, in paper mode) is refused.
-- Each new order gets a UUIDv7 **order tag**, sent where the broker takes one (Dhan `correlationId`) and never stored. After a network error the adapter looks the order up by its tag before retrying, so a retry never places a second order; paper dedupes on the tag.
+- Each new order gets a UUIDv7 **order tag**, sent where the broker takes one (Dhan `correlationId`); the engine never stores it, the broker holds it on the order. After a network error the adapter looks the order up by its tag before retrying, so a retry never places a second order. Paper, being a broker, keeps the tag on its own order (a `tag` column on `paper_orders`), so its dedupe survives a restart.
 - If a place request fails and the tag lookup cannot say whether the order exists, `placeorder` answers `"status": "unknown"` with the tag and does not retry; the next poll shows the order if it was placed.
 - `orderbook`, `positionbook` and `tradebook` read the active broker's books (paper's in paper mode). Orders placed outside Prism appear like any other and can be modified and cancelled.
 - `ExecutionBroker::order_updates()` returns a broadcast receiver of `OrderUpdate { broker_order_id, status, filled_quantity, average_price, reason, time }`. For polled brokers the engine keeps the last poll of the book in memory only, to turn polls into updates; it is never saved and is fetched again after a restart.
@@ -384,7 +384,7 @@ You log in to each broker once each morning in your own browser; the engine catc
 - Nothing secret is written to config files, logs or SQLite; logs redact tokens.
 - The app talks to the engine with a random local API key, created on first run and kept in the keychain.
 - If the keychain is unavailable (for example a Linux session without Secret Service), the engine refuses to start and says what is missing and how to fix it, since without the keychain the app cannot get the local API key.
-- Only the engine reads the keychain; it hands each broker adapter its own entries and nothing else.
+- Only the engine reads broker credentials from the keychain; it hands each broker adapter its own entries and nothing else. The desktop app reads only its local API key (`engine.api_key`).
 - Secrets are reached through a `SecretStore` trait: a keychain implementation (`keyring` crate) and an in-memory one for unit tests. Accounts are named `<owner>.<field>`, for example `engine.api_key`, `dhan_sandbox.client_id`, `dhan_sandbox.access_token`, `nuvama.session_token`.
 - The local API key is 32 random bytes from the OS, base64url-encoded, checked in constant time. The desktop app reads it from the same keychain entry through the shared secrets crate.
 - Secrets in memory are wrapped in `secrecy::SecretString`, so `Debug` and `Display` are redacted.

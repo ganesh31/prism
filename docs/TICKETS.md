@@ -25,6 +25,8 @@
 4. `prism-engine secrets set`, `list` and `delete` work, and no secret appears in logs, files or SQLite.
 5. Picker unit tests pass: only capable brokers are offered, switching keeps old orders visible, and paper works with a fake data feed.
 
+Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces both in M3: the order book comes from the broker and a retry is deduped by its order tag, and the slot picker becomes the active broker plus paper mode; P-37's acceptance tests are in its issue (#15).
+
 **Known gap:** the Dhan sandbox places no real orders in M1, because its security ids come from the symbol master (P-06); until then it is tested only against recorded JSON.
 
 ## M2 · Data
@@ -44,7 +46,7 @@
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | P-37 | Broker's order book is the record (ADR-0004, ADR-0005): remove the OMS order book; orders named `(broker, orderid)`; order tag sent as `correlationId` and looked up before a retry; `unknown` answer; the slot picker becomes the active broker plus paper mode, saved as the `broker` row; an update applies only to its own broker's orders | Orders; Broker plugins and active broker | P-05 | To do |
-| P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery of paper's own book, day reset | Orders | P-10, P-03, P-37 | To do |
+| P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery of paper's own book with each order's tag, so dedupe survives a restart; day reset | Orders | P-10, P-03, P-37 | To do |
 | P-14 | Dhan sandbox adapter: modify, order-book polling for updates (in-memory last poll only), lookup by order tag, orders placed outside Prism shown, security id from the symbol master | Orders | P-06, P-37 | To do |
 | P-15 | Risk limits: order value, quantity in shares or lots, daily loss per broker from its own positions | Risk limits and kill switch | P-13 | To do |
 | P-16 | Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset | Risk limits and kill switch | P-15 | To do |

@@ -6,7 +6,7 @@ Prism keeps no order book of its own: orders, positions and trades are read from
 
 ## Consequences
 
-- Each new order still gets a UUIDv7 **order tag**, sent to the broker where it takes one (Dhan `correlationId`) and never stored. After a network error the adapter looks the order up by its tag before retrying, so a retry never places a second order. Paper dedupes on the same tag.
+- Each new order still gets a UUIDv7 **order tag**, sent to the broker where it takes one (Dhan `correlationId`). The broker holds it on the order; the engine never stores it. After a network error the adapter looks the order up by its tag before retrying, so a retry never places a second order. Paper, being a broker, stores the tag on its own orders, so its dedupe survives a restart.
 - If a place request fails and the tag lookup cannot say whether the order exists, `placeorder` answers `"status": "unknown"` with the tag and does not retry; the order shows in the next poll if it was placed.
 - Orders placed outside Prism appear in the order book like any other and can be modified and cancelled from Prism.
 - To turn polls into `order` events, the engine keeps the last poll of each broker's book in memory only. It is never saved and is fetched again after a restart or reconnect.
