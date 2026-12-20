@@ -1,0 +1,28 @@
+info:
+  name: Wrong API key is refused
+  type: http
+  seq: 1
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/orderbook"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: not-the-key
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "401"
+    - expression: res.body.code
+      operator: eq
+      value: invalid_api_key
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

@@ -1,0 +1,60 @@
+info:
+  name: Place order
+  type: http
+  seq: 1
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/placeorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "symbol": "INFY",
+        "exchange": "NSE",
+        "action": "BUY",
+        "pricetype": "LIMIT",
+        "product": "MIS",
+        "quantity": "10",
+        "price": "1500",
+        "tag": "{{orderTag}}"
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: before-request
+      code: |-
+        // The order tag is a UUID (prism-core OrderTag). A fresh one each run, so the
+        // paper broker places a new order and the retry request can check it gets
+        // this same order back. Plain JS: Bruno's safe-mode sandbox has no crypto.
+        const uuid = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+          const r = (Math.random() * 16) | 0;
+          return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+        });
+        bru.setVar("orderTag", uuid);
+    - type: after-response
+      code: bru.setVar("orderId", res.body.orderid);
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.status
+      operator: eq
+      value: success
+    - expression: res.body.broker
+      operator: eq
+      value: paper
+    - expression: res.body.orderid
+      operator: isString
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

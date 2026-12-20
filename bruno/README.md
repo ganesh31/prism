@@ -1,0 +1,40 @@
+# Prism engine — Bruno collection
+
+Requests and checks for every `prism-engine` REST endpoint. Engine APIs are
+tested through this collection: when an endpoint is added or changed, its
+request and checks change in the same PR.
+
+## Setup
+
+1. Start the engine: `cargo run -p prism-engine` (add `--port` and
+   `--data-dir` to keep a test run apart from your own).
+2. Put the engine's API key in `bruno/.env`. It is gitignored; never commit
+   the key or put it in an environment file.
+
+   ```sh
+   printf 'PRISM_API_KEY=%s\n' "$(secret-tool lookup service prism username engine.api_key)" > bruno/.env
+   chmod 600 bruno/.env
+   ```
+
+   On macOS: `security find-generic-password -s prism -a engine.api_key -w`.
+3. Open the `bruno/` folder in Bruno and pick the `local` environment. It
+   reads the key as `{{process.env.PRISM_API_KEY}}`.
+
+## Run
+
+Run the whole collection, in order, from Bruno's runner, or with the CLI:
+
+```sh
+cd bruno && bru run --env local
+# another port: bru run --env local --env-var baseUrl=http://127.0.0.1:5006
+```
+
+| Folder | What it checks |
+|---|---|
+| `01-health` | The engine is up. |
+| `02-orders` | A paper order fills; a retry with the same tag returns the same order; the order book holds it once; the position book shows it. |
+| `03-errors` | A wrong API key gets `401 invalid_api_key`; quantity and order value over the risk limits get `422 risk_limit`. |
+| `04-kill-switch` | Halting refuses orders with `503 kill_switch`; resuming lifts it. The run always ends resumed. |
+
+The order run places real paper orders and leaves an INFY MIS long position
+in the engine's paper broker, which lasts until the engine restarts.

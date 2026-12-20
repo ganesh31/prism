@@ -82,7 +82,9 @@ elsewhere and `--port <n>` changes the port (default 5005).
 
 Endpoints so far: `GET /health`, `POST /api/v1/placeorder`,
 `GET /api/v1/orderbook`, `GET /api/v1/positionbook`,
-`POST /api/v1/killswitch` (`{"halt": true}`).
+`POST /api/v1/killswitch` (`{"halt": true}`). The [Bruno](https://www.usebruno.com)
+collection in `bruno/` has a request and checks for each; see
+[bruno/README.md](bruno/README.md).
 
 Run the desktop app:
 

@@ -1,0 +1,6 @@
+name: local
+variables:
+  - name: baseUrl
+    value: http://127.0.0.1:5005
+  - name: apiKey
+    value: "{{process.env.PRISM_API_KEY}}"

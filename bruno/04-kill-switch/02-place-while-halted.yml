@@ -1,0 +1,41 @@
+info:
+  name: Order while halted is refused
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/placeorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "symbol": "INFY",
+        "exchange": "NSE",
+        "action": "SELL",
+        "pricetype": "LIMIT",
+        "product": "MIS",
+        "quantity": "10",
+        "price": "1520"
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "503"
+    - expression: res.body.code
+      operator: eq
+      value: kill_switch
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
