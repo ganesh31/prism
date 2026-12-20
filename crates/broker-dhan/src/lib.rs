@@ -113,12 +113,13 @@ pub fn read_response(status: u16, body: Value) -> BrokerResult<Value> {
     }
 }
 
-/// Reads the answer to a lookup by tag. Only a 404 proves Dhan holds no
-/// such order; any other failure leaves it unknown, so the caller must not
-/// place the order again.
+/// Reads the answer to a lookup by tag. Only a 200 with an empty list, or a
+/// 404, proves Dhan holds no such order; any other answer, including other
+/// 2xx statuses, leaves it unknown, so the caller must not place the order
+/// again.
 pub fn read_lookup(status: u16, body: Value) -> BrokerResult<Option<BrokerOrder>> {
     match status {
-        200..=299 => decode_order_by_correlation(body),
+        200 => decode_order_by_correlation(body),
         404 => Ok(None),
         401 | 403 => Err(BrokerError::Unauthorized),
         429 => Err(BrokerError::RateLimited),
@@ -685,8 +686,14 @@ mod tests {
         );
         let found = read_lookup(200, fixture("order_by_correlation.json")).unwrap();
         assert_eq!(found.unwrap().broker_order_id.0, "112111182198");
-        // Anything else is inconclusive, never "not there", so no retry.
-        for status in [400, 500, 502, 503] {
+        // Anything else is inconclusive, never "not there", so no retry,
+        // even a 2xx that is not 200.
+        assert!(
+            read_lookup(202, json!([])).is_err(),
+            "only a 200 [] is a confirmed absence"
+        );
+        assert_eq!(read_lookup(200, json!([])).unwrap(), None);
+        for status in [202, 204, 400, 500, 502, 503] {
             assert!(
                 matches!(read_lookup(status, json!({})), Err(BrokerError::Network(_))),
                 "{status}"

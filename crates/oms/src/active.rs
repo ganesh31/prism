@@ -1,6 +1,7 @@
-//! The active broker and paper mode (docs/adr/0005), as OpenAlgo does it:
-//! Prism is logged in to one broker for orders at a time, and paper mode
-//! sends orders to the paper broker instead. Data comes from the data
+//! The active broker and paper mode (docs/adr/0005). The behaviour follows
+//! OpenAlgo's (one broker per login, and analyze mode for paper), but no
+//! OpenAlgo code is ported here: Prism is logged in to one broker for orders
+//! at a time, and paper mode sends orders to the paper broker instead. Data comes from the data
 //! source (Nuvama in the MVP), whichever broker is active.
 //!
 //! The choice is saved as the `broker` settings row. A saved broker that is
