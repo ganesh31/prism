@@ -33,13 +33,26 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-06 | Symbol master: Nuvama and Dhan loaders, join on exchange token, flags, search | Symbol master | P-03 | To do |
-| P-07 | Nuvama guided login: vendor session, request id, token stored in keychain | Broker login and secrets | P-04 | To do |
-| P-08 | Nuvama live ticks: subscribe, reconnect with backoff, 30 s stall check | Nuvama data | P-02, P-07 | To do |
-| P-09 | Nuvama history: 60 days 1m and 5 years daily, gap fill, fallback warning | Nuvama data | P-03, P-07 | To do |
-| P-10 | Feed bus and latest-price map | Feed bus, candles and replay | P-02 | To do |
-| P-11 | Candle builder: 1m from ticks, any N minutes from 1m, daily | Feed bus, candles and replay | P-10, P-03 | To do |
-| P-12 | Replay engine: pick a session, 1× to 60×, pause, step, synthetic ticks | Feed bus, candles and replay | P-11 | To do |
+| P-06 | Symbol master: Nuvama and Dhan loaders in OpenAlgo's symbol format, join on exchange token (Dhan wins on lot and tick size), NIFTY and BANKNIFTY indices as data only, 08:00 IST refresh, search and `GET /api/v1/search` | Symbol master | P-03 | To do |
+| P-38 | Market calendar: `calendar/nse.toml` of holidays and special sessions, seeded from OpenAlgo's 2026 data; trading day and session times | Feed bus, candles and replay | P-03 | To do |
+| P-07 | Nuvama guided login: `nuvama.api_key` and `nuvama.api_secret`, vendor session, request id, session in keychain, `prism-engine login nuvama`, `/nuvama/callback` bound to a one-time pending login (10 min) | Broker login and secrets | P-04 | To do |
+| P-08 | Nuvama live ticks: TCP feed, whole symbol set in one batched request, 30 s heartbeat, reconnect after 180 s of silence with backoff | Nuvama data | P-02, P-07, P-38 | To do |
+| P-09 | Nuvama history: up to 60 days 1m and 5 years daily, newest first, bar-close to bar-start, gap fill, fallback warning, `GET /api/v1/history` | Nuvama data | P-03, P-06, P-07 | To do |
+| P-10 | Feed bus and latest-price map; latest price values MARKET and SL-M orders in the risk checks | Feed bus, candles and replay | P-02 | To do |
+| P-11 | Candle builder: 1m from ticks (history wins for finished minutes), N from 1 to 375 minutes from 1m, daily | Feed bus, candles and replay | P-10, P-03, P-38 | To do |
+| P-12 | Replay: the chart's symbol, a stored session, 1× to 60×, pause, step, four ticks per candle, its own paper broker, forced paper mode | Feed bus, candles and replay | P-11 | To do |
+
+**Build order:** P-06, P-07, P-10 and P-38 in any order; then P-08 and P-09; then P-11; then P-12. P-07, P-08 and P-09 each wait on answers recorded once from a real Nuvama account (an API Connect app with its redirect URL set to `http://127.0.0.1:5005/nuvama/callback`), redacted into `testdata/nuvama/`.
+
+**GitHub issues:** P-06 #20, P-38 #21, P-07 #22, P-08 #23, P-09 #24, P-10 #25, P-11 #26, P-12 #27.
+
+**M2 is done when:**
+
+1. Searching "INFY" or "NIFTY" through `/api/v1/search` in Bruno returns joined instruments with lot and tick sizes, and an expired contract can't be ordered.
+2. `prism-engine login nuvama` completes the browser login and stores the session in the keychain; a stale or second callback is refused.
+3. Live NIFTY ticks reach the feed bus and the latest-price map updates; cutting the network reconnects the feed.
+4. `/api/v1/history` returns 1m and daily candles for INFY in Bruno, and a second call fetches only the gap.
+5. Unit tests build 1m, 3m and 75m candles from a recorded tick file, and replaying a stored session reproduces its candles.
 
 ## M3 · Orders, risk and P&L
 
@@ -61,9 +74,9 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-19 | REST endpoints and error codes, including `broker_not_active` and switching the active broker with the open-orders warning | Engine API | P-37, P-13, P-15 | To do |
+| P-19 | REST endpoints and error codes (search and history come from P-06 and P-09), including `broker_not_active` and switching the active broker with the open-orders warning | Engine API | P-37, P-13, P-15 | To do |
 | P-20 | WebSocket `/ws`: tick, candle, order, position, risk, status | Engine API | P-10, P-13 | To do |
-| P-21 | Login callback routes for Nuvama and Dhan, bound to a one-time per-broker `state` (10 min) | Broker login and secrets | P-07 | To do |
+| P-21 | Login API for the app: start a broker's login and read its status (the Nuvama callback itself is built in P-07) | Broker login and secrets | P-07 | To do |
 
 ## M5 · Desktop app
 

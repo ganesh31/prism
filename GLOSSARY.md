@@ -32,6 +32,28 @@ _Avoid_: Connection, login
 Whether a broker is Logged in, Expired or Not set up.
 _Avoid_: Login state, auth status
 
+## Market data
+
+**Symbol master**:
+The one list of instruments Prism knows, each matched to its id at every broker.
+_Avoid_: Master contract, scrip master, symtoken
+
+**Data only**:
+An instrument you can chart but not trade, because no order broker lists it; indices are always data only.
+_Avoid_: View only, chart only
+
+**Market calendar**:
+Which days the exchange trades and at what times, including holidays and special sessions.
+_Avoid_: Holiday list, trading hours
+
+**Session** (market):
+One trading day's hours on the exchange, from the open (09:15 on a normal day) to the close. Not a broker session.
+_Avoid_: Trading day, market hours
+
+**Replay**:
+Playing a past session's stored candles back through the feed as ticks, against a paper broker of its own.
+_Avoid_: Backtest, simulation
+
 ## Orders
 
 **Order book**:
