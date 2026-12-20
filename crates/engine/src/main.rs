@@ -143,10 +143,9 @@ async fn main() -> anyhow::Result<()> {
         .expect("paper always has an execution broker");
     let oms = Oms::new(paper, limits);
     let saved: PickerSettings = store.load_settings()?;
-    let picker = Picker::restore(registry, saved.clone(), &oms);
-    if picker.settings() != &saved {
-        store.save_settings(picker.settings())?;
-    }
+    // A broker that is only logged out falls back for this run; the saved
+    // row keeps your choice until you change it.
+    let picker = Picker::restore(registry, saved, &oms);
     tracing::info!(
         order_broker = %picker.settings().order_broker,
         data_broker = ?picker.settings().data_broker,
@@ -265,13 +264,15 @@ async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl Int
     if !authorized(&st, &headers, None) {
         return error(StatusCode::UNAUTHORIZED, "invalid api key");
     }
-    match st.oms.broker().positions().await {
-        Ok(p) => (
-            StatusCode::OK,
-            Json(json!({ "status": "success", "data": p })),
-        ),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e),
-    }
+    let book = st.oms.positions().await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "success",
+            "data": book.positions,
+            "unavailable": book.unavailable,
+        })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -333,10 +334,9 @@ mod tests {
     }
 
     fn state(key: &str) -> AppState {
-        let oms = Oms::new(Arc::new(PaperBroker::default()), RiskLimits::default());
-        let registry = Registry::new(vec![Arc::new(PaperPlugin::new(Arc::new(
-            PaperBroker::default(),
-        )))]);
+        let paper = Arc::new(PaperBroker::default());
+        let oms = Oms::new(paper.clone(), RiskLimits::default());
+        let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
         let picker =
             std::sync::Mutex::new(Picker::restore(registry, PickerSettings::default(), &oms));
         AppState {

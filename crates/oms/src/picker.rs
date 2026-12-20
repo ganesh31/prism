@@ -65,6 +65,8 @@ pub enum PickerError {
     NotLoggedIn { id: String, status: SessionStatus },
     #[error("one broker runs both slots; turn that off to pick slots separately")]
     OneBrokerForBoth,
+    #[error("cannot route orders to {0}: {1}")]
+    Route(String, String),
 }
 
 /// What a switch of the order broker left behind.
@@ -85,8 +87,9 @@ pub struct Picker {
 impl Picker {
     /// Restores a saved choice and points the OMS at its order broker. A
     /// saved broker that is unknown, unable or not logged in falls back to
-    /// paper (orders) or nothing (data), with a warning; `settings()` then
-    /// returns the choice actually in effect.
+    /// paper (orders) or nothing (data) for this run, with a warning;
+    /// `settings()` returns the choice in effect. Callers must not save that
+    /// fallback over the saved row: the broker may only be logged out.
     pub fn restore(registry: Registry, saved: PickerSettings, oms: &Oms) -> Self {
         let mut picker = Self {
             registry,
@@ -98,14 +101,17 @@ impl Picker {
             .and_then(|p| picker.route(&p, oms));
         if let Err(e) = order {
             tracing::warn!(error = %e, broker = %saved.order_broker, "saved order broker unusable; using paper");
-            let paper = picker
+            let fallback = picker
                 .registry
                 .get(PAPER_ID)
                 .cloned()
-                .expect("the registry always holds paper");
-            picker
-                .route(&paper, oms)
-                .expect("paper always has an execution broker");
+                .ok_or_else(|| PickerError::UnknownBroker(PAPER_ID.to_owned()))
+                .and_then(|paper| picker.route(&paper, oms));
+            if let Err(e) = fallback {
+                // Keep whatever the OMS already routes to.
+                tracing::warn!(error = %e, "cannot route to paper from the registry");
+                picker.settings.order_broker = oms.broker().id().to_owned();
+            }
         }
         if let Some(id) = &saved.data_broker {
             match picker.check(id, Slot::Data) {
@@ -133,6 +139,22 @@ impl Picker {
     pub fn offered_for_both(&self) -> Vec<Arc<dyn BrokerPlugin>> {
         self.registry
             .with(|c| Slot::Data.accepts(c) && Slot::Order.accepts(c))
+    }
+
+    /// Checks that `id` can take the order slot, without switching, and
+    /// returns how many orders are still pending or open at the current
+    /// order broker; the app warns before switching while that is not 0.
+    pub fn preview_order_switch(&self, id: &str, oms: &Oms) -> Result<usize, PickerError> {
+        if self.settings.one_broker_for_both {
+            return Err(PickerError::OneBrokerForBoth);
+        }
+        self.check(id, Slot::Order)?;
+        let current = oms.broker().id();
+        Ok(if current == id {
+            0
+        } else {
+            oms.live_orders_at(current)
+        })
     }
 
     /// Sends new orders to `id` from now on.
@@ -210,7 +232,9 @@ impl Picker {
             slot: Slot::Order,
         })?;
         let current = broker.id();
-        let previous = oms.set_broker(broker);
+        let previous = oms
+            .set_broker(broker)
+            .map_err(|e| PickerError::Route(current.to_owned(), e.to_string()))?;
         self.settings.order_broker = current.to_owned();
         Ok(Switch {
             previous,
@@ -481,6 +505,11 @@ mod tests {
         assert_eq!(at_sandbox.broker_id, "sandbox");
         assert_eq!(at_sandbox.status, OrderStatus::Open);
 
+        // The warning comes before the switch.
+        assert_eq!(picker.preview_order_switch("paper", &w.oms).unwrap(), 1);
+        assert_eq!(w.oms.broker().id(), "sandbox");
+        assert_eq!(picker.preview_order_switch("sandbox", &w.oms).unwrap(), 0);
+        assert!(picker.preview_order_switch("feed", &w.oms).is_err());
         let back = picker.set_order_broker("paper", &w.oms).unwrap();
         assert_eq!(back.live_orders_left, 1, "the app warns about this order");
         let at_paper = w.oms.submit(&buy(), None, None).await.unwrap();

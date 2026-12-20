@@ -16,6 +16,7 @@ use chrono::Utc;
 use prism_broker::{BrokerError, ExecutionBroker};
 use prism_core::{
     BrokerOrderId, ClientOrderId, Order, OrderModify, OrderRequest, OrderStatus, OrderUpdate,
+    Position,
 };
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap};
@@ -37,6 +38,25 @@ pub enum OmsError {
     NotOpen(OrderStatus),
     #[error("order went to broker {0:?}, which the engine no longer has")]
     BrokerGone(String),
+    #[error("a different broker already uses the id {0:?}")]
+    BrokerConflict(&'static str),
+}
+
+/// A position and the broker that holds it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct BrokerPosition {
+    pub broker_id: &'static str,
+    #[serde(flatten)]
+    pub position: Position,
+}
+
+/// Positions at every broker the OMS has sent orders to, so a position
+/// stays visible after the order broker changes.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct PositionBook {
+    pub positions: Vec<BrokerPosition>,
+    /// Brokers whose positions could not be read, with the reason.
+    pub unavailable: Vec<(&'static str, String)>,
 }
 
 pub struct Oms {
@@ -64,7 +84,8 @@ impl Oms {
             book: Mutex::default(),
             updates: Mutex::default(),
         };
-        oms.remember(broker);
+        oms.remember(broker)
+            .expect("an empty OMS has no broker to conflict with");
         oms
     }
 
@@ -78,17 +99,45 @@ impl Oms {
 
     /// Sends new orders to `broker` from now on, without a restart. Orders
     /// already at the previous broker stay there and stay in the book.
-    /// Returns the previous broker's id.
-    pub fn set_broker(&self, broker: Arc<dyn ExecutionBroker>) -> &'static str {
+    /// Returns the previous broker's id. A different broker object that
+    /// reuses a known id is refused: orders already placed would otherwise
+    /// be modified and cancelled at the wrong object.
+    pub fn set_broker(&self, broker: Arc<dyn ExecutionBroker>) -> Result<&'static str, OmsError> {
         self.drain_updates();
-        self.remember(broker.clone());
+        self.remember(broker.clone())?;
         let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
         let previous = route.id();
         *route = broker;
         if previous != route.id() {
             tracing::info!(from = previous, to = route.id(), "order broker switched");
         }
-        previous
+        Ok(previous)
+    }
+
+    /// Positions at every broker the OMS has used, oldest broker first.
+    pub async fn positions(&self) -> PositionBook {
+        let mut brokers: Vec<_> = self
+            .brokers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        brokers.sort_by_key(|b| b.id());
+        let mut book = PositionBook::default();
+        for broker in brokers {
+            match broker.positions().await {
+                Ok(list) => {
+                    book.positions
+                        .extend(list.into_iter().map(|position| BrokerPosition {
+                            broker_id: broker.id(),
+                            position,
+                        }))
+                }
+                Err(e) => book.unavailable.push((broker.id(), e.to_string())),
+            }
+        }
+        book
     }
 
     /// Orders at `broker_id` that may still change: pending, open or
@@ -100,14 +149,19 @@ impl Oms {
             .count()
     }
 
-    fn remember(&self, broker: Arc<dyn ExecutionBroker>) {
+    fn remember(&self, broker: Arc<dyn ExecutionBroker>) -> Result<(), OmsError> {
         let mut brokers = self.brokers.lock().unwrap_or_else(PoisonError::into_inner);
-        if !brokers.contains_key(broker.id()) {
-            self.updates
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(broker.order_updates());
-            brokers.insert(broker.id(), broker);
+        match brokers.get(broker.id()) {
+            Some(known) if Arc::ptr_eq(known, &broker) => Ok(()),
+            Some(_) => Err(OmsError::BrokerConflict(broker.id())),
+            None => {
+                self.updates
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(broker.order_updates());
+                brokers.insert(broker.id(), broker);
+                Ok(())
+            }
         }
     }
 
@@ -554,6 +608,42 @@ mod tests {
         let after = oms.order(&order.client_order_id).unwrap();
         assert_eq!(after.status, OrderStatus::Cancelled);
         assert_eq!(after.filled_quantity, 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_broker_object_with_a_known_id_is_refused() {
+        let first = Arc::new(PaperBroker::default());
+        let oms = Oms::new(first.clone(), RiskLimits::default());
+        let impostor = Arc::new(PaperBroker::default());
+        assert!(matches!(
+            oms.set_broker(impostor),
+            Err(OmsError::BrokerConflict("paper"))
+        ));
+        // The same object again is fine and changes nothing.
+        assert_eq!(oms.set_broker(first.clone()).unwrap(), "paper");
+        let order = oms
+            .submit(&limit_buy(1, dec!(10)), None, None)
+            .await
+            .unwrap();
+        assert_eq!(order.status, OrderStatus::Complete);
+        assert_eq!(first.orders().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn positions_stay_visible_after_a_switch() {
+        let oms = paper_oms();
+        oms.submit(&limit_buy(10, dec!(100)), None, None)
+            .await
+            .unwrap();
+        oms.set_broker(Arc::new(Resting::default())).unwrap();
+        let book = oms.positions().await;
+        assert_eq!(book.positions.len(), 1);
+        assert_eq!(book.positions[0].broker_id, "paper");
+        assert_eq!(book.positions[0].position.net_quantity, 10);
+        assert!(book.unavailable.is_empty());
+        let json = serde_json::to_value(&book.positions[0]).unwrap();
+        assert_eq!(json["broker_id"], "paper");
+        assert_eq!(json["net_quantity"], 10);
     }
 
     #[tokio::test]
