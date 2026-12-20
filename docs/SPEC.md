@@ -28,13 +28,13 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 
 | Area | Decision |
 | --- | --- |
-| Market data | Nuvama: live ticks over WebSocket, history from its charts endpoint |
+| Market data | Nuvama: live ticks over its TCP feed, history from its charts endpoint |
 | History fallback | If the charts endpoint fails, use stored candles plus live ticks and show a warning |
 | History depth | First open of a symbol fetches 60 days of 1m and 5 years of daily candles. Everything is stored in SQLite; candles sit behind a CandleStore trait so a DuckDB store can replace it in Phase 2, with backtesting |
 | Orders | Paper broker and Dhan sandbox only; no live orders in the MVP. Brokers are plugins; one active broker at a time, with paper as a mode (ADR-0005) |
 | Hosting | Engine and app both on the laptop; VPS arrives with live trading |
 | Instruments | NSE equity, plus NIFTY and BANKNIFTY futures and options |
-| Symbols | One master joining Nuvama and Dhan contract files on the NSE exchange token, refreshed daily |
+| Symbols | One master joining Nuvama and Dhan contract files on the exchange token, in OpenAlgo's symbol format, refreshed after 08:00 IST daily |
 | After hours | Replay mode: a past session at a chosen speed, with paper chart trading |
 | Timeframes | Any number of minutes built from 1m candles, plus daily |
 | Indicators | Volume, SMA, EMA, VWAP, RSI, MACD |
@@ -59,6 +59,11 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Order tag | A UUIDv7 sent to the broker with each order (Dhan `correlationId`); the broker holds it and the engine never stores it, so a retry never places a second order |
 | Active broker | One broker logged in for orders at a time; changing broker is logging in to another; Nuvama stays the data source in the MVP (ADR-0005) |
 | Session isolation | Broker sessions share no secrets, HTTP state, callbacks, loss limits or P&L (ADR-0005) |
+| Symbol names | OpenAlgo's common format; indices `NIFTY` and `BANKNIFTY` on `NSE_INDEX`, data only; Dhan's lot and tick size win when the files disagree |
+| Login callback | `/<broker>/callback` as in OpenAlgo, accepted only against a one-time pending login (10 min); Nuvama sends no `state` |
+| Market calendar | `calendar/nse.toml` of holidays and special sessions, seeded from OpenAlgo's 2026 data and reviewed each release |
+| Ticks | Kept in memory only; candles are stored, and replay plays stored 1m candles |
+| Replay | The chart's symbol against its own fresh paper broker, in forced paper mode; live candles keep recording |
 | Parked for Phase 2 | A merged order book across brokers; several accounts or one window per broker |
 | Storage library | `prism-store` crate on rusqlite with bundled SQLite and rusqlite_migration (ADR-0002) |
 | Config | No config file: settings live in SQLite; the engine takes only `--port` (default 5005) and `--data-dir` |
@@ -101,7 +106,7 @@ Every broker is a plugin that declares what it can do. Prism is logged in to one
 
 - The engine hands each adapter only its own keychain entries; adapters never read the keychain. Live Dhan (Phase 2) gets `dhan.*` names, separate from `dhan_sandbox.*`.
 - Each adapter owns its HTTP client, cookie jar and rate-limit state.
-- Login callbacks need the one-time `state` of that broker's login (Broker login and secrets).
+- A login callback is accepted only against a one-time pending login for that broker (Broker login and secrets).
 - The daily loss limit and day P&L are per broker.
 - Candles carry no source column in the MVP, since only Nuvama supplies them; revisit when Dhan data arrives.
 
@@ -127,40 +132,46 @@ Every broker is a plugin that declares what it can do. Prism is logged in to one
 
 ## Symbol master
 
-One instruments table maps every NSE equity and NIFTY or BANKNIFTY contract to both brokers, joined on exchange and exchange token.
+One instruments table maps every NSE equity, the NIFTY and BANKNIFTY indices and their F&O contracts to both brokers, joined on exchange and exchange token. OpenAlgo keeps one master per logged-in broker; Prism joins two, because in the MVP data comes from Nuvama and orders go to Dhan (ADR-0005).
 
-- **Sources:** Nuvama’s instruments file and Dhan’s scrip master CSV, downloaded when the engine starts if the stored copy is older than today.
-- **Join:** on exchange plus exchange token. A row found on one side only is kept and flagged `data_only` or `orders_only`; a `data_only` symbol can be charted but not traded.
-- **Fields:** canonical symbol (OpenAlgo’s common format), exchange (NSE or NFO), token, ISIN for equity, instrument type, expiry, strike, option type, lot size, tick size, Nuvama id, Dhan security id.
-- **Scope:** NSE EQ series, and NFO contracts whose underlying is NIFTY or BANKNIFTY.
+- **Sources:** Nuvama's `instruments.zip` (public, no session needed) and Dhan's `api-scrip-master.csv`.
+- **Refresh:** as OpenAlgo does, with an 08:00 IST cutoff, since the exchanges publish the day's list before then: at startup, download if the last download was before the most recent 08:00 IST; while running, download again at 08:00 IST each day.
+- **Join:** on exchange plus exchange token. A row found on one side only is kept and flagged `data_only` or `orders_only`; a `data_only` instrument can be charted but not traded. When both files list a contract but disagree on lot size or tick size, Dhan's values win (Dhan takes the orders) and a warning names the contract.
+- **Symbols:** OpenAlgo's common format: `INFY` on `NSE`, `NIFTY30DEC26FUT` and `NIFTY30DEC2624000CE` on `NFO`, and the indices `NIFTY` and `BANKNIFTY` on `NSE_INDEX` (display names "Nifty 50" and "Nifty Bank"). `NSE_INDEX` instruments are always `data_only`.
+- **Fields:** symbol, exchange (`NSE`, `NFO` or `NSE_INDEX`), exchange token, ISIN for equity, display name, instrument type, expiry, strike, option type, lot size, tick size, Nuvama token, Dhan security id, and the `data_only`/`orders_only` flag.
+- **Scope:** NSE EQ series; NFO contracts whose underlying is NIFTY or BANKNIFTY; the NIFTY and BANKNIFTY indices.
 - **Storage:** SQLite table `instruments`, swapped in one transaction; the old copy stays until the new one has loaded.
-- **Search:** prefix and fuzzy match on symbol and company name, under 50 ms on the full table.
-- **Failure:** if a download fails, keep yesterday’s table and warn in the app; contracts past expiry cannot be ordered.
+- **Expired contracts:** a refresh drops contracts past expiry, so they can't be searched or ordered; their stored candles stay in `candles`.
+- **Search:** prefix and fuzzy match on symbol and display name, under 50 ms on the full table, served at `GET /api/v1/search` from P-06 with its Bruno requests.
+- **Failure:** if a download fails, keep the last table and warn in the app.
 
-**Acceptance:** unit tests join sample files from both brokers; lot size and tick size are correct for five known contracts; an expired contract is rejected.
+**Acceptance:** unit tests join sample files from both brokers; lot size and tick size are correct for five known contracts; a lot-size mismatch takes Dhan's value; an expired contract is rejected; the indices load as `data_only`.
 
 ## Nuvama data and history store
 
-A `prism-broker-nuvama` crate implements `MarketData` for live ticks and a `HistorySource` for candles, ported from OpenAlgo’s Nuvama plugin with credit in NOTICE.
+A `prism-broker-nuvama` crate implements `MarketData` for live ticks and a `HistorySource` for candles, ported from OpenAlgo's Nuvama plugin (`broker/nuvama`) with credit in NOTICE. Its tests use answers recorded once from a real Nuvama account and redacted, under `testdata/nuvama/`.
 
 **Live ticks**
 
-- Subscribe and unsubscribe by instrument; the engine keeps one subscription per symbol however many views use it.
-- Each tick carries last price, volume, timestamp, and best bid and ask where Nuvama sends them.
-- On disconnect, reconnect with backoff (1, 2, 4 … 30 s) and resubscribe; the app shows “Feed reconnecting” while down.
-- No ticks for 30 s during market hours counts as a stall and triggers a reconnect.
+- Nuvama's feed is a plain TCP socket (`ncst.nuvamawealth.com:9443`) carrying one JSON message per line, not a WebSocket.
+- A subscribe replaces the whole symbol set, and requests sent back to back can be dropped, so the engine sends the full set in one batched request whenever it changes, as OpenAlgo does.
+- The set is the union of the open chart's symbol, the visible watchlist tab, and every symbol with an open order or position (so paper fills and the loss limit keep working). One subscription per symbol, however many views use it.
+- Each tick carries last price, volume, timestamp, and best bid and ask where Nuvama sends them. Ticks are kept in memory only; nothing stores raw ticks.
+- A heartbeat goes out every 30 s. With nothing at all received for 180 s, the engine reconnects (OpenAlgo's rule; 30 s of quiet is normal on illiquid symbols).
+- On disconnect, reconnect with backoff (1, 2, 4 … 30 s) and resubscribe; the app shows "Feed reconnecting" while down.
 
 **History**
 
-- First open of a symbol fetches 60 days of 1m candles and 5 years of daily candles, paging backwards through the charts endpoint.
+- First open of a symbol fetches up to 60 days of 1m candles and 5 years of daily candles, paging backwards from newest; each page is written as it arrives, so the chart shows today at once and fills in backwards. Paging stops when Nuvama returns nothing older; the real 1m depth is measured while recording fixtures and written here. No background prefetch for watchlist symbols.
 - Later opens fetch only the gap since the last stored candle.
-- `HistorySource::fetch_candles(instrument, timeframe, from, to)` is one bounded request; `Timeframe` is `Minute1` or `Day1`, and `Candle` (in `prism-core`) has `Decimal` OHLC, `u64` volume and a bar-start time in UTC. Paging backwards, pacing and 429 back-off live once in the history service, not in each plugin.
-- Candles are written through the CandleStore trait into SQLite table `candles` (instrument, timeframe `1m` or `1D`, time, OHLCV), primary key on the first three; a re-fetch overwrites the same rows.
-- Pace requests to stay under the endpoint’s limits; back off on HTTP 429.
+- Nuvama stamps each bar with its close time; the plugin converts it to the bar's start time.
+- `HistorySource::fetch_candles(instrument, timeframe, from, to)` is one bounded request; `Timeframe` is `Minute1` or `Day1`, and `Candle` (in `prism-core`) has `Decimal` OHLC, `u64` volume and a bar-start time in UTC. Paging, pacing and 429 back-off live once in the history service, not in each plugin.
+- Candles are written through the CandleStore trait into SQLite table `candles` (instrument, timeframe `1m` or `1D`, time, OHLCV), primary key on the first three; a re-fetch overwrites the same rows, so for finished minutes a history candle replaces one built from ticks.
+- Served at `GET /api/v1/history` from P-09, with its Bruno requests.
 
-**Fallback:** if the charts endpoint errors or returns nothing, the chart uses stored candles plus live ticks and shows “History unavailable, showing stored data”. Nothing blocks.
+**Fallback:** if the charts endpoint errors or returns nothing, the chart uses stored candles plus live ticks and shows "History unavailable, showing stored data". Nothing blocks.
 
-**Acceptance:** unit tests decode recorded tick and candle payloads; gap fill adds no duplicates; a failed history call leaves stored candles readable.
+**Acceptance:** unit tests decode recorded tick and candle payloads; bar-close times become bar starts; gap fill adds no duplicates; a history candle replaces a tick-built one; a failed history call leaves stored candles readable.
 
 ## Feed bus, candles and replay
 
@@ -168,24 +179,31 @@ Every tick, live or replayed, flows through one feed bus, so the chart, the pape
 
 **Feed bus**
 
-- A tokio broadcast channel of ticks, plus a `latest price` map per instrument.
-- Consumers: candle builder, paper broker, risk checks, the app’s WebSocket.
+- A tokio broadcast channel of ticks, plus a latest-price map per instrument.
+- Consumers: candle builder, paper broker, risk checks, the app's WebSocket.
 - A slow consumer drops old ticks rather than blocking the feed, and logs how many it dropped.
+- The latest price values MARKET and SL-M orders for the order-value limit; it counts only if under 60 s old during a session. Without one, such orders are still refused.
+
+**Market calendar**
+
+- `calendar/nse.toml` lists each year's trading holidays and special sessions (Muhurat, Saturday budget sessions) with their session times and source links. The first data is ported from OpenAlgo's seeded 2026 holidays (credit in NOTICE) and checked against NSE's published list; it is reviewed each release.
+- It answers whether a day is a trading day and what its session times are. A normal day is 09:15 to 15:30 IST. The stall check, candle alignment, the replay session list and "is the market open" all ask it.
 
 **Candle builder**
 
-- Builds 1m candles from ticks, aligned to IST minutes from 09:15; writes each finished candle to the history store.
-- Any N-minute timeframe is built from stored 1m candles on request, aligned to 09:15 (so 75m gives 09:15 to 10:30).
-- Daily candles come from Nuvama’s daily history; today’s daily candle updates from ticks.
+- Builds 1m candles from ticks, aligned to IST minutes from the session open; writes each finished candle to the history store. It builds only the current minute and gaps history has not covered; history wins for finished minutes.
+- Any N-minute timeframe, N from 1 to 375, is built from stored 1m candles on request, aligned to the session open (so 75m gives 09:15 to 10:30); a short last bar is kept as it is (60m ends with 15:15 to 15:30).
+- Daily candles come from Nuvama's daily history; today's daily candle updates from ticks.
 
 **Replay mode**
 
 - Available any time; the default when the market is closed.
-- Pick a past session from stored 1m candles, then play at 1×, 5×, 20× or 60×, pause, or step one candle.
-- Each 1m candle becomes four synthetic ticks (open, high, low, close in the order the candle’s direction implies), so paper orders fill as they would live.
-- Only the paper broker accepts orders in replay; Dhan is disabled and the app shows a REPLAY banner.
+- Replays the chart's symbol only (one chart in the MVP), on any IST day with stored 1m candles for it.
+- Play at 1×, 5×, 20× or 60×, pause, or step one candle.
+- Each 1m candle becomes four ticks: open, low, high, close for a rising candle (close ≥ open), open, high, low, close for a falling one, with the volume on the close tick. At 1× they come 15 s apart.
+- Replay uses its own fresh paper broker, flat at the start of each session and discarded at the end, so replayed fills never touch today's paper positions or P&L. It forces paper mode, so the active broker can't be reached, and the app shows a REPLAY banner. While replay runs, the chart and that paper broker see replayed ticks; the live feed keeps recording candles in the background.
 
-**Acceptance:** unit tests build 1m, 3m and 75m candles from a recorded tick file; replay of a known session reproduces its stored candles; a replayed limit order fills on the right candle.
+**Acceptance:** unit tests build 1m, 3m and 75m candles from a recorded tick file; a 60m day ends with a short bar; replay of a known session reproduces its stored candles; a replayed limit order fills on the right candle; a replayed fill leaves the live paper broker untouched; the calendar knows a 2026 holiday and a special session.
 
 ## Chart
 
@@ -371,9 +389,9 @@ You log in to each broker once each morning in your own browser; the engine catc
 **Guided login**
 
 1. The toolbar shows each broker as Logged in, Expired or Not set up.
-2. Clicking Log in opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/callback/<broker>`) as the redirect and a random one-time `state` tied to that broker. The callback is accepted only with that broker's `state`, within 10 minutes, so a stale or crafted redirect can never write any broker's token.
+2. Clicking Log in opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/<broker>/callback`, OpenAlgo's path) as the redirect. Starting the login records a one-time pending login for that broker, valid for 10 minutes; the callback is accepted only while it exists and uses it up, so a stale, repeated or crafted redirect can never write any broker's token. (Nuvama does not echo a `state` parameter, so the binding lives in the engine.)
 3. You enter your user id, password and TOTP on the broker’s own page.
-4. The engine receives the request id or token, completes the broker’s session calls (Nuvama: vendor session, then session for the request id), and stores the result.
+4. The engine receives the request id or token, completes the broker’s session calls (Nuvama: vendor session from `nuvama.api_key` and `nuvama.api_secret`, then the session for the request id), and stores the session in `nuvama.session_token`.
 5. The toolbar turns green; data and orders start. Logging in to an order broker makes it the active broker (Broker plugins and active broker).
 
 **Dhan sandbox:** the sandbox client id and access token are pasted once into settings and kept until they expire. Until the settings screen exists, `prism-engine secrets set <owner>.<field>` stores them.
@@ -393,7 +411,7 @@ You log in to each broker once each morning in your own browser; the engine catc
 
 **Expiry:** a 401 from a broker marks it Expired, stops new orders to it, and prompts you to log in again.
 
-**Acceptance:** unit tests cover callback parsing for each broker, refusal of a missing, stale or other broker's `state`, token redaction in logs, and the Expired transition on 401.
+**Acceptance:** unit tests cover callback parsing for each broker, refusal of a callback with no pending login, a stale one or a second one, token redaction in logs, and the Expired transition on 401.
 
 ## Engine API
 
@@ -410,13 +428,13 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | GET | `/api/v1/orderbook` | Today's orders at the active broker (or paper) |
 | GET | `/api/v1/tradebook` | Today's fills with charges at the active broker (or paper) |
 | GET | `/api/v1/positionbook` | Positions with gross, charges and net P&L at the active broker (or paper) |
-| GET | `/api/v1/history` | Candles for instrument, timeframe and range |
-| GET | `/api/v1/search` | Symbol search |
+| GET | `/api/v1/history` | Candles for instrument, timeframe and range (from P-09) |
+| GET | `/api/v1/search` | Symbol search (from P-06) |
 | GET, PUT | `/api/v1/watchlists` | Read and save watchlists |
 | GET, PUT | `/api/v1/settings` | Risk limits, trading settings, paper mode |
 | POST | `/api/v1/killswitch` | Turn the kill switch on or off |
 | POST | `/api/v1/replay` | Start, pause, set speed, stop |
-| GET | `/callback/{broker}` | Login redirect target |
+| GET | `/{broker}/callback` | Login redirect target (Nuvama from P-07) |
 
 **WebSocket** at `/ws`: the client subscribes to instruments and receives `tick`, `candle` (each finished 1m), `order` (every order update), `position`, `risk` (limit breach or kill switch change) and `status` (feed and broker health) messages, all JSON with a `type` field.
 
