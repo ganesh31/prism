@@ -16,18 +16,18 @@ const RETRY: Duration = Duration::from_secs(15 * 60);
 /// Mismatches past this many are counted, not each logged.
 const LOGGED_MISMATCHES: usize = 50;
 
-/// The stored copy, and whether a download is due now.
-pub fn load(store: &Store) -> anyhow::Result<(Symbols, bool)> {
+/// The stored copy and when it was downloaded (`None` with no copy).
+pub fn load(store: &Store) -> anyhow::Result<(Symbols, Option<DateTime<Utc>>)> {
     let (rows, downloaded_at) = store.load_instruments()?;
-    let due = rows.is_empty() || refresh::is_due(downloaded_at, Utc::now());
+    let downloaded_at = downloaded_at.filter(|_| !rows.is_empty());
     let symbols = Symbols::new(SymbolMaster::new(rows));
     tracing::info!(
         instruments = symbols.current().len(),
         downloaded_at = ?downloaded_at,
-        due,
+        due = refresh::is_due(downloaded_at, Utc::now()),
         "symbol master loaded"
     );
-    Ok((symbols, due))
+    Ok((symbols, downloaded_at))
 }
 
 /// Downloads both files, stores the joined table and swaps it in. Returns
@@ -60,13 +60,15 @@ pub async fn download(
     Ok(now)
 }
 
-/// Downloads until one succeeds, and again if that one started before a
-/// cutoff it finished after (a 07:59 download is stale at 08:01).
-async fn download_until_fresh(store: &Store, symbols: &Symbols, client: &reqwest::Client) {
+/// Downloads until one succeeds; returns its recorded time.
+async fn download_until_done(
+    store: &Store,
+    symbols: &Symbols,
+    client: &reqwest::Client,
+) -> DateTime<Utc> {
     loop {
         match download(store, symbols, client).await {
-            Ok(at) if !refresh::is_due(Some(at), Utc::now()) => return,
-            Ok(_) => tracing::info!("symbol master download crossed 08:00 IST; downloading again"),
+            Ok(at) => return at,
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -78,18 +80,31 @@ async fn download_until_fresh(store: &Store, symbols: &Symbols, client: &reqwest
     }
 }
 
-/// Runs for the life of the engine: downloads now if `due`, then again
-/// at each 08:00 IST.
-pub async fn keep_fresh(store: Store, symbols: Symbols, client: reqwest::Client, due: bool) {
-    if due {
-        download_until_fresh(&store, &symbols, &client).await;
-    }
+/// Runs for the life of the engine: downloads whenever the stored copy is
+/// from before the latest 08:00 IST. The next wait is worked out from the
+/// last download's own time, so a download that crosses 08:00, or a pause
+/// across it, runs again at once instead of skipping a day. `first_wait`
+/// holds off the first attempt (after a failed one at startup).
+pub async fn keep_fresh(
+    store: Store,
+    symbols: Symbols,
+    client: reqwest::Client,
+    mut last: Option<DateTime<Utc>>,
+    first_wait: Duration,
+) {
+    tokio::time::sleep(first_wait).await;
     loop {
-        let now = Utc::now();
-        let wait = (refresh::next_cutoff(now) - now)
-            .to_std()
-            .unwrap_or_default();
-        tokio::time::sleep(wait).await;
-        download_until_fresh(&store, &symbols, &client).await;
+        tokio::time::sleep(refresh::wait_for_next(last, Utc::now())).await;
+        last = Some(download_until_done(&store, &symbols, &client).await);
+    }
+}
+
+/// How long the background task waits before its first attempt: the retry
+/// delay after a failed startup download, otherwise none.
+pub fn first_wait(startup_attempt_failed: bool) -> Duration {
+    if startup_attempt_failed {
+        RETRY
+    } else {
+        Duration::ZERO
     }
 }

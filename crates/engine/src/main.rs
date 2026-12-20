@@ -136,22 +136,27 @@ async fn main() -> anyhow::Result<()> {
     // The symbol master: the stored copy now, a fresh one after 08:00 IST.
     // With nothing stored yet (first run), wait for the first download, so
     // orders and search work from the start.
-    let (symbols, mut due) = symbol_master::load(&store)?;
+    let (symbols, mut downloaded_at) = symbol_master::load(&store)?;
     let http = reqwest::Client::new();
-    if symbols.current().is_empty() {
+    let mut startup_failed = false;
+    if downloaded_at.is_none() {
         match symbol_master::download(&store, &symbols, &http).await {
-            Ok(at) => due = prism_symbols::refresh::is_due(Some(at), chrono::Utc::now()),
-            Err(e) => tracing::warn!(
-                error = %e,
-                "no symbol master yet: every order is refused until a download succeeds"
-            ),
+            Ok(at) => downloaded_at = Some(at),
+            Err(e) => {
+                startup_failed = true;
+                tracing::warn!(
+                    error = %e,
+                    "no symbol master yet: every order is refused until a download succeeds (next try in 15 minutes)"
+                )
+            }
         }
     }
     tokio::spawn(symbol_master::keep_fresh(
         store.clone(),
         symbols.clone(),
         http,
-        due,
+        downloaded_at,
+        symbol_master::first_wait(startup_failed),
     ));
 
     // Dhan takes its security ids from the symbol master and gets only its

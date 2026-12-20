@@ -34,6 +34,18 @@ pub fn next_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
     latest_cutoff(now) + Duration::days(1)
 }
 
+/// How long to wait before the next download, given when the stored copy
+/// was downloaded: until the first cutoff after it, or nothing if that has
+/// passed (or there is no copy). Worked out from the stored time, not from
+/// when the scheduler happens to run, so a pause across 08:00 IST cannot
+/// skip a day.
+pub fn wait_for_next(last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> std::time::Duration {
+    match last {
+        None => std::time::Duration::ZERO,
+        Some(l) => (next_cutoff(l) - now).to_std().unwrap_or_default(),
+    }
+}
+
 /// A download is due when there is none, or the last one came before the
 /// most recent cutoff.
 pub fn is_due(last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
@@ -63,6 +75,23 @@ mod tests {
             next_cutoff(utc("2026-12-21T02:30:00Z")),
             utc("2026-12-22T02:30:00Z")
         );
+    }
+
+    #[test]
+    fn the_wait_runs_from_the_stored_download_time() {
+        // Downloaded 07:59 IST; the scheduler only gets to run at 08:01.
+        let last = utc("2026-12-21T02:29:00Z");
+        assert_eq!(
+            wait_for_next(Some(last), utc("2026-12-21T02:31:00Z")),
+            std::time::Duration::ZERO
+        );
+        // Downloaded 08:01 IST: wait until 08:00 IST tomorrow.
+        let last = utc("2026-12-21T02:31:00Z");
+        assert_eq!(
+            wait_for_next(Some(last), last),
+            std::time::Duration::from_secs(24 * 3600 - 60)
+        );
+        assert_eq!(wait_for_next(None, last), std::time::Duration::ZERO);
     }
 
     #[test]
