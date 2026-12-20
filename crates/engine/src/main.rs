@@ -12,8 +12,9 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use prism_broker::Registry;
 use prism_core::*;
-use prism_oms::{Oms, OmsError, PaperBroker, RiskLimits};
+use prism_oms::{Oms, OmsError, PaperBroker, PaperPlugin, RiskLimits};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -36,7 +37,15 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let broker: Arc<dyn prism_broker::ExecutionBroker> = Arc::new(PaperBroker::default());
+    // Dhan sandbox joins the registry once its credentials (P-04) and the
+    // picker (P-05) exist.
+    let registry = Registry::new(vec![Arc::new(PaperPlugin::new(Arc::new(
+        PaperBroker::default(),
+    )))]);
+    let broker = registry
+        .get(prism_oms::PAPER_ID)
+        .and_then(|p| p.execution())
+        .expect("paper always has an execution broker");
     tracing::info!(broker = broker.id(), "broker ready");
 
     let state = Arc::new(AppState {
@@ -96,6 +105,10 @@ struct PlaceOrderBody {
     price: Option<rust_decimal::Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     trigger_price: Option<rust_decimal::Decimal>,
+    /// Prism's addition to the OpenAlgo body: send the same id again and you
+    /// get the same order back instead of a second one.
+    #[serde(default)]
+    client_order_id: Option<ClientOrderId>,
 }
 
 async fn place_order(
@@ -124,10 +137,10 @@ async fn place_order(
         validity: Validity::Day,
         tag: b.strategy,
     };
-    match st.oms.submit(&req, None).await {
-        Ok(id) => (
+    match st.oms.submit(&req, b.client_order_id, None).await {
+        Ok(order) => (
             StatusCode::OK,
-            Json(json!({ "status": "success", "orderid": id.0 })),
+            Json(json!({ "status": "success", "orderid": order.client_order_id })),
         ),
         Err(OmsError::Halted) => error(StatusCode::SERVICE_UNAVAILABLE, OmsError::Halted),
         Err(e @ OmsError::Risk(_)) => error(StatusCode::UNPROCESSABLE_ENTITY, e),
@@ -139,13 +152,10 @@ async fn order_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoRe
     if !authorized(&st, &headers, None) {
         return error(StatusCode::UNAUTHORIZED, "invalid api key");
     }
-    match st.oms.broker().orders().await {
-        Ok(orders) => (
-            StatusCode::OK,
-            Json(json!({ "status": "success", "data": orders })),
-        ),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e),
-    }
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "success", "data": st.oms.orders() })),
+    )
 }
 
 async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResponse {

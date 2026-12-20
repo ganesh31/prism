@@ -4,21 +4,30 @@
 //! Dhan URL and has no switch to one (see docs/adr/0003). The request
 //! mapping matches live Dhan, so Phase 2 adds a URL, not a new adapter.
 //!
-//! Field names and value mappings follow OpenAlgo's Dhan plugin
-//! (`broker/dhan/mapping/transform_data.py`, AGPL-3.0, (c) Rajandran R /
-//! marketcalls). See NOTICE.
+//! Field names and value mappings follow OpenAlgo's Dhan plugins
+//! (`broker/dhan/mapping/transform_data.py` and
+//! `broker/dhan_sandbox/mapping/transform_data.py`, AGPL-3.0, (c) Rajandran R
+//! / marketcalls). See NOTICE for the commits used.
 
 use async_trait::async_trait;
-use prism_broker::{BrokerError, BrokerResult, ExecutionBroker, SymbolMap};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use prism_broker::{
+    BrokerError, BrokerPlugin, BrokerResult, Capabilities, ExecutionBroker, SessionFlag,
+    SessionStatus, SymbolMap,
+};
 use prism_core::*;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tokio::sync::broadcast;
 
 /// Closed test environment for order flows. Not a paper-trading simulator.
 pub const SANDBOX_URL: &str = "https://sandbox.dhan.co";
+
+pub const DHAN_SANDBOX_ID: &str = "dhan_sandbox";
 
 pub struct DhanConfig {
     pub client_id: String,
@@ -28,16 +37,21 @@ pub struct DhanConfig {
 pub struct Dhan {
     cfg: DhanConfig,
     http: reqwest::Client,
-    /// `NSE:INFY` -> Dhan `securityId`, from Dhan's scrip master CSV.
+    /// `NSE:INFY` -> Dhan `securityId`, from the symbol master.
     symbols: Arc<dyn SymbolMap>,
+    session: SessionFlag,
+    /// Fed by order-book polling once P-14 adds it; the sandbox has no push.
+    updates: broadcast::Sender<OrderUpdate>,
 }
 
 impl Dhan {
-    pub fn new(cfg: DhanConfig, symbols: Arc<dyn SymbolMap>) -> Self {
+    pub fn new(cfg: DhanConfig, symbols: Arc<dyn SymbolMap>, session: SessionFlag) -> Self {
         Self {
             cfg,
             http: reqwest::Client::new(),
             symbols,
+            session,
+            updates: broadcast::channel(1024).0,
         }
     }
 
@@ -65,7 +79,10 @@ impl Dhan {
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         match status.as_u16() {
             200..=299 => Ok(body),
-            401 | 403 => Err(BrokerError::Unauthorized),
+            401 | 403 => {
+                self.session.set(SessionStatus::Expired);
+                Err(BrokerError::Unauthorized)
+            }
             429 => Err(BrokerError::RateLimited),
             _ => Err(BrokerError::Rejected(body.to_string())),
         }
@@ -122,8 +139,26 @@ pub fn order_type(t: OrderType) -> &'static str {
     }
 }
 
+/// Prism's client order id as a Dhan `correlationId`: the UUID's 16 bytes
+/// in base64url, 22 characters, inside Dhan's 30-character limit and its
+/// `a-zA-Z0-9-_` alphabet.
+pub fn correlation_id(id: &ClientOrderId) -> String {
+    URL_SAFE_NO_PAD.encode(id.0.as_bytes())
+}
+
+/// The reverse of [`correlation_id`]; `None` for ids Prism did not make.
+pub fn client_order_id_from_correlation(s: &str) -> Option<ClientOrderId> {
+    let bytes: [u8; 16] = URL_SAFE_NO_PAD.decode(s).ok()?.try_into().ok()?;
+    Some(ClientOrderId(uuid::Uuid::from_bytes(bytes)))
+}
+
 /// Builds the body for `POST /v2/orders`.
-pub fn order_payload(req: &OrderRequest, client_id: &str, security_id: &str) -> Value {
+pub fn order_payload(
+    req: &OrderRequest,
+    client_id: &str,
+    security_id: &str,
+    client_order_id: &ClientOrderId,
+) -> Value {
     let mut body = json!({
         "dhanClientId": client_id,
         "transactionType": match req.side { Side::Buy => "BUY", Side::Sell => "SELL" },
@@ -143,8 +178,28 @@ pub fn order_payload(req: &OrderRequest, client_id: &str, security_id: &str) -> 
     ) {
         body["triggerPrice"] = json!(req.trigger_price.unwrap_or_default());
     }
-    if let Some(tag) = &req.tag {
-        body["correlationId"] = json!(tag);
+    body["correlationId"] = json!(correlation_id(client_order_id));
+    body
+}
+
+/// Builds the body for `PUT /v2/orders/{order-id}`. Ported from OpenAlgo's
+/// `broker/dhan_sandbox/mapping/transform_data.py::transform_modify_order_data`.
+pub fn modify_payload(id: &BrokerOrderId, updated: &OrderRequest, client_id: &str) -> Value {
+    let mut body = json!({
+        "dhanClientId": client_id,
+        "orderId": id.0,
+        "orderType": order_type(updated.order_type),
+        "quantity": updated.quantity,
+        "validity": match updated.validity { Validity::Day => "DAY", Validity::Ioc => "IOC" },
+    });
+    if matches!(updated.order_type, OrderType::Limit | OrderType::StopLoss) {
+        body["price"] = json!(updated.price.unwrap_or_default());
+    }
+    if matches!(
+        updated.order_type,
+        OrderType::StopLoss | OrderType::StopLossMarket
+    ) {
+        body["triggerPrice"] = json!(updated.trigger_price.unwrap_or_default());
     }
     body
 }
@@ -152,8 +207,8 @@ pub fn order_payload(req: &OrderRequest, client_id: &str, security_id: &str) -> 
 fn status_from_dhan(s: &str) -> OrderStatus {
     match s {
         "TRADED" => OrderStatus::Complete,
-        "PENDING" | "TRANSIT" | "PART_TRADED" => OrderStatus::Open,
-        "CANCELLED" => OrderStatus::Cancelled,
+        "PENDING" | "TRANSIT" | "PART_TRADED" | "MODIFIED" | "TRIGGERED" => OrderStatus::Open,
+        "CANCELLED" | "EXPIRED" => OrderStatus::Cancelled,
         "REJECTED" => OrderStatus::Rejected,
         _ => OrderStatus::Unknown,
     }
@@ -171,6 +226,54 @@ struct DhanOrder {
     #[serde(default)]
     traded_quantity: u32,
     traded_price: Option<Decimal>,
+    correlation_id: Option<String>,
+}
+
+impl DhanOrder {
+    fn into_broker_order(self) -> Option<BrokerOrder> {
+        let exchange = exchange_from_segment(&self.exchange_segment)?;
+        Some(BrokerOrder {
+            broker_order_id: BrokerOrderId(self.order_id),
+            client_order_id: self
+                .correlation_id
+                .as_deref()
+                .and_then(client_order_id_from_correlation),
+            instrument: InstrumentKey::new(exchange, self.trading_symbol.unwrap_or_default()),
+            side: if self.transaction_type == "SELL" {
+                Side::Sell
+            } else {
+                Side::Buy
+            },
+            quantity: self.quantity,
+            filled_quantity: self.traded_quantity,
+            // Dhan reports 0 for orders with no fills yet.
+            average_price: self.traded_price.filter(|p| !p.is_zero()),
+            status: status_from_dhan(&self.order_status),
+        })
+    }
+}
+
+/// Decodes `GET /v2/orders/external/{correlation-id}`. Dhan's docs do not
+/// say whether it returns one order or a list, so both are accepted.
+pub fn decode_order_by_correlation(v: Value) -> BrokerResult<Option<BrokerOrder>> {
+    let rows: Vec<DhanOrder> = match v {
+        Value::Null => vec![],
+        Value::Array(_) => decode(v)?,
+        other => vec![decode(other)?],
+    };
+    Ok(rows
+        .into_iter()
+        .next()
+        .and_then(DhanOrder::into_broker_order))
+}
+
+/// Decodes `GET /v2/orders`.
+pub fn decode_order_book(v: Value) -> BrokerResult<Vec<BrokerOrder>> {
+    let rows: Vec<DhanOrder> = decode(v)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(DhanOrder::into_broker_order)
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -190,55 +293,85 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> BrokerResult<T> {
     serde_json::from_value(v).map_err(|e| BrokerError::Decode(e.to_string()))
 }
 
+impl Dhan {
+    async fn post_order(&self, body: &Value) -> BrokerResult<BrokerOrderId> {
+        let resp = self
+            .send(self.http.post(self.url("/v2/orders")).json(body))
+            .await?;
+        resp["orderId"]
+            .as_str()
+            .map(|s| BrokerOrderId(s.to_owned()))
+            .ok_or_else(|| BrokerError::Decode(resp.to_string()))
+    }
+
+    /// The order Dhan holds under this correlation id, if any.
+    async fn order_by_correlation(&self, correlation: &str) -> BrokerResult<Option<BrokerOrder>> {
+        let path = format!("/v2/orders/external/{correlation}");
+        match self.send(self.http.get(self.url(&path))).await {
+            Ok(v) => decode_order_by_correlation(v),
+            // Dhan answers an unknown id with an error body.
+            Err(BrokerError::Rejected(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[async_trait]
 impl ExecutionBroker for Dhan {
     fn id(&self) -> &'static str {
-        "dhan_sandbox"
+        DHAN_SANDBOX_ID
     }
 
-    async fn place_order(&self, req: &OrderRequest) -> BrokerResult<OrderId> {
+    async fn place_order(
+        &self,
+        client_order_id: &ClientOrderId,
+        req: &OrderRequest,
+    ) -> BrokerResult<BrokerOrderId> {
         req.validate().map_err(BrokerError::Rejected)?;
         let sec_id = self
             .symbols
             .broker_symbol(&req.instrument)
             .ok_or_else(|| BrokerError::UnknownInstrument(req.instrument.clone()))?;
-        let body = order_payload(req, &self.cfg.client_id, &sec_id);
-        let resp = self
-            .send(self.http.post(self.url("/v2/orders")).json(&body))
-            .await?;
-        resp["orderId"]
-            .as_str()
-            .map(|s| OrderId(s.to_owned()))
-            .ok_or_else(|| BrokerError::Decode(resp.to_string()))
+        let body = order_payload(req, &self.cfg.client_id, &sec_id, client_order_id);
+        match self.post_order(&body).await {
+            Err(BrokerError::Network(first)) => {
+                // The order may have reached Dhan before the connection
+                // dropped: look it up before sending it again.
+                let correlation = correlation_id(client_order_id);
+                if let Some(found) = self.order_by_correlation(&correlation).await? {
+                    return Ok(found.broker_order_id);
+                }
+                tracing::warn!(order = %client_order_id, error = %first, "retrying order after a network error");
+                self.post_order(&body).await
+            }
+            other => other,
+        }
     }
 
-    async fn cancel_order(&self, id: &OrderId) -> BrokerResult<()> {
+    async fn modify_order(&self, id: &BrokerOrderId, updated: &OrderRequest) -> BrokerResult<()> {
+        updated.validate().map_err(BrokerError::Rejected)?;
+        let body = modify_payload(id, updated, &self.cfg.client_id);
+        self.send(
+            self.http
+                .put(self.url(&format!("/v2/orders/{id}")))
+                .json(&body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn cancel_order(&self, id: &BrokerOrderId) -> BrokerResult<()> {
         self.send(self.http.delete(self.url(&format!("/v2/orders/{id}"))))
             .await?;
         Ok(())
     }
 
-    async fn orders(&self) -> BrokerResult<Vec<Order>> {
-        let rows: Vec<DhanOrder> = decode(self.send(self.http.get(self.url("/v2/orders"))).await?)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|o| {
-                let exchange = exchange_from_segment(&o.exchange_segment)?;
-                Some(Order {
-                    id: OrderId(o.order_id),
-                    instrument: InstrumentKey::new(exchange, o.trading_symbol.unwrap_or_default()),
-                    side: if o.transaction_type == "SELL" {
-                        Side::Sell
-                    } else {
-                        Side::Buy
-                    },
-                    quantity: o.quantity,
-                    filled_quantity: o.traded_quantity,
-                    average_price: o.traded_price,
-                    status: status_from_dhan(&o.order_status),
-                })
-            })
-            .collect())
+    async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
+        decode_order_book(self.send(self.http.get(self.url("/v2/orders"))).await?)
+    }
+
+    fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
+        self.updates.subscribe()
     }
 
     async fn positions(&self) -> BrokerResult<Vec<Position>> {
@@ -262,51 +395,229 @@ impl ExecutionBroker for Dhan {
     }
 }
 
+/// The Dhan sandbox as an entry in the order slot.
+pub struct DhanPlugin {
+    broker: Option<Arc<Dhan>>,
+    session: SessionFlag,
+}
+
+impl DhanPlugin {
+    /// `None` until the sandbox client id and token are stored (P-04).
+    pub fn new(cfg: Option<DhanConfig>, symbols: Arc<dyn SymbolMap>) -> Self {
+        let session = SessionFlag::new(if cfg.is_some() {
+            SessionStatus::LoggedIn
+        } else {
+            SessionStatus::NotSetUp
+        });
+        let broker = cfg.map(|cfg| Arc::new(Dhan::new(cfg, symbols, session.clone())));
+        Self { broker, session }
+    }
+}
+
+impl BrokerPlugin for DhanPlugin {
+    fn id(&self) -> &'static str {
+        DHAN_SANDBOX_ID
+    }
+    fn display_name(&self) -> &'static str {
+        "Dhan sandbox"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            orders: true,
+            sandbox: true,
+            ..Capabilities::default()
+        }
+    }
+    fn session_status(&self) -> SessionStatus {
+        self.session.get()
+    }
+    fn execution(&self) -> Option<Arc<dyn ExecutionBroker>> {
+        self.broker.clone().map(|b| b as Arc<dyn ExecutionBroker>)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
 
-    #[test]
-    fn limit_order_payload_matches_dhan_v2() {
-        let req = OrderRequest {
+    fn req(
+        order_type: OrderType,
+        price: Option<Decimal>,
+        trigger: Option<Decimal>,
+    ) -> OrderRequest {
+        OrderRequest {
             instrument: InstrumentKey::new(Exchange::Nse, "INFY"),
             side: Side::Buy,
             quantity: 5,
-            order_type: OrderType::Limit,
+            order_type,
             product: Product::Mis,
-            price: Some(dec!(1501.5)),
-            trigger_price: None,
+            price,
+            trigger_price: trigger,
             validity: Validity::Day,
             tag: Some("ema-cross".into()),
-        };
-        let body = order_payload(&req, "1000000001", "1594");
+        }
+    }
+
+    fn fixture(name: &str) -> Value {
+        let path = format!("{}/../../testdata/dhan/{name}", env!("CARGO_MANIFEST_DIR"));
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn limit_order_payload_matches_dhan_v2() {
+        let id = ClientOrderId::new();
+        let body = order_payload(
+            &req(OrderType::Limit, Some(dec!(1501.5)), None),
+            "1000000001",
+            "1594",
+            &id,
+        );
         assert_eq!(body["exchangeSegment"], "NSE_EQ");
         assert_eq!(body["productType"], "INTRADAY");
         assert_eq!(body["orderType"], "LIMIT");
         assert_eq!(body["securityId"], "1594");
         assert_eq!(body["price"], "1501.5");
         assert!(body.get("triggerPrice").is_none());
-        assert_eq!(body["correlationId"], "ema-cross");
+        // Prism's id, not the strategy tag, is the correlation id.
+        assert_eq!(body["correlationId"], correlation_id(&id));
     }
 
     #[test]
     fn market_order_has_no_price() {
-        let req = OrderRequest {
-            instrument: InstrumentKey::new(Exchange::Nfo, "NIFTY26DECFUT"),
-            side: Side::Sell,
-            quantity: 75,
-            order_type: OrderType::Market,
-            product: Product::Nrml,
-            price: None,
-            trigger_price: None,
-            validity: Validity::Day,
-            tag: None,
-        };
-        let body = order_payload(&req, "1", "35000");
+        let mut r = req(OrderType::Market, None, None);
+        r.instrument = InstrumentKey::new(Exchange::Nfo, "NIFTY26DECFUT");
+        r.side = Side::Sell;
+        r.product = Product::Nrml;
+        let body = order_payload(&r, "1", "35000", &ClientOrderId::new());
         assert_eq!(body["exchangeSegment"], "NSE_FNO");
         assert_eq!(body["productType"], "MARGIN");
         assert!(body.get("price").is_none());
+    }
+
+    #[test]
+    fn correlation_id_fits_dhan_and_round_trips() {
+        for _ in 0..100 {
+            let id = ClientOrderId::new();
+            let c = correlation_id(&id);
+            assert_eq!(c.len(), 22);
+            assert!(
+                c.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+            );
+            assert_eq!(client_order_id_from_correlation(&c), Some(id));
+        }
+        assert_eq!(client_order_id_from_correlation("ema-cross"), None);
+        assert_eq!(client_order_id_from_correlation(""), None);
+    }
+
+    #[test]
+    fn modify_payload_for_each_order_type() {
+        let id = BrokerOrderId("112111182198".into());
+        let limit = modify_payload(&id, &req(OrderType::Limit, Some(dec!(1502)), None), "1");
+        assert_eq!(limit["orderId"], "112111182198");
+        assert_eq!(limit["dhanClientId"], "1");
+        assert_eq!(limit["orderType"], "LIMIT");
+        assert_eq!(limit["quantity"], 5);
+        assert_eq!(limit["validity"], "DAY");
+        assert_eq!(limit["price"], "1502");
+        assert!(limit.get("triggerPrice").is_none());
+
+        let sl = modify_payload(
+            &id,
+            &req(OrderType::StopLoss, Some(dec!(1490)), Some(dec!(1495))),
+            "1",
+        );
+        assert_eq!(sl["orderType"], "STOP_LOSS");
+        assert_eq!(sl["price"], "1490");
+        assert_eq!(sl["triggerPrice"], "1495");
+
+        let slm = modify_payload(
+            &id,
+            &req(OrderType::StopLossMarket, None, Some(dec!(1495))),
+            "1",
+        );
+        assert_eq!(slm["orderType"], "STOP_LOSS_MARKET");
+        assert!(slm.get("price").is_none());
+        assert_eq!(slm["triggerPrice"], "1495");
+
+        let market = modify_payload(&id, &req(OrderType::Market, None, None), "1");
+        assert_eq!(market["orderType"], "MARKET");
+        assert!(market.get("price").is_none());
+        assert!(market.get("triggerPrice").is_none());
+    }
+
+    #[test]
+    fn decodes_the_recorded_order_book() {
+        let orders = decode_order_book(fixture("order_book.json")).unwrap();
+        assert_eq!(orders.len(), 3);
+
+        let ours = &orders[0];
+        assert_eq!(ours.broker_order_id.0, "112111182198");
+        let expected = client_order_id_from_correlation("AZQ0kbs8dSmBXQq1K9R0vQ");
+        assert!(expected.is_some());
+        assert_eq!(ours.client_order_id, expected);
+        assert_eq!(ours.status, OrderStatus::Open);
+        assert_eq!(ours.average_price, None);
+        assert_eq!(ours.instrument, InstrumentKey::new(Exchange::Nse, "INFY"));
+
+        let foreign = &orders[1];
+        assert_eq!(foreign.client_order_id, None);
+        assert_eq!(foreign.status, OrderStatus::Complete);
+        assert_eq!(foreign.side, Side::Sell);
+        assert_eq!(foreign.filled_quantity, 75);
+        assert_eq!(foreign.average_price, Some(dec!(24150.05)));
+
+        assert_eq!(orders[2].status, OrderStatus::Cancelled);
+    }
+
+    #[test]
+    fn decodes_order_by_correlation_as_object_or_list() {
+        let one = fixture("order_by_correlation.json");
+        let found = decode_order_by_correlation(one.clone()).unwrap().unwrap();
+        assert_eq!(found.broker_order_id.0, "112111182198");
+        assert_eq!(found.status, OrderStatus::Open);
+
+        let list = decode_order_by_correlation(Value::Array(vec![one])).unwrap();
+        assert_eq!(list.unwrap().broker_order_id.0, "112111182198");
+        assert_eq!(decode_order_by_correlation(json!([])).unwrap(), None);
+        assert_eq!(decode_order_by_correlation(Value::Null).unwrap(), None);
+    }
+
+    #[test]
+    fn maps_every_documented_status() {
+        for (dhan, ours) in [
+            ("TRANSIT", OrderStatus::Open),
+            ("PENDING", OrderStatus::Open),
+            ("PART_TRADED", OrderStatus::Open),
+            ("MODIFIED", OrderStatus::Open),
+            ("TRIGGERED", OrderStatus::Open),
+            ("TRADED", OrderStatus::Complete),
+            ("CANCELLED", OrderStatus::Cancelled),
+            ("EXPIRED", OrderStatus::Cancelled),
+            ("REJECTED", OrderStatus::Rejected),
+            ("SOMETHING_NEW", OrderStatus::Unknown),
+        ] {
+            assert_eq!(status_from_dhan(dhan), ours, "{dhan}");
+        }
+    }
+
+    #[test]
+    fn plugin_is_not_set_up_without_credentials() {
+        let symbols: Arc<dyn SymbolMap> = Arc::new(std::collections::HashMap::new());
+        let empty = DhanPlugin::new(None, symbols.clone());
+        assert_eq!(empty.session_status(), SessionStatus::NotSetUp);
+        assert!(empty.execution().is_none());
+
+        let cfg = DhanConfig {
+            client_id: "1000000001".into(),
+            access_token: "not-a-real-token".into(),
+        };
+        let ready = DhanPlugin::new(Some(cfg), symbols);
+        assert_eq!(ready.session_status(), SessionStatus::LoggedIn);
+        let caps = ready.capabilities();
+        assert!(caps.orders && caps.sandbox && !caps.order_updates && !caps.live_data);
+        assert_eq!(ready.execution().unwrap().id(), "dhan_sandbox");
     }
 
     #[test]

@@ -1,11 +1,19 @@
-//! The two broker-facing traits.
+//! Broker plugins and the traits they implement.
 //!
-//! Execution and market data are separate on purpose: on Indian brokers the
-//! order APIs are free and data is a paid add-on, so one broker can supply data
-//! (say Nuvama) while another receives the orders (say the Dhan sandbox).
+//! Execution, market data and history are separate on purpose: on Indian
+//! brokers the order APIs are free and data is a paid add-on, so one broker
+//! can supply data (say Nuvama) while another receives the orders (say the
+//! Dhan sandbox). Each broker crate exposes a [`BrokerPlugin`] that says
+//! which of these it offers.
 
 use async_trait::async_trait;
-use prism_core::{InstrumentKey, Order, OrderId, OrderRequest, Position, Tick};
+use chrono::{DateTime, Utc};
+use prism_core::{
+    BrokerOrder, BrokerOrderId, Candle, ClientOrderId, InstrumentKey, OrderRequest, OrderUpdate,
+    Position, Tick, Timeframe,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::broadcast;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,12 +36,31 @@ pub type BrokerResult<T> = Result<T, BrokerError>;
 
 #[async_trait]
 pub trait ExecutionBroker: Send + Sync {
-    /// Short id used in config and logs, e.g. `"dhan"`.
+    /// The plugin id, e.g. `"dhan_sandbox"`.
     fn id(&self) -> &'static str;
-    async fn place_order(&self, req: &OrderRequest) -> BrokerResult<OrderId>;
-    async fn cancel_order(&self, id: &OrderId) -> BrokerResult<()>;
-    async fn orders(&self) -> BrokerResult<Vec<Order>>;
+
+    /// Places an order under Prism's id. Placing the same `client_order_id`
+    /// twice must not create a second order at the broker.
+    async fn place_order(
+        &self,
+        client_order_id: &ClientOrderId,
+        req: &OrderRequest,
+    ) -> BrokerResult<BrokerOrderId>;
+
+    /// Changes an open order to `updated` (new price, trigger price or
+    /// quantity); the broker keeps the same order.
+    async fn modify_order(&self, id: &BrokerOrderId, updated: &OrderRequest) -> BrokerResult<()>;
+
+    async fn cancel_order(&self, id: &BrokerOrderId) -> BrokerResult<()>;
+
+    /// The broker's own order book for today.
+    async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>>;
+
     async fn positions(&self) -> BrokerResult<Vec<Position>>;
+
+    /// Every order change, pushed or found by polling. Each call gets its
+    /// own receiver on the same stream.
+    fn order_updates(&self) -> broadcast::Receiver<OrderUpdate>;
 }
 
 #[async_trait]
@@ -44,9 +71,22 @@ pub trait MarketData: Send + Sync {
     fn ticks(&self) -> broadcast::Receiver<Tick>;
 }
 
-/// Maps the platform's `NSE:INFY` to what a broker expects
-/// (for example a Dhan security id). Filled from the broker's
-/// daily instrument master.
+#[async_trait]
+pub trait HistorySource: Send + Sync {
+    fn id(&self) -> &'static str;
+    /// One bounded request for candles with bar starts in `[from, to)`.
+    /// Paging, pacing and back-off belong to the caller, not the plugin.
+    async fn fetch_candles(
+        &self,
+        instrument: &InstrumentKey,
+        timeframe: Timeframe,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> BrokerResult<Vec<Candle>>;
+}
+
+/// Maps the platform's `NSE:INFY` to what a broker expects (for example a
+/// Dhan security id). Filled from the symbol master.
 pub trait SymbolMap: Send + Sync {
     fn broker_symbol(&self, key: &InstrumentKey) -> Option<String>;
 }
@@ -54,5 +94,177 @@ pub trait SymbolMap: Send + Sync {
 impl SymbolMap for std::collections::HashMap<InstrumentKey, String> {
     fn broker_symbol(&self, key: &InstrumentKey) -> Option<String> {
         self.get(key).cloned()
+    }
+}
+
+/// What a broker plugin can do. The engine only offers a broker in a picker
+/// slot it supports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub live_data: bool,
+    pub history: bool,
+    pub orders: bool,
+    /// Orders go to a test environment, never a live account.
+    pub sandbox: bool,
+    /// The broker pushes order updates itself; without it, it is polled.
+    pub order_updates: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatus {
+    LoggedIn,
+    Expired,
+    NotSetUp,
+}
+
+/// A session status shared between a plugin and its adapters, so an
+/// adapter that sees a 401 can mark the plugin `Expired`.
+#[derive(Debug, Clone)]
+pub struct SessionFlag(Arc<AtomicU8>);
+
+impl SessionFlag {
+    pub fn new(status: SessionStatus) -> Self {
+        Self(Arc::new(AtomicU8::new(Self::encode(status))))
+    }
+
+    pub fn get(&self) -> SessionStatus {
+        match self.0.load(Ordering::SeqCst) {
+            0 => SessionStatus::LoggedIn,
+            1 => SessionStatus::Expired,
+            _ => SessionStatus::NotSetUp,
+        }
+    }
+
+    pub fn set(&self, status: SessionStatus) {
+        self.0.store(Self::encode(status), Ordering::SeqCst);
+    }
+
+    fn encode(status: SessionStatus) -> u8 {
+        match status {
+            SessionStatus::LoggedIn => 0,
+            SessionStatus::Expired => 1,
+            SessionStatus::NotSetUp => 2,
+        }
+    }
+}
+
+/// One broker's integration: what it can do, whether you are logged in, and
+/// the adapters it provides.
+pub trait BrokerPlugin: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn display_name(&self) -> &'static str;
+    fn capabilities(&self) -> Capabilities;
+    fn session_status(&self) -> SessionStatus;
+
+    fn market_data(&self) -> Option<Arc<dyn MarketData>> {
+        None
+    }
+    fn history(&self) -> Option<Arc<dyn HistorySource>> {
+        None
+    }
+    fn execution(&self) -> Option<Arc<dyn ExecutionBroker>> {
+        None
+    }
+}
+
+/// The broker plugins the engine knows about, in display order. The engine
+/// builds it from each broker crate's plugin.
+#[derive(Default, Clone)]
+pub struct Registry {
+    plugins: Vec<Arc<dyn BrokerPlugin>>,
+}
+
+impl Registry {
+    pub fn new(plugins: Vec<Arc<dyn BrokerPlugin>>) -> Self {
+        Self { plugins }
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Arc<dyn BrokerPlugin>> {
+        self.plugins.iter().find(|p| p.id() == id)
+    }
+
+    pub fn all(&self) -> &[Arc<dyn BrokerPlugin>] {
+        &self.plugins
+    }
+
+    /// Plugins whose capabilities pass `needs`, e.g. `|c| c.orders`.
+    pub fn with(&self, needs: impl Fn(&Capabilities) -> bool) -> Vec<Arc<dyn BrokerPlugin>> {
+        self.plugins
+            .iter()
+            .filter(|p| needs(&p.capabilities()))
+            .cloned()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake {
+        id: &'static str,
+        caps: Capabilities,
+        session: SessionFlag,
+    }
+
+    impl BrokerPlugin for Fake {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn display_name(&self) -> &'static str {
+            self.id
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.caps
+        }
+        fn session_status(&self) -> SessionStatus {
+            self.session.get()
+        }
+    }
+
+    fn registry() -> Registry {
+        let data = Capabilities {
+            live_data: true,
+            history: true,
+            ..Capabilities::default()
+        };
+        let orders = Capabilities {
+            orders: true,
+            sandbox: true,
+            ..Capabilities::default()
+        };
+        Registry::new(vec![
+            Arc::new(Fake {
+                id: "data",
+                caps: data,
+                session: SessionFlag::new(SessionStatus::LoggedIn),
+            }),
+            Arc::new(Fake {
+                id: "orders",
+                caps: orders,
+                session: SessionFlag::new(SessionStatus::NotSetUp),
+            }),
+        ])
+    }
+
+    #[test]
+    fn filters_by_capability() {
+        let r = registry();
+        let ids = |v: Vec<Arc<dyn BrokerPlugin>>| v.iter().map(|p| p.id()).collect::<Vec<_>>();
+        assert_eq!(ids(r.with(|c| c.orders)), ["orders"]);
+        assert_eq!(ids(r.with(|c| c.live_data)), ["data"]);
+        assert!(r.with(|c| c.live_data && c.orders).is_empty());
+        assert!(r.get("orders").is_some());
+        assert!(r.get("kite").is_none());
+    }
+
+    #[test]
+    fn session_flag_is_shared() {
+        let flag = SessionFlag::new(SessionStatus::LoggedIn);
+        let adapter_copy = flag.clone();
+        adapter_copy.set(SessionStatus::Expired);
+        assert_eq!(flag.get(), SessionStatus::Expired);
+        flag.set(SessionStatus::NotSetUp);
+        assert_eq!(adapter_copy.get(), SessionStatus::NotSetUp);
     }
 }
