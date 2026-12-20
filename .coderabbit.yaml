@@ -1,0 +1,126 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit review settings for Prism. The hard rules come from CLAUDE.md;
+# the pre-merge checks below turn them into blocking checks.
+language: en-US
+tone_instructions: "Be direct and brief. Cite the spec section, ADR or CLAUDE.md rule a finding rests on."
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  review_status: true
+  collapse_walkthrough: true
+  sequence_diagrams: true
+  assess_linked_issues: true
+  related_issues: true
+  related_prs: true
+  suggested_labels: false
+  suggested_reviewers: false
+  poem: false
+  in_progress_fortune: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+
+  path_filters:
+    - "!**/Cargo.lock"
+    - "!**/target/**"
+
+  path_instructions:
+    - path: "**/*.rs"
+      instructions: |
+        - Money (prices, money quantities, charges, P&L) must be rust_decimal::Decimal, never f32/f64, including when parsing broker JSON.
+        - Market logic uses IST (sessions start 09:15 IST); stored and transmitted times are UTC.
+        - Secrets (tokens, API keys, client secrets) must never reach logs, Debug/Display output, files, SQLite or error messages.
+        - Flag unwrap/expect outside tests unless an invariant makes it impossible to fail, and say what the invariant is.
+        - Tests are unit tests only; broker adapters are tested against JSON in testdata/, never against live APIs.
+    - path: "crates/broker-*/**"
+      instructions: |
+        - Orders may only go to the paper broker or a broker sandbox. Flag any live broker base URL (for example api.dhan.co) or any switch that could reach one (docs/adr/0003).
+        - Logic ported from OpenAlgo keeps the attribution comment at the top of the file, and NOTICE names the OpenAlgo commit used.
+        - Every order carries Prism's client order id to the broker where it supports one; a retry must not place a second order (docs/adr/0001).
+    - path: "crates/oms/**"
+      instructions: |
+        - Every order passes the risk limits and the kill switch before reaching a broker. The kill switch blocks new orders only.
+        - The OMS owns order ids; a repeated client order id returns the existing order (docs/adr/0001).
+    - path: "crates/store/**"
+      instructions: |
+        - Migrations are append-only: never edit a migration that has shipped; add a new one.
+        - Money and prices are TEXT holding the Decimal string; timestamps are INTEGER UTC milliseconds (docs/adr/0002). No REAL columns for money.
+    - path: "crates/engine/**"
+      instructions: |
+        - The engine binds 127.0.0.1 only and every route except /health and the login callbacks checks x-api-key.
+        - Error responses use {"status":"error","code":...,"message":...} (docs/SPEC.md, Engine API).
+    - path: "testdata/**"
+      instructions: |
+        - Fixtures must hold no real tokens, client ids, account numbers or personal data. Flag anything that looks like a live credential.
+    - path: "docs/**"
+      instructions: |
+        - docs/SPEC.md is the source of truth. Flag code changes in the same PR that contradict it, and spec changes that leave the decision log or tickets inconsistent.
+    - path: ".github/workflows/**"
+      instructions: |
+        - Never print secrets; pin third-party actions to a major version or SHA; keep CI on Linux, macOS and Windows.
+
+  tools:
+    clippy:
+      enabled: true
+    gitleaks:
+      enabled: true
+    actionlint:
+      enabled: true
+    markdownlint:
+      enabled: true
+    yamllint:
+      enabled: true
+    shellcheck:
+      enabled: true
+    # The migrations are SQLite; sqlfluff's default dialect misreads them.
+    sqlfluff:
+      enabled: false
+
+  pre_merge_checks:
+    title:
+      mode: warning
+      requirements: "Ticket PRs are titled 'P-XX: short summary' with the ticket id from docs/TICKETS.md."
+    custom_checks:
+      - name: "No live orders"
+        mode: error
+        instructions: |
+          Fail if the change adds or enables a way to place, modify or cancel an order on a live broker account: a live broker base URL, a live/sandbox switch, or a config value that selects a live endpoint. Only the paper broker and broker sandboxes may receive orders in the MVP.
+      - name: "Money is Decimal"
+        mode: error
+        instructions: |
+          Fail if prices, money quantities, charges or P&L are held, computed, parsed or stored as f32/f64 or as a SQLite REAL column. rust_decimal::Decimal is required.
+      - name: "Secrets stay in the keychain"
+        mode: error
+        instructions: |
+          Fail if API keys, secrets, session tokens, passwords or TOTP secrets are written to config files, logs, SQLite, tests, fixtures or committed files, or if a token can appear unredacted in log or error output. Secrets live only in the OS keychain under service "prism".
+      - name: "No automated broker login"
+        mode: error
+        instructions: |
+          Fail if the change stores broker passwords or TOTP secrets, or automates entering them. Login is the guided browser flow in docs/SPEC.md.
+      - name: "OpenAlgo attribution"
+        mode: warning
+        instructions: |
+          If code is ported from OpenAlgo, the file keeps an attribution comment at the top and NOTICE lists it with the OpenAlgo commit used.
+      - name: "Ticket status"
+        mode: warning
+        instructions: |
+          If the PR closes a ticket from docs/TICKETS.md (title 'P-XX: ...'), the ticket's Status in docs/TICKETS.md is updated in the same PR.
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "CLAUDE.md"
+      - "GLOSSARY.md"
+      - "docs/SPEC.md"
+      - "docs/adr/*.md"
+  learnings:
+    scope: local
