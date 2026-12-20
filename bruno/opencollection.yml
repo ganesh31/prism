@@ -1,0 +1,19 @@
+opencollection: 1.0.0
+
+info:
+  name: Prism engine
+
+request:
+  variables:
+    - name: baseUrl
+      value: http://127.0.0.1:5005
+
+docs:
+  content: Requests and checks for the prism-engine REST API (`/api/v1`). Run the engine first (`cargo run -p prism-engine`), then run the collection with the `local` environment. The API key is read from `PRISM_API_KEY` in `bruno/.env` (gitignored); see `bruno/README.md`.
+  type: text/markdown
+bundled: false
+extensions:
+  bruno:
+    ignore:
+      - node_modules
+      - .git

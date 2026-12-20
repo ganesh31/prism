@@ -39,6 +39,11 @@ cargo test --workspace
 Tests are unit tests only (per the spec). Broker adapters are tested against
 recorded JSON in `testdata/`, never against live APIs.
 
+Engine REST APIs are tried out through the Bruno collection in `bruno/` (see
+`bruno/README.md`). A PR that adds or changes an endpoint updates its request
+and checks there. The API key comes from the gitignored `bruno/.env`, never
+from a committed file.
+
 ## OpenAlgo reference
 
 Broker mappings, login flows and API shapes are ported from OpenAlgo
