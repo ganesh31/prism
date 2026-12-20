@@ -2,7 +2,7 @@
 //! broker sessions and exposes a small OpenAlgo-style REST API
 //! (`/api/v1/...`) on 127.0.0.1.
 //!
-//! Until the broker picker (P-05) lands, orders go to the paper broker.
+//! Orders go to the broker in the picker's order slot (paper by default).
 //! Risk limits come from the `risk` settings row in SQLite; the API key and
 //! broker credentials come from the OS keychain.
 
@@ -18,7 +18,7 @@ use axum::{
 use prism_broker::{BrokerPlugin, Registry};
 use prism_broker_dhan::{DhanConfig, DhanPlugin};
 use prism_core::*;
-use prism_oms::{Oms, OmsError, PaperBroker, PaperPlugin, RiskLimits};
+use prism_oms::{Oms, OmsError, PaperBroker, PaperPlugin, Picker, PickerSettings, RiskLimits};
 use prism_secrets::{ExposeSecret, KeychainStore, SecretName, SecretStore, SecretString, names};
 use serde::Deserialize;
 use serde_json::json;
@@ -26,6 +26,9 @@ use std::sync::Arc;
 
 struct AppState {
     oms: Oms,
+    /// Read and changed through the settings API (P-19).
+    #[allow(dead_code)]
+    picker: std::sync::Mutex<Picker>,
     api_key: SecretString,
 }
 
@@ -123,8 +126,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(db = %data_dir.join(prism_store::DB_FILE).display(), "database ready");
     let limits: RiskLimits = store.load_settings()?;
 
-    // Dhan has no security ids until the symbol master (P-06), and orders
-    // stay on paper until the picker (P-05) can switch them.
+    // Dhan has no security ids until the symbol master (P-06): it can be
+    // picked, but its orders are rejected as unknown instruments until then.
     let dhan = DhanPlugin::new(
         dhan_config(secrets.as_ref())?,
         Arc::new(std::collections::HashMap::new()),
@@ -134,14 +137,26 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(PaperPlugin::new(Arc::new(PaperBroker::default()))),
         Arc::new(dhan),
     ]);
-    let broker = registry
+    let paper = registry
         .get(prism_oms::PAPER_ID)
         .and_then(|p| p.execution())
         .expect("paper always has an execution broker");
-    tracing::info!(broker = broker.id(), "broker ready");
+    let oms = Oms::new(paper, limits);
+    let saved: PickerSettings = store.load_settings()?;
+    // A broker that is only logged out falls back for this run; the saved
+    // row keeps your choice until you change it.
+    let picker_store = store.clone();
+    let picker = Picker::restore(registry, saved, &oms)
+        .with_saver(move |s| picker_store.save_settings(s).map_err(|e| e.to_string()));
+    tracing::info!(
+        order_broker = %picker.settings().order_broker,
+        data_broker = ?picker.settings().data_broker,
+        "broker picker ready"
+    );
 
     let state = Arc::new(AppState {
-        oms: Oms::new(broker, limits),
+        oms,
+        picker: std::sync::Mutex::new(picker),
         api_key,
     });
 
@@ -251,13 +266,15 @@ async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl Int
     if !authorized(&st, &headers, None) {
         return error(StatusCode::UNAUTHORIZED, "invalid api key");
     }
-    match st.oms.broker().positions().await {
-        Ok(p) => (
-            StatusCode::OK,
-            Json(json!({ "status": "success", "data": p })),
-        ),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e),
-    }
+    let book = st.oms.positions().await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "success",
+            "data": book.positions,
+            "unavailable": book.unavailable,
+        })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -319,8 +336,14 @@ mod tests {
     }
 
     fn state(key: &str) -> AppState {
+        let paper = Arc::new(PaperBroker::default());
+        let oms = Oms::new(paper.clone(), RiskLimits::default());
+        let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
+        let picker =
+            std::sync::Mutex::new(Picker::restore(registry, PickerSettings::default(), &oms));
         AppState {
-            oms: Oms::new(Arc::new(PaperBroker::default()), RiskLimits::default()),
+            oms,
+            picker,
             api_key: SecretString::from(key),
         }
     }

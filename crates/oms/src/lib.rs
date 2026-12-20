@@ -5,20 +5,23 @@
 //! keyed by it, whichever broker the order went to.
 
 mod paper;
+mod picker;
 mod risk;
 
 pub use paper::{PAPER_ID, PaperBroker, PaperPlugin};
+pub use picker::{Picker, PickerError, PickerSettings, Slot, Switch};
 pub use risk::{RiskError, RiskLimits};
 
 use chrono::Utc;
 use prism_broker::{BrokerError, ExecutionBroker};
 use prism_core::{
     BrokerOrderId, ClientOrderId, Order, OrderModify, OrderRequest, OrderStatus, OrderUpdate,
+    Position,
 };
 use rust_decimal::Decimal;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use tokio::sync::broadcast::{self, error::TryRecvError};
 
 #[derive(Debug, thiserror::Error)]
@@ -33,32 +36,166 @@ pub enum OmsError {
     NotFound(ClientOrderId),
     #[error("order is {0:?}, not open")]
     NotOpen(OrderStatus),
+    #[error("order went to broker {0:?}, which the engine no longer has")]
+    BrokerGone(String),
+    #[error("a different broker already uses the id {0:?}")]
+    BrokerConflict(&'static str),
 }
 
+/// A position and the broker that holds it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct BrokerPosition {
+    pub broker_id: &'static str,
+    #[serde(flatten)]
+    pub position: Position,
+}
+
+/// Positions at every broker the OMS has sent orders to, so a position
+/// stays visible after the order broker changes.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct PositionBook {
+    pub positions: Vec<BrokerPosition>,
+    /// Brokers whose positions could not be read, with the reason.
+    pub unavailable: Vec<(&'static str, String)>,
+}
+
+/// How long one broker gets to report its positions.
+pub const POSITIONS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct Oms {
-    broker: Arc<dyn ExecutionBroker>,
+    /// Where new orders go: the picker's order slot. Swappable at runtime.
+    route: RwLock<Arc<dyn ExecutionBroker>>,
+    /// Every broker that has held the route, by id, so orders placed before
+    /// a switch are still modified and cancelled at the broker that has them.
+    brokers: Mutex<HashMap<&'static str, Arc<dyn ExecutionBroker>>>,
     limits: RiskLimits,
     halted: AtomicBool,
     /// In memory until orders are stored in SQLite (P-13). UUIDv7 keys keep
     /// it in creation order.
     book: Mutex<BTreeMap<ClientOrderId, Order>>,
-    updates: Mutex<broadcast::Receiver<OrderUpdate>>,
+    /// One update stream per broker in `brokers`.
+    updates: Mutex<Vec<broadcast::Receiver<OrderUpdate>>>,
 }
 
 impl Oms {
     pub fn new(broker: Arc<dyn ExecutionBroker>, limits: RiskLimits) -> Self {
-        let updates = Mutex::new(broker.order_updates());
-        Self {
-            broker,
+        let oms = Self {
+            route: RwLock::new(broker.clone()),
+            brokers: Mutex::default(),
             limits,
             halted: AtomicBool::new(false),
             book: Mutex::default(),
-            updates,
+            updates: Mutex::default(),
+        };
+        oms.remember(broker)
+            .expect("an empty OMS has no broker to conflict with");
+        oms
+    }
+
+    /// The broker new orders go to.
+    pub fn broker(&self) -> Arc<dyn ExecutionBroker> {
+        self.route
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sends new orders to `broker` from now on, without a restart. Orders
+    /// already at the previous broker stay there and stay in the book.
+    /// Returns the previous broker's id. A different broker object that
+    /// reuses a known id is refused: orders already placed would otherwise
+    /// be modified and cancelled at the wrong object.
+    pub fn set_broker(&self, broker: Arc<dyn ExecutionBroker>) -> Result<&'static str, OmsError> {
+        self.drain_updates();
+        self.remember(broker.clone())?;
+        let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
+        let previous = route.id();
+        *route = broker;
+        if previous != route.id() {
+            tracing::info!(from = previous, to = route.id(), "order broker switched");
+        }
+        Ok(previous)
+    }
+
+    /// Positions at every broker the OMS has used, by broker id. Each
+    /// broker gets [`POSITIONS_DEADLINE`]; one that misses it is listed as
+    /// unavailable so a stalled broker can't hold up the others.
+    pub async fn positions(&self) -> PositionBook {
+        self.positions_within(POSITIONS_DEADLINE).await
+    }
+
+    async fn positions_within(&self, deadline: std::time::Duration) -> PositionBook {
+        let mut brokers: Vec<_> = self
+            .brokers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        brokers.sort_by_key(|b| b.id());
+        let mut book = PositionBook::default();
+        for broker in brokers {
+            match tokio::time::timeout(deadline, broker.positions()).await {
+                Err(_) => book
+                    .unavailable
+                    .push((broker.id(), format!("no answer within {deadline:?}"))),
+                Ok(Err(e)) => book.unavailable.push((broker.id(), e.to_string())),
+                Ok(Ok(list)) => {
+                    book.positions
+                        .extend(list.into_iter().map(|position| BrokerPosition {
+                            broker_id: broker.id(),
+                            position,
+                        }))
+                }
+            }
+        }
+        book
+    }
+
+    /// Orders at `broker_id` that may still change: pending, open or
+    /// unknown. The app warns before switching away while there are any.
+    pub fn live_orders_at(&self, broker_id: &str) -> usize {
+        self.orders()
+            .iter()
+            .filter(|o| o.broker_id == broker_id && !o.status.is_final())
+            .count()
+    }
+
+    /// Whether `set_broker(broker)` would be accepted, without changing
+    /// anything.
+    pub fn check_route(&self, broker: &Arc<dyn ExecutionBroker>) -> Result<(), OmsError> {
+        let brokers = self.brokers.lock().unwrap_or_else(PoisonError::into_inner);
+        match brokers.get(broker.id()) {
+            Some(known) if !Arc::ptr_eq(known, broker) => {
+                Err(OmsError::BrokerConflict(broker.id()))
+            }
+            _ => Ok(()),
         }
     }
 
-    pub fn broker(&self) -> &Arc<dyn ExecutionBroker> {
-        &self.broker
+    fn remember(&self, broker: Arc<dyn ExecutionBroker>) -> Result<(), OmsError> {
+        let mut brokers = self.brokers.lock().unwrap_or_else(PoisonError::into_inner);
+        match brokers.get(broker.id()) {
+            Some(known) if Arc::ptr_eq(known, &broker) => Ok(()),
+            Some(_) => Err(OmsError::BrokerConflict(broker.id())),
+            None => {
+                self.updates
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(broker.order_updates());
+                brokers.insert(broker.id(), broker);
+                Ok(())
+            }
+        }
+    }
+
+    fn broker_for(&self, order: &Order) -> Result<Arc<dyn ExecutionBroker>, OmsError> {
+        self.brokers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(order.broker_id.as_str())
+            .cloned()
+            .ok_or_else(|| OmsError::BrokerGone(order.broker_id.clone()))
     }
 
     /// Places an order. A `client_order_id` already in the book returns
@@ -71,6 +208,8 @@ impl Oms {
         last_price: Option<Decimal>,
     ) -> Result<Order, OmsError> {
         self.drain_updates();
+        // Taken once, so a switch mid-call cannot split the order.
+        let broker = self.broker();
         let id = client_order_id.unwrap_or_default();
         {
             let mut book = self.lock_book();
@@ -87,7 +226,7 @@ impl Oms {
                 id,
                 Order {
                     client_order_id: id,
-                    broker_id: self.broker.id().to_owned(),
+                    broker_id: broker.id().to_owned(),
                     broker_order_id: None,
                     request: req.clone(),
                     status: OrderStatus::Pending,
@@ -99,7 +238,7 @@ impl Oms {
             );
         }
 
-        let result = self.broker.place_order(&id, req).await;
+        let result = broker.place_order(&id, req).await;
         let order = {
             let mut book = self.lock_book();
             let order = book.get_mut(&id).expect("pending order stays in the book");
@@ -139,7 +278,9 @@ impl Oms {
         let (order, broker_order_id) = self.open_order(id)?;
         let updated = change.apply_to(&order.request);
         self.limits.check(&updated, None)?;
-        self.broker.modify_order(&broker_order_id, &updated).await?;
+        self.broker_for(&order)?
+            .modify_order(&broker_order_id, &updated)
+            .await?;
         let mut book = self.lock_book();
         let order = book.get_mut(id).ok_or(OmsError::NotFound(*id))?;
         order.request = updated;
@@ -150,8 +291,10 @@ impl Oms {
     /// Asks the broker to cancel an open order. The order turns
     /// `Cancelled` when the broker's update says so.
     pub async fn cancel(&self, id: &ClientOrderId) -> Result<Order, OmsError> {
-        let (_, broker_order_id) = self.open_order(id)?;
-        self.broker.cancel_order(&broker_order_id).await?;
+        let (order, broker_order_id) = self.open_order(id)?;
+        self.broker_for(&order)?
+            .cancel_order(&broker_order_id)
+            .await?;
         self.drain_updates();
         self.order(id).ok_or(OmsError::NotFound(*id))
     }
@@ -197,14 +340,16 @@ impl Oms {
 
     /// Applies every order update the broker has sent since the last call.
     fn drain_updates(&self) {
-        let mut rx = self.updates.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            match rx.try_recv() {
-                Ok(update) => self.apply(update),
-                Err(TryRecvError::Lagged(n)) => {
-                    tracing::warn!(missed = n, "order updates lagged; statuses may be stale")
+        let mut streams = self.updates.lock().unwrap_or_else(PoisonError::into_inner);
+        for rx in streams.iter_mut() {
+            loop {
+                match rx.try_recv() {
+                    Ok(update) => self.apply(update),
+                    Err(TryRecvError::Lagged(n)) => {
+                        tracing::warn!(missed = n, "order updates lagged; statuses may be stale")
+                    }
+                    Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                 }
-                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
     }
@@ -487,6 +632,90 @@ mod tests {
         let after = oms.order(&order.client_order_id).unwrap();
         assert_eq!(after.status, OrderStatus::Cancelled);
         assert_eq!(after.filled_quantity, 0);
+    }
+
+    #[tokio::test]
+    async fn a_second_broker_object_with_a_known_id_is_refused() {
+        let first = Arc::new(PaperBroker::default());
+        let oms = Oms::new(first.clone(), RiskLimits::default());
+        let impostor = Arc::new(PaperBroker::default());
+        assert!(matches!(
+            oms.set_broker(impostor),
+            Err(OmsError::BrokerConflict("paper"))
+        ));
+        // The same object again is fine and changes nothing.
+        assert_eq!(oms.set_broker(first.clone()).unwrap(), "paper");
+        let order = oms
+            .submit(&limit_buy(1, dec!(10)), None, None)
+            .await
+            .unwrap();
+        assert_eq!(order.status, OrderStatus::Complete);
+        assert_eq!(first.orders().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn positions_stay_visible_after_a_switch() {
+        let oms = paper_oms();
+        oms.submit(&limit_buy(10, dec!(100)), None, None)
+            .await
+            .unwrap();
+        oms.set_broker(Arc::new(Resting::default())).unwrap();
+        let book = oms.positions().await;
+        assert_eq!(book.positions.len(), 1);
+        assert_eq!(book.positions[0].broker_id, "paper");
+        assert_eq!(book.positions[0].position.net_quantity, 10);
+        assert!(book.unavailable.is_empty());
+        let json = serde_json::to_value(&book.positions[0]).unwrap();
+        assert_eq!(json["broker_id"], "paper");
+        assert_eq!(json["net_quantity"], 10);
+    }
+
+    /// A broker whose positions call never answers.
+    struct Stalled;
+
+    #[async_trait]
+    impl ExecutionBroker for Stalled {
+        fn id(&self) -> &'static str {
+            "stalled"
+        }
+        async fn place_order(
+            &self,
+            _: &ClientOrderId,
+            _: &OrderRequest,
+        ) -> BrokerResult<BrokerOrderId> {
+            Err(BrokerError::Rejected("unused".into()))
+        }
+        async fn modify_order(&self, _: &BrokerOrderId, _: &OrderRequest) -> BrokerResult<()> {
+            Ok(())
+        }
+        async fn cancel_order(&self, _: &BrokerOrderId) -> BrokerResult<()> {
+            Ok(())
+        }
+        async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
+            Ok(vec![])
+        }
+        async fn positions(&self) -> BrokerResult<Vec<Position>> {
+            std::future::pending().await
+        }
+        fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
+            broadcast::channel(1).1
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_broker_does_not_hold_up_positions() {
+        let oms = paper_oms();
+        oms.submit(&limit_buy(10, dec!(100)), None, None)
+            .await
+            .unwrap();
+        oms.set_broker(Arc::new(Stalled)).unwrap();
+        let book = oms
+            .positions_within(std::time::Duration::from_millis(50))
+            .await;
+        assert_eq!(book.positions.len(), 1);
+        assert_eq!(book.positions[0].broker_id, "paper");
+        assert_eq!(book.unavailable.len(), 1);
+        assert_eq!(book.unavailable[0].0, "stalled");
     }
 
     #[tokio::test]
