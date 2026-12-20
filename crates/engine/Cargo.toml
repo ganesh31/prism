@@ -1,26 +1,24 @@
 [package]
-name = "td-engine"
-description = "Headless engine: runs on the static-IP VPS and serves the API"
+name = "prism-engine"
+description = "Engine: holds broker sessions and serves the local API to the desktop app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "prism-engine"
 path = "src/main.rs"
 
 [dependencies]
-td-core.workspace = true
-td-broker.workspace = true
-td-broker-dhan.workspace = true
-td-broker-kite.workspace = true
-td-oms.workspace = true
+prism-core.workspace = true
+prism-broker.workspace = true
+prism-oms.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

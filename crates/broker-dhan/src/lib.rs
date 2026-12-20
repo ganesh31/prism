@@ -1,26 +1,28 @@
-//! Dhan adapter (DhanHQ API v2).
+//! Dhan sandbox adapter (DhanHQ API v2).
+//!
+//! Sandbox only: the MVP places no live orders, so this crate knows no live
+//! Dhan URL and has no switch to one (see docs/adr/0003). The request
+//! mapping matches live Dhan, so Phase 2 adds a URL, not a new adapter.
 //!
 //! Field names and value mappings follow OpenAlgo's Dhan plugin
 //! (`broker/dhan/mapping/transform_data.py`, AGPL-3.0, (c) Rajandran R /
 //! marketcalls). See NOTICE.
 
 use async_trait::async_trait;
+use prism_broker::{BrokerError, BrokerResult, ExecutionBroker, SymbolMap};
+use prism_core::*;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use td_broker::{BrokerError, BrokerResult, ExecutionBroker, SymbolMap};
-use td_core::*;
 
-pub const LIVE_URL: &str = "https://api.dhan.co";
 /// Closed test environment for order flows. Not a paper-trading simulator.
 pub const SANDBOX_URL: &str = "https://sandbox.dhan.co";
 
 pub struct DhanConfig {
     pub client_id: String,
     pub access_token: String,
-    pub sandbox: bool,
 }
 
 pub struct Dhan {
@@ -40,12 +42,7 @@ impl Dhan {
     }
 
     fn url(&self, path: &str) -> String {
-        let base = if self.cfg.sandbox {
-            SANDBOX_URL
-        } else {
-            LIVE_URL
-        };
-        format!("{base}{path}")
+        format!("{SANDBOX_URL}{path}")
     }
 
     fn headers(&self) -> BrokerResult<HeaderMap> {
@@ -196,11 +193,7 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> BrokerResult<T> {
 #[async_trait]
 impl ExecutionBroker for Dhan {
     fn id(&self) -> &'static str {
-        if self.cfg.sandbox {
-            "dhan_sandbox"
-        } else {
-            "dhan"
-        }
+        "dhan_sandbox"
     }
 
     async fn place_order(&self, req: &OrderRequest) -> BrokerResult<OrderId> {

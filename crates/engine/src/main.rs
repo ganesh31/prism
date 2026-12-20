@@ -1,13 +1,10 @@
-//! prism-engine: holds the broker session and exposes a small
-//! OpenAlgo-style REST API (`/api/v1/...`) that the desktop app, scripts
-//! and TradingView-style webhooks call.
+//! prism-engine: runs on your laptop next to the desktop app, holds the
+//! broker sessions and exposes a small OpenAlgo-style REST API
+//! (`/api/v1/...`) on 127.0.0.1.
 //!
-//! Broker orders must originate from the VPS's whitelisted static IP, so
-//! this binary — not the desktop app — is what talks to Dhan or Kite.
+//! Until the broker picker (P-05) lands, orders go to the paper broker with
+//! default risk limits.
 
-mod config;
-
-use anyhow::Context;
 use axum::{
     Json, Router,
     extract::State,
@@ -15,11 +12,11 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use prism_core::*;
+use prism_oms::{Oms, OmsError, PaperBroker, RiskLimits};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use td_core::*;
-use td_oms::{Oms, OmsError};
 
 struct AppState {
     oms: Oms,
@@ -27,6 +24,9 @@ struct AppState {
 }
 
 type Shared = Arc<AppState>;
+
+/// Fixed until `--port` arrives with P-03.
+const BIND: &str = "127.0.0.1:5005";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -36,16 +36,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "config.toml".into());
-    let cfg = config::load(&path).with_context(|| format!("reading {path}"))?;
-    let broker = cfg.build_broker()?;
+    let broker: Arc<dyn prism_broker::ExecutionBroker> = Arc::new(PaperBroker::default());
     tracing::info!(broker = broker.id(), "broker ready");
 
     let state = Arc::new(AppState {
-        oms: Oms::new(broker, cfg.risk.clone()),
-        api_key: config::secret("TD_API_KEY")?,
+        oms: Oms::new(broker, RiskLimits::default()),
+        // Temporary until the keychain API key (P-04) replaces it.
+        api_key: std::env::var("PRISM_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("environment variable PRISM_API_KEY is not set"))?,
     });
 
     let app = Router::new()
@@ -56,8 +56,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/killswitch", post(kill_switch))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(&cfg.server.bind).await?;
-    tracing::info!("listening on {}", cfg.server.bind);
+    let listener = tokio::net::TcpListener::bind(BIND).await?;
+    tracing::info!("listening on {BIND}");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             tokio::signal::ctrl_c().await.ok();

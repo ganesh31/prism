@@ -6,10 +6,10 @@ mod risk;
 pub use paper::PaperBroker;
 pub use risk::{RiskError, RiskLimits};
 
+use prism_broker::{BrokerError, ExecutionBroker};
+use prism_core::{OrderId, OrderRequest};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use td_broker::{BrokerError, ExecutionBroker};
-use td_core::{OrderId, OrderRequest};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OmsError {
@@ -73,8 +73,8 @@ impl Oms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prism_core::*;
     use rust_decimal_macros::dec;
-    use td_core::*;
 
     fn limit_buy(qty: u32, price: rust_decimal::Decimal) -> OrderRequest {
         OrderRequest {

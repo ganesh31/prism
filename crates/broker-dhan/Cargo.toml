@@ -1,13 +1,14 @@
 [package]
-name = "td-broker-dhan"
+name = "prism-broker-dhan"
 description = "Dhan (DhanHQ v2) adapter"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
-td-core.workspace = true
-td-broker.workspace = true
+prism-core.workspace = true
+prism-broker.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
 rust_decimal.workspace = true

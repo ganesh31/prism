@@ -5184,6 +5184,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
+name = "prism-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rust_decimal",
+ "serde",
+]
+
+[[package]]
+name = "prism-desktop"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "prism-core",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6584,15 +6601,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "td-core"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "rust_decimal",
- "serde",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6979,14 +6987,6 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
-
-[[package]]
-name = "prism"
-version = "0.1.0"
-dependencies = [
- "gpui-kit",
- "td-core",
-]
 
 [[package]]
 name = "triomphe"
