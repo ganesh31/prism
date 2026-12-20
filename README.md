@@ -30,6 +30,7 @@ desktop app (GPUI Kit) ──REST/WS──▶ prism-engine ──▶ paper broke
 | `crates/broker` (`prism-broker`) | Broker traits: order execution and market data. |
 | `crates/broker-dhan` (`prism-broker-dhan`) | Dhan sandbox adapter (DhanHQ v2). |
 | `crates/oms` (`prism-oms`) | Risk limits, kill switch, paper broker. |
+| `crates/store` (`prism-store`) | SQLite storage: migrations, candles, settings. |
 | `crates/engine` (`prism-engine`) | The engine binary with an OpenAlgo-style `/api/v1`. |
 | `apps/desktop` (`prism-desktop`) | The GPUI Kit app, binary `prism` (its own Cargo project). |
 | `docs/` | Spec, tickets and decision records (`docs/adr/`). |
@@ -51,6 +52,11 @@ curl -X POST localhost:5005/api/v1/placeorder -H 'content-type: application/json
   "action":"BUY","pricetype":"LIMIT","product":"MIS","quantity":"10","price":"1500"}'
 curl localhost:5005/api/v1/positionbook -H 'x-api-key: devkey'
 ```
+
+The engine keeps its state in `prism.db` in the OS data directory
+(`~/.local/share/prism` on Linux, `~/Library/Application Support/prism` on
+macOS, `%APPDATA%\prism\data` on Windows). `--data-dir <dir>` puts it
+elsewhere and `--port <n>` changes the port (default 5005).
 
 Endpoints so far: `GET /health`, `POST /api/v1/placeorder`,
 `GET /api/v1/orderbook`, `GET /api/v1/positionbook`,
