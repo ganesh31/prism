@@ -23,6 +23,7 @@ use prism_core::{
 use rust_decimal::Decimal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 #[derive(Debug, thiserror::Error)]
@@ -78,12 +79,16 @@ pub struct PositionRow {
     pub position: Position,
 }
 
+/// How long a broker gets to answer an order-book or positions read.
+pub const READ_DEADLINE: Duration = Duration::from_secs(5);
+
 pub struct Oms {
     /// Where orders go and are read from: the active broker, or paper.
     /// Swapped by [`ActiveBroker`].
     route: RwLock<Arc<dyn ExecutionBroker>>,
     limits: RiskLimits,
     halted: AtomicBool,
+    read_deadline: Duration,
 }
 
 impl Oms {
@@ -92,6 +97,22 @@ impl Oms {
             route: RwLock::new(route),
             limits,
             halted: AtomicBool::new(false),
+            read_deadline: READ_DEADLINE,
+        }
+    }
+
+    /// Bounds a broker read, so a broker that accepts a request and never
+    /// answers cannot hold up the API.
+    async fn read<T>(
+        &self,
+        f: impl std::future::Future<Output = prism_broker::BrokerResult<T>>,
+    ) -> Result<T, OmsError> {
+        match tokio::time::timeout(self.read_deadline, f).await {
+            Ok(r) => Ok(r?),
+            Err(_) => Err(OmsError::Broker(BrokerError::Network(format!(
+                "no answer within {:?}",
+                self.read_deadline
+            )))),
         }
     }
 
@@ -179,7 +200,7 @@ impl Oms {
             return Err(OmsError::Halted);
         }
         let route = self.route_for(broker)?;
-        let mut order = Self::open_order(route.as_ref(), orderid).await?;
+        let mut order = self.open_order(route.as_ref(), orderid).await?;
         let updated = change.apply_to(&order.request);
         self.limits.check(&updated, None)?;
         route.modify_order(orderid, &updated).await?;
@@ -188,18 +209,25 @@ impl Oms {
     }
 
     /// Asks `broker`, which must be the route, to cancel an open order.
-    /// Allowed while the kill switch is on.
+    /// Allowed while the kill switch is on. If the order book cannot be
+    /// read, the cancel is sent anyway, so you can always reduce risk.
     pub async fn cancel(&self, broker: &str, orderid: &BrokerOrderId) -> Result<(), OmsError> {
         let route = self.route_for(broker)?;
-        Self::open_order(route.as_ref(), orderid).await?;
+        match self.open_order(route.as_ref(), orderid).await {
+            Ok(_) => {}
+            Err(OmsError::Broker(e)) => {
+                tracing::warn!(broker, order = %orderid, error = %e, "order book unreadable; sending the cancel anyway");
+            }
+            Err(e) => return Err(e),
+        }
         Ok(route.cancel_order(orderid).await?)
     }
 
     /// The route's order book, including orders placed outside Prism.
     pub async fn orders(&self) -> Result<Vec<OrderRow>, OmsError> {
         let route = self.broker();
-        Ok(route
-            .orders()
+        Ok(self
+            .read(route.orders())
             .await?
             .into_iter()
             .map(|order| OrderRow {
@@ -212,8 +240,8 @@ impl Oms {
     /// The route's positions.
     pub async fn positions(&self) -> Result<Vec<PositionRow>, OmsError> {
         let route = self.broker();
-        Ok(route
-            .positions()
+        Ok(self
+            .read(route.positions())
             .await?
             .into_iter()
             .map(|position| PositionRow {
@@ -228,8 +256,7 @@ impl Oms {
     /// leave Prism's view.
     pub async fn open_orders(&self) -> Result<usize, OmsError> {
         Ok(self
-            .broker()
-            .orders()
+            .read(self.broker().orders())
             .await?
             .iter()
             .filter(|o| !o.status.is_final())
@@ -257,11 +284,12 @@ impl Oms {
     }
 
     async fn open_order(
+        &self,
         broker: &dyn ExecutionBroker,
         orderid: &BrokerOrderId,
     ) -> Result<BrokerOrder, OmsError> {
-        let order = broker
-            .orders()
+        let order = self
+            .read(broker.orders())
             .await?
             .into_iter()
             .find(|o| &o.broker_order_id == orderid)
@@ -297,6 +325,14 @@ pub(crate) mod testing {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Reads {
+        Answer,
+        Fail,
+        /// Accept the request and never answer.
+        Stall,
+    }
+
     pub struct Resting {
         pub id: &'static str,
         pub orders: Mutex<Vec<BrokerOrder>>,
@@ -304,6 +340,8 @@ pub(crate) mod testing {
         pub cancelled: Mutex<Vec<BrokerOrderId>>,
         /// The next place fails with this error.
         pub fail_next: Mutex<Option<BrokerError>>,
+        /// How order-book and positions reads behave.
+        pub reads: Mutex<Reads>,
         pub updates: broadcast::Sender<OrderUpdate>,
     }
 
@@ -315,6 +353,7 @@ pub(crate) mod testing {
                 modified: Mutex::default(),
                 cancelled: Mutex::default(),
                 fail_next: Mutex::default(),
+                reads: Mutex::new(Reads::Answer),
                 updates: broadcast::channel(16).0,
             })
         }
@@ -337,6 +376,15 @@ pub(crate) mod testing {
         /// An order placed outside Prism, as the broker's own app would.
         pub fn add_outside_order(&self, req: OrderRequest) -> BrokerOrderId {
             self.push(None, req)
+        }
+
+        async fn read(&self) -> BrokerResult<()> {
+            let mode = *self.reads.lock().unwrap();
+            match mode {
+                Reads::Answer => Ok(()),
+                Reads::Fail => Err(BrokerError::RateLimited),
+                Reads::Stall => std::future::pending().await,
+            }
         }
 
         pub fn set_status(&self, id: &BrokerOrderId, status: OrderStatus) {
@@ -389,9 +437,11 @@ pub(crate) mod testing {
             Ok(())
         }
         async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
+            self.read().await?;
             Ok(self.orders.lock().unwrap().clone())
         }
         async fn positions(&self) -> BrokerResult<Vec<Position>> {
+            self.read().await?;
             Ok(vec![])
         }
         fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
@@ -402,7 +452,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{Resting, limit_buy};
+    use super::testing::{Reads, Resting, limit_buy};
     use super::*;
     use rust_decimal_macros::dec;
 
@@ -619,6 +669,47 @@ mod tests {
                 .0
                 .starts_with("paper-")
         );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_goes_through_when_the_book_cannot_be_read() {
+        let broker = Resting::new("sandbox");
+        let oms = Oms::new(broker.clone(), RiskLimits::default());
+        let id = broker.add_outside_order(limit_buy(1, dec!(10)));
+        *broker.reads.lock().unwrap() = Reads::Fail;
+        oms.cancel("sandbox", &id).await.unwrap();
+        assert_eq!(broker.cancelled.lock().unwrap().len(), 1);
+        // A modify needs the order as it stands, so it waits for the book.
+        let change = OrderModify {
+            price: Some(dec!(11)),
+            ..OrderModify::default()
+        };
+        assert!(matches!(
+            oms.modify("sandbox", &id, &change).await,
+            Err(OmsError::Broker(BrokerError::RateLimited))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_broker_read_times_out() {
+        let broker = Resting::new("sandbox");
+        let mut oms = Oms::new(broker.clone(), RiskLimits::default());
+        oms.read_deadline = Duration::from_millis(20);
+        *broker.reads.lock().unwrap() = Reads::Stall;
+        for err in [
+            oms.orders().await.unwrap_err(),
+            oms.positions().await.unwrap_err(),
+            oms.open_orders().await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, OmsError::Broker(BrokerError::Network(m)) if m.contains("no answer")),
+                "{err}"
+            );
+        }
+        // And a cancel still reaches the broker.
+        let id = BrokerOrderId("sandbox-9".into());
+        oms.cancel("sandbox", &id).await.unwrap();
+        assert_eq!(broker.cancelled.lock().unwrap()[..], [id][..]);
     }
 
     #[tokio::test]

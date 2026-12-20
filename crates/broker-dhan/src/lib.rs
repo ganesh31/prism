@@ -379,11 +379,18 @@ impl ExecutionBroker for Dhan {
                 // The order may have reached Dhan before the connection
                 // dropped: look it up before sending it again.
                 let correlation = correlation_id(tag);
-                if let Some(found) = self.order_by_correlation(&correlation).await? {
-                    return Ok(found.broker_order_id);
+                match self.order_by_correlation(&correlation).await {
+                    Ok(Some(found)) => Ok(found.broker_order_id),
+                    Ok(None) => {
+                        tracing::warn!(tag = %tag, error = %first, "retrying order after a network error");
+                        self.post_order(&body).await
+                    }
+                    // The lookup could not say whether the order exists: the
+                    // outcome stays unknown and the order is not sent again.
+                    Err(e) => Err(BrokerError::Network(format!(
+                        "{first}; looking the order up by its tag failed: {e}"
+                    ))),
                 }
-                tracing::warn!(tag = %tag, error = %first, "retrying order after a network error");
-                self.post_order(&body).await
             }
             other => other,
         }

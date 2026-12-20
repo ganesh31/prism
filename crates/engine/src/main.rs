@@ -190,11 +190,43 @@ fn authorized(state: &AppState, headers: &HeaderMap, body_key: Option<&str>) -> 
         .is_some_and(|k| prism_secrets::keys_match(k, &state.api_key))
 }
 
-fn error(code: StatusCode, msg: impl ToString) -> (StatusCode, Json<serde_json::Value>) {
+/// An error in the spec's shape: `{"status":"error","code":…,"message":…}`.
+fn error(
+    status: StatusCode,
+    code: &'static str,
+    msg: impl ToString,
+) -> (StatusCode, Json<serde_json::Value>) {
     (
-        code,
-        Json(json!({ "status": "error", "message": msg.to_string() })),
+        status,
+        Json(json!({ "status": "error", "code": code, "message": msg.to_string() })),
     )
+}
+
+fn unauthorized() -> (StatusCode, Json<serde_json::Value>) {
+    error(
+        StatusCode::UNAUTHORIZED,
+        "invalid_api_key",
+        "invalid api key",
+    )
+}
+
+/// The HTTP status and error code for an OMS error (docs/SPEC.md, Engine API).
+fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
+    use prism_broker::BrokerError as B;
+    let (status, code) = match &e {
+        OmsError::Halted => (StatusCode::SERVICE_UNAVAILABLE, "kill_switch"),
+        OmsError::Risk(_) => (StatusCode::UNPROCESSABLE_ENTITY, "risk_limit"),
+        OmsError::NotActive { .. } => (StatusCode::CONFLICT, "broker_not_active"),
+        OmsError::NotFound(_) => (StatusCode::NOT_FOUND, "order_not_found"),
+        OmsError::NotOpen(_) => (StatusCode::CONFLICT, "order_not_open"),
+        OmsError::Broker(B::Unauthorized) => (StatusCode::BAD_GATEWAY, "broker_expired"),
+        OmsError::Broker(B::UnknownInstrument(_)) => (StatusCode::BAD_REQUEST, "unknown_symbol"),
+        OmsError::Broker(B::Rejected(_)) => (StatusCode::BAD_GATEWAY, "broker_rejected"),
+        OmsError::Broker(B::RateLimited | B::Network(_) | B::Decode(_)) => {
+            (StatusCode::BAD_GATEWAY, "broker_unavailable")
+        }
+    };
+    error(status, code, e)
 }
 
 /// Request body in OpenAlgo's `/api/v1/placeorder` shape, so existing
@@ -228,11 +260,12 @@ async fn place_order(
     Json(b): Json<PlaceOrderBody>,
 ) -> impl IntoResponse {
     if !authorized(&st, &headers, b.apikey.as_deref()) {
-        return error(StatusCode::UNAUTHORIZED, "invalid api key");
+        return unauthorized();
     }
     let Ok(quantity) = u32::try_from(b.quantity.trunc().mantissa()) else {
         return error(
             StatusCode::BAD_REQUEST,
+            "invalid_request",
             "quantity must be a positive whole number",
         );
     };
@@ -267,35 +300,33 @@ async fn place_order(
                 "message": format!("{reason}; check the order book before placing it again"),
             })),
         ),
-        Err(OmsError::Halted) => error(StatusCode::SERVICE_UNAVAILABLE, OmsError::Halted),
-        Err(e @ OmsError::Risk(_)) => error(StatusCode::UNPROCESSABLE_ENTITY, e),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => oms_error(e),
     }
 }
 
 async fn order_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
     if !authorized(&st, &headers, None) {
-        return error(StatusCode::UNAUTHORIZED, "invalid api key");
+        return unauthorized();
     }
     match st.oms.orders().await {
         Ok(rows) => (
             StatusCode::OK,
             Json(json!({ "status": "success", "broker": st.oms.broker().id(), "data": rows })),
         ),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => oms_error(e),
     }
 }
 
 async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
     if !authorized(&st, &headers, None) {
-        return error(StatusCode::UNAUTHORIZED, "invalid api key");
+        return unauthorized();
     }
     match st.oms.positions().await {
         Ok(rows) => (
             StatusCode::OK,
             Json(json!({ "status": "success", "broker": st.oms.broker().id(), "data": rows })),
         ),
-        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+        Err(e) => oms_error(e),
     }
 }
 
@@ -310,7 +341,7 @@ async fn kill_switch(
     Json(b): Json<KillBody>,
 ) -> impl IntoResponse {
     if !authorized(&st, &headers, None) {
-        return error(StatusCode::UNAUTHORIZED, "invalid api key");
+        return unauthorized();
     }
     if b.halt {
         st.oms.halt()
@@ -371,6 +402,38 @@ mod tests {
             active,
             api_key: SecretString::from(key),
         }
+    }
+
+    #[test]
+    fn errors_carry_a_code() {
+        use prism_broker::BrokerError as B;
+        let code = |e: OmsError| {
+            let (status, Json(body)) = oms_error(e);
+            assert_eq!(body["status"], "error");
+            assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+            (status, body["code"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(
+            code(OmsError::Halted),
+            (StatusCode::SERVICE_UNAVAILABLE, "kill_switch".into())
+        );
+        let not_active = OmsError::NotActive {
+            requested: "dhan_sandbox".into(),
+            active: "paper",
+        };
+        assert_eq!(code(not_active).1, "broker_not_active");
+        assert_eq!(code(OmsError::Broker(B::Unauthorized)).1, "broker_expired");
+        assert_eq!(
+            code(OmsError::Broker(B::Network("x".into()))).1,
+            "broker_unavailable"
+        );
+        assert_eq!(
+            code(OmsError::Broker(B::Rejected("x".into()))).1,
+            "broker_rejected"
+        );
+        let (status, Json(body)) = unauthorized();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["code"], "invalid_api_key");
     }
 
     #[test]
