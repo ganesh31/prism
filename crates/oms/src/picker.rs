@@ -86,7 +86,12 @@ pub struct Switch {
 
 pub struct Picker {
     registry: Registry,
+    /// The choice in effect this run.
     settings: PickerSettings,
+    /// The choice as saved. It differs from `settings` while a saved broker
+    /// is logged out; a change to one slot never writes the other slot's
+    /// fallback over it.
+    saved: PickerSettings,
     save: Option<SaveFn>,
 }
 
@@ -100,6 +105,7 @@ impl Picker {
         let mut picker = Self {
             registry,
             settings: PickerSettings::default(),
+            saved: saved.clone(),
             save: None,
         };
         let order = picker
@@ -148,7 +154,7 @@ impl Picker {
 
     fn persist(&self) -> Result<(), PickerError> {
         match &self.save {
-            Some(save) => save(&self.settings).map_err(PickerError::Save),
+            Some(save) => save(&self.saved).map_err(PickerError::Save),
             None => Ok(()),
         }
     }
@@ -193,6 +199,7 @@ impl Picker {
         }
         let plugin = self.check(id, Slot::Order)?.clone();
         let switch = self.route(&plugin, oms)?;
+        self.saved.order_broker = self.settings.order_broker.clone();
         self.persist()?;
         Ok(switch)
     }
@@ -207,6 +214,7 @@ impl Picker {
             self.check(id, Slot::Data)?;
         }
         self.settings.data_broker = id.map(str::to_owned);
+        self.saved.data_broker = self.settings.data_broker.clone();
         self.persist()
     }
 
@@ -221,6 +229,7 @@ impl Picker {
         let switch = self.route(&plugin, oms)?;
         self.settings.data_broker = Some(id.to_owned());
         self.settings.one_broker_for_both = true;
+        self.saved = self.settings.clone();
         self.persist()?;
         Ok(switch)
     }
@@ -228,6 +237,7 @@ impl Picker {
     /// Goes back to choosing each slot; both keep their current broker.
     pub fn use_separate_brokers(&mut self) -> Result<(), PickerError> {
         self.settings.one_broker_for_both = false;
+        self.saved.one_broker_for_both = false;
         self.persist()
     }
 
@@ -668,6 +678,48 @@ mod tests {
         picker.use_separate_brokers().unwrap();
         let _ = picker.set_order_broker("feed", &w.oms);
         assert_eq!(*row.lock().unwrap(), before);
+    }
+
+    #[test]
+    fn changing_one_slot_keeps_the_other_slots_saved_choice() {
+        let w = world();
+        w.sandbox_session.set(SessionStatus::Expired);
+        let row: Arc<Mutex<Option<PickerSettings>>> = Arc::default();
+        let sink = row.clone();
+        let saved = PickerSettings {
+            data_broker: Some("feed_expired".into()),
+            order_broker: "sandbox".into(),
+            one_broker_for_both: false,
+        };
+        let mut picker = Picker::restore(w.registry, saved, &w.oms).with_saver(move |s| {
+            *sink.lock().unwrap() = Some(s.clone());
+            Ok(())
+        });
+        assert_eq!(picker.settings().order_broker, "paper");
+        assert_eq!(picker.settings().data_broker, None);
+
+        // A new data broker is saved; the logged-out order broker stays saved.
+        picker.set_data_broker(Some("feed")).unwrap();
+        let written = row.lock().unwrap().clone().unwrap();
+        assert_eq!(written.order_broker, "sandbox");
+        assert_eq!(written.data_broker.as_deref(), Some("feed"));
+
+        // And the other way round: a new order broker keeps the saved data broker.
+        let w = world();
+        let row: Arc<Mutex<Option<PickerSettings>>> = Arc::default();
+        let sink = row.clone();
+        let saved = PickerSettings {
+            data_broker: Some("feed_expired".into()),
+            ..PickerSettings::default()
+        };
+        let mut picker = Picker::restore(w.registry, saved, &w.oms).with_saver(move |s| {
+            *sink.lock().unwrap() = Some(s.clone());
+            Ok(())
+        });
+        picker.set_order_broker("sandbox", &w.oms).unwrap();
+        let written = row.lock().unwrap().clone().unwrap();
+        assert_eq!(written.order_broker, "sandbox");
+        assert_eq!(written.data_broker.as_deref(), Some("feed_expired"));
     }
 
     #[test]
