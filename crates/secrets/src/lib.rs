@@ -20,12 +20,16 @@ pub mod names {
     pub const ENGINE_API_KEY: &str = "engine.api_key";
     pub const DHAN_SANDBOX_CLIENT_ID: &str = "dhan_sandbox.client_id";
     pub const DHAN_SANDBOX_ACCESS_TOKEN: &str = "dhan_sandbox.access_token";
+    pub const NUVAMA_API_KEY: &str = "nuvama.api_key";
+    pub const NUVAMA_API_SECRET: &str = "nuvama.api_secret";
     pub const NUVAMA_SESSION_TOKEN: &str = "nuvama.session_token";
 
     pub const ALL: &[&str] = &[
         ENGINE_API_KEY,
         DHAN_SANDBOX_CLIENT_ID,
         DHAN_SANDBOX_ACCESS_TOKEN,
+        NUVAMA_API_KEY,
+        NUVAMA_API_SECRET,
         NUVAMA_SESSION_TOKEN,
     ];
 }
@@ -223,6 +227,9 @@ mod tests {
                 .as_str(),
             "dhan_sandbox.access_token"
         );
+        for n in ["nuvama.api_key", "nuvama.api_secret", "nuvama.session_token"] {
+            assert_eq!(SecretName::parse(n).unwrap().as_str(), n);
+        }
         let err = SecretName::parse("dhan.access_token").unwrap_err();
         assert!(err.to_string().contains("engine.api_key"));
         assert_eq!(SecretName::all().count(), names::ALL.len());
