@@ -5190,6 +5190,7 @@ dependencies = [
  "chrono",
  "rust_decimal",
  "serde",
+ "uuid",
 ]
 
 [[package]]

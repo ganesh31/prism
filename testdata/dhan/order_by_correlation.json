@@ -1,0 +1,16 @@
+{
+  "dhanClientId": "1000000001",
+  "orderId": "112111182198",
+  "correlationId": "AZQ0kbs8dSmBXQq1K9R0vQ",
+  "orderStatus": "TRANSIT",
+  "transactionType": "BUY",
+  "exchangeSegment": "NSE_EQ",
+  "productType": "INTRADAY",
+  "orderType": "LIMIT",
+  "validity": "DAY",
+  "tradingSymbol": "INFY",
+  "securityId": "1594",
+  "quantity": 5,
+  "price": 1501.5,
+  "tradedQuantity": 0
+}

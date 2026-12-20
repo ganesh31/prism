@@ -1,38 +1,59 @@
 //! A paper broker: fills every order immediately at its limit or trigger
-//! price. Good enough for Phase 1 and for demoing the app without a
-//! broker account; a tick-driven simulator replaces it later.
+//! price. Good enough until resting orders and trade-through fills arrive
+//! with paper broker v2 (P-13).
 
 use async_trait::async_trait;
-use prism_broker::{BrokerError, BrokerResult, ExecutionBroker};
+use prism_broker::{
+    BrokerError, BrokerPlugin, BrokerResult, Capabilities, ExecutionBroker, SessionStatus,
+};
 use prism_core::*;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
-use tokio::sync::Mutex;
+use std::sync::Arc;
+use tokio::sync::{Mutex, broadcast};
 
-#[derive(Default)]
 pub struct PaperBroker {
     state: Mutex<State>,
+    updates: broadcast::Sender<OrderUpdate>,
+}
+
+impl Default for PaperBroker {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            updates: broadcast::channel(1024).0,
+        }
+    }
 }
 
 #[derive(Default)]
 struct State {
-    orders: Vec<Order>,
+    orders: Vec<BrokerOrder>,
+    /// So a retried place with the same client order id fills only once.
+    by_client_id: HashMap<ClientOrderId, BrokerOrderId>,
     positions: HashMap<(InstrumentKey, Product), Position>,
 }
 
 #[async_trait]
 impl ExecutionBroker for PaperBroker {
     fn id(&self) -> &'static str {
-        "paper"
+        PAPER_ID
     }
 
-    async fn place_order(&self, req: &OrderRequest) -> BrokerResult<OrderId> {
+    async fn place_order(
+        &self,
+        client_order_id: &ClientOrderId,
+        req: &OrderRequest,
+    ) -> BrokerResult<BrokerOrderId> {
         req.validate().map_err(BrokerError::Rejected)?;
+        let mut st = self.state.lock().await;
+        if let Some(existing) = st.by_client_id.get(client_order_id) {
+            return Ok(existing.clone());
+        }
         let price = req.price.or(req.trigger_price).ok_or_else(|| {
             BrokerError::Rejected("paper broker needs a price until live ticks are wired in".into())
         })?;
-        let id = OrderId(format!("paper-{}", uuid::Uuid::new_v4().simple()));
-        let mut st = self.state.lock().await;
+        let id = BrokerOrderId(format!("paper-{}", uuid::Uuid::new_v4().simple()));
 
         let signed = match req.side {
             Side::Buy => i64::from(req.quantity),
@@ -50,8 +71,9 @@ impl ExecutionBroker for PaperBroker {
             });
         apply_fill(pos, signed, price);
 
-        st.orders.push(Order {
-            id: id.clone(),
+        st.orders.push(BrokerOrder {
+            broker_order_id: id.clone(),
+            client_order_id: Some(*client_order_id),
             instrument: req.instrument.clone(),
             side: req.side,
             quantity: req.quantity,
@@ -59,14 +81,32 @@ impl ExecutionBroker for PaperBroker {
             average_price: Some(price),
             status: OrderStatus::Complete,
         });
+        st.by_client_id.insert(*client_order_id, id.clone());
+        drop(st);
+
+        // No receiver yet is fine: the OMS also records the fill from this
+        // call's result.
+        let _ = self.updates.send(OrderUpdate {
+            client_order_id: *client_order_id,
+            broker_order_id: Some(id.clone()),
+            status: OrderStatus::Complete,
+            filled_quantity: req.quantity,
+            average_price: Some(price),
+            reason: None,
+            time: chrono::Utc::now(),
+        });
         Ok(id)
     }
 
-    async fn cancel_order(&self, _id: &OrderId) -> BrokerResult<()> {
-        Err(BrokerError::Rejected("paper orders fill instantly".into()))
+    async fn modify_order(&self, _id: &BrokerOrderId, _updated: &OrderRequest) -> BrokerResult<()> {
+        Err(BrokerError::Rejected("order is not open".into()))
     }
 
-    async fn orders(&self) -> BrokerResult<Vec<Order>> {
+    async fn cancel_order(&self, _id: &BrokerOrderId) -> BrokerResult<()> {
+        Err(BrokerError::Rejected("order is not open".into()))
+    }
+
+    async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
         Ok(self.state.lock().await.orders.clone())
     }
 
@@ -79,6 +119,46 @@ impl ExecutionBroker for PaperBroker {
             .values()
             .cloned()
             .collect())
+    }
+
+    fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
+        self.updates.subscribe()
+    }
+}
+
+pub const PAPER_ID: &str = "paper";
+
+/// Paper trading as an entry in the order slot. Always logged in.
+pub struct PaperPlugin {
+    broker: Arc<PaperBroker>,
+}
+
+impl PaperPlugin {
+    pub fn new(broker: Arc<PaperBroker>) -> Self {
+        Self { broker }
+    }
+}
+
+impl BrokerPlugin for PaperPlugin {
+    fn id(&self) -> &'static str {
+        PAPER_ID
+    }
+    fn display_name(&self) -> &'static str {
+        "Paper"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            orders: true,
+            sandbox: true,
+            order_updates: true,
+            ..Capabilities::default()
+        }
+    }
+    fn session_status(&self) -> SessionStatus {
+        SessionStatus::LoggedIn
+    }
+    fn execution(&self) -> Option<Arc<dyn ExecutionBroker>> {
+        Some(self.broker.clone())
     }
 }
 
@@ -127,6 +207,65 @@ mod tests {
         apply_fill(&mut p, -20, dec!(120));
         assert_eq!(p.net_quantity, 0);
         assert_eq!(p.realized_pnl, dec!(300));
+    }
+
+    fn buy(qty: u32, price: Decimal) -> OrderRequest {
+        OrderRequest {
+            instrument: InstrumentKey::new(Exchange::Nse, "TCS"),
+            side: Side::Buy,
+            quantity: qty,
+            order_type: OrderType::Limit,
+            product: Product::Mis,
+            price: Some(price),
+            trigger_price: None,
+            validity: Validity::Day,
+            tag: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn same_client_id_fills_once() {
+        let paper = PaperBroker::default();
+        let id = ClientOrderId::new();
+        let a = paper.place_order(&id, &buy(10, dec!(100))).await.unwrap();
+        let b = paper.place_order(&id, &buy(10, dec!(100))).await.unwrap();
+        assert_eq!(a, b);
+        assert_eq!(paper.orders().await.unwrap().len(), 1);
+        assert_eq!(paper.positions().await.unwrap()[0].net_quantity, 10);
+    }
+
+    #[tokio::test]
+    async fn emits_a_complete_update() {
+        let paper = PaperBroker::default();
+        let mut rx = paper.order_updates();
+        let id = ClientOrderId::new();
+        let broker_id = paper.place_order(&id, &buy(5, dec!(200))).await.unwrap();
+        let u = rx.try_recv().unwrap();
+        assert_eq!(u.client_order_id, id);
+        assert_eq!(u.broker_order_id, Some(broker_id));
+        assert_eq!(u.status, OrderStatus::Complete);
+        assert_eq!(u.filled_quantity, 5);
+        assert_eq!(u.average_price, Some(dec!(200)));
+    }
+
+    #[tokio::test]
+    async fn modify_and_cancel_reject_until_orders_can_rest() {
+        let paper = PaperBroker::default();
+        let id = ClientOrderId::new();
+        let broker_id = paper.place_order(&id, &buy(1, dec!(1))).await.unwrap();
+        let err = paper.modify_order(&broker_id, &buy(2, dec!(1))).await;
+        assert!(matches!(err, Err(BrokerError::Rejected(m)) if m == "order is not open"));
+        assert!(paper.cancel_order(&broker_id).await.is_err());
+    }
+
+    #[test]
+    fn plugin_offers_orders_only_and_is_logged_in() {
+        let plugin = PaperPlugin::new(Arc::new(PaperBroker::default()));
+        let caps = plugin.capabilities();
+        assert!(caps.orders && !caps.live_data && !caps.history);
+        assert_eq!(plugin.session_status(), SessionStatus::LoggedIn);
+        assert!(plugin.execution().is_some());
+        assert!(plugin.market_data().is_none());
     }
 
     #[test]

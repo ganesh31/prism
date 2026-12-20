@@ -737,6 +737,7 @@ name = "prism-broker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "prism-core",
  "thiserror",
  "tokio",
@@ -747,6 +748,7 @@ name = "prism-broker-dhan"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "prism-broker",
  "prism-core",
  "reqwest",
@@ -754,6 +756,9 @@ dependencies = [
  "rust_decimal_macros",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -764,6 +769,8 @@ dependencies = [
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -788,6 +795,7 @@ name = "prism-oms"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "prism-broker",
  "prism-core",
  "rust_decimal",
@@ -1567,6 +1575,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 
