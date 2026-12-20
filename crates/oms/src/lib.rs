@@ -5,9 +5,11 @@
 //! keyed by it, whichever broker the order went to.
 
 mod paper;
+mod picker;
 mod risk;
 
 pub use paper::{PAPER_ID, PaperBroker, PaperPlugin};
+pub use picker::{Picker, PickerError, PickerSettings, Slot, Switch};
 pub use risk::{RiskError, RiskLimits};
 
 use chrono::Utc;
@@ -16,9 +18,9 @@ use prism_core::{
     BrokerOrderId, ClientOrderId, Order, OrderModify, OrderRequest, OrderStatus, OrderUpdate,
 };
 use rust_decimal::Decimal;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use tokio::sync::broadcast::{self, error::TryRecvError};
 
 #[derive(Debug, thiserror::Error)]
@@ -33,32 +35,89 @@ pub enum OmsError {
     NotFound(ClientOrderId),
     #[error("order is {0:?}, not open")]
     NotOpen(OrderStatus),
+    #[error("order went to broker {0:?}, which the engine no longer has")]
+    BrokerGone(String),
 }
 
 pub struct Oms {
-    broker: Arc<dyn ExecutionBroker>,
+    /// Where new orders go: the picker's order slot. Swappable at runtime.
+    route: RwLock<Arc<dyn ExecutionBroker>>,
+    /// Every broker that has held the route, by id, so orders placed before
+    /// a switch are still modified and cancelled at the broker that has them.
+    brokers: Mutex<HashMap<&'static str, Arc<dyn ExecutionBroker>>>,
     limits: RiskLimits,
     halted: AtomicBool,
     /// In memory until orders are stored in SQLite (P-13). UUIDv7 keys keep
     /// it in creation order.
     book: Mutex<BTreeMap<ClientOrderId, Order>>,
-    updates: Mutex<broadcast::Receiver<OrderUpdate>>,
+    /// One update stream per broker in `brokers`.
+    updates: Mutex<Vec<broadcast::Receiver<OrderUpdate>>>,
 }
 
 impl Oms {
     pub fn new(broker: Arc<dyn ExecutionBroker>, limits: RiskLimits) -> Self {
-        let updates = Mutex::new(broker.order_updates());
-        Self {
-            broker,
+        let oms = Self {
+            route: RwLock::new(broker.clone()),
+            brokers: Mutex::default(),
             limits,
             halted: AtomicBool::new(false),
             book: Mutex::default(),
-            updates,
+            updates: Mutex::default(),
+        };
+        oms.remember(broker);
+        oms
+    }
+
+    /// The broker new orders go to.
+    pub fn broker(&self) -> Arc<dyn ExecutionBroker> {
+        self.route
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sends new orders to `broker` from now on, without a restart. Orders
+    /// already at the previous broker stay there and stay in the book.
+    /// Returns the previous broker's id.
+    pub fn set_broker(&self, broker: Arc<dyn ExecutionBroker>) -> &'static str {
+        self.drain_updates();
+        self.remember(broker.clone());
+        let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
+        let previous = route.id();
+        *route = broker;
+        if previous != route.id() {
+            tracing::info!(from = previous, to = route.id(), "order broker switched");
+        }
+        previous
+    }
+
+    /// Orders at `broker_id` that may still change: pending, open or
+    /// unknown. The app warns before switching away while there are any.
+    pub fn live_orders_at(&self, broker_id: &str) -> usize {
+        self.orders()
+            .iter()
+            .filter(|o| o.broker_id == broker_id && !o.status.is_final())
+            .count()
+    }
+
+    fn remember(&self, broker: Arc<dyn ExecutionBroker>) {
+        let mut brokers = self.brokers.lock().unwrap_or_else(PoisonError::into_inner);
+        if !brokers.contains_key(broker.id()) {
+            self.updates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(broker.order_updates());
+            brokers.insert(broker.id(), broker);
         }
     }
 
-    pub fn broker(&self) -> &Arc<dyn ExecutionBroker> {
-        &self.broker
+    fn broker_for(&self, order: &Order) -> Result<Arc<dyn ExecutionBroker>, OmsError> {
+        self.brokers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(order.broker_id.as_str())
+            .cloned()
+            .ok_or_else(|| OmsError::BrokerGone(order.broker_id.clone()))
     }
 
     /// Places an order. A `client_order_id` already in the book returns
@@ -71,6 +130,8 @@ impl Oms {
         last_price: Option<Decimal>,
     ) -> Result<Order, OmsError> {
         self.drain_updates();
+        // Taken once, so a switch mid-call cannot split the order.
+        let broker = self.broker();
         let id = client_order_id.unwrap_or_default();
         {
             let mut book = self.lock_book();
@@ -87,7 +148,7 @@ impl Oms {
                 id,
                 Order {
                     client_order_id: id,
-                    broker_id: self.broker.id().to_owned(),
+                    broker_id: broker.id().to_owned(),
                     broker_order_id: None,
                     request: req.clone(),
                     status: OrderStatus::Pending,
@@ -99,7 +160,7 @@ impl Oms {
             );
         }
 
-        let result = self.broker.place_order(&id, req).await;
+        let result = broker.place_order(&id, req).await;
         let order = {
             let mut book = self.lock_book();
             let order = book.get_mut(&id).expect("pending order stays in the book");
@@ -139,7 +200,9 @@ impl Oms {
         let (order, broker_order_id) = self.open_order(id)?;
         let updated = change.apply_to(&order.request);
         self.limits.check(&updated, None)?;
-        self.broker.modify_order(&broker_order_id, &updated).await?;
+        self.broker_for(&order)?
+            .modify_order(&broker_order_id, &updated)
+            .await?;
         let mut book = self.lock_book();
         let order = book.get_mut(id).ok_or(OmsError::NotFound(*id))?;
         order.request = updated;
@@ -150,8 +213,10 @@ impl Oms {
     /// Asks the broker to cancel an open order. The order turns
     /// `Cancelled` when the broker's update says so.
     pub async fn cancel(&self, id: &ClientOrderId) -> Result<Order, OmsError> {
-        let (_, broker_order_id) = self.open_order(id)?;
-        self.broker.cancel_order(&broker_order_id).await?;
+        let (order, broker_order_id) = self.open_order(id)?;
+        self.broker_for(&order)?
+            .cancel_order(&broker_order_id)
+            .await?;
         self.drain_updates();
         self.order(id).ok_or(OmsError::NotFound(*id))
     }
@@ -197,14 +262,16 @@ impl Oms {
 
     /// Applies every order update the broker has sent since the last call.
     fn drain_updates(&self) {
-        let mut rx = self.updates.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            match rx.try_recv() {
-                Ok(update) => self.apply(update),
-                Err(TryRecvError::Lagged(n)) => {
-                    tracing::warn!(missed = n, "order updates lagged; statuses may be stale")
+        let mut streams = self.updates.lock().unwrap_or_else(PoisonError::into_inner);
+        for rx in streams.iter_mut() {
+            loop {
+                match rx.try_recv() {
+                    Ok(update) => self.apply(update),
+                    Err(TryRecvError::Lagged(n)) => {
+                        tracing::warn!(missed = n, "order updates lagged; statuses may be stale")
+                    }
+                    Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                 }
-                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
     }

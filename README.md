@@ -41,8 +41,9 @@ desktop app (GPUI Kit) ──REST/WS──▶ prism-engine ──▶ paper broke
 Needs the latest stable Rust. On Linux, install the packages listed in
 `.github/workflows/ci.yml` first.
 
-Run the engine. Until the broker picker (P-05) lands, every order goes to the
-paper broker:
+Run the engine. Orders go to the broker in the picker's order slot, saved in
+the `picker` settings row; that is the paper broker until the settings API
+(P-19) can change it:
 
 ```sh
 cargo run -p prism-engine

@@ -10,7 +10,7 @@
 | P-02 | Broker plugin model: `BrokerPlugin` descriptor, capabilities, session status, registry, `HistorySource` trait, `modify_order`, `OrderUpdate` stream, engine-owned client order ids with duplicate check | Broker plugins and picker; Orders | P-01 | Done |
 | P-03 | `prism-store` crate: SQLite with migrations, `candles` behind a CandleStore trait, `settings`; OS data directory and `--port`/`--data-dir` flags. Other tables arrive with P-06, P-13 and P-24 | Storage and settings | P-01 | Done |
 | P-04 | `SecretStore` (keychain and in-memory), local API key, `prism-engine secrets` subcommand, redaction; refuse to start without a keychain | Broker login and secrets | P-01 | Done |
-| P-05 | Broker picker (engine only): data and order slots, switch without restart, paper as an order broker | Broker plugins and picker | P-02, P-03, P-04 | To do |
+| P-05 | Broker picker (engine only): data and order slots, switch without restart, paper as an order broker | Broker plugins and picker | P-02, P-03, P-04 | Done |
 | P-34 | CI: fmt, clippy, tests, build on Windows, macOS, Linux; then require the checks on `main` | Testing and release | P-01 | Done |
 
 **Build order:** P-01, then P-34, then P-02, P-03 and P-04 in any order, then P-05.
