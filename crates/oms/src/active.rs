@@ -1,0 +1,510 @@
+//! The active broker and paper mode (docs/adr/0005), as OpenAlgo does it:
+//! Prism is logged in to one broker for orders at a time, and paper mode
+//! sends orders to the paper broker instead. Data comes from the data
+//! source (Nuvama in the MVP), whichever broker is active.
+//!
+//! The choice is saved as the `broker` settings row. A saved broker that is
+//! logged out at startup stays saved, and the engine runs in paper mode
+//! until you log in.
+
+use crate::Oms;
+use crate::paper::PAPER_ID;
+use prism_broker::{BrokerPlugin, ExecutionBroker, Registry, SessionStatus};
+use prism_core::SettingsSection;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// The `broker` settings row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrokerSettings {
+    /// The broker orders go to when paper mode is off. `None` until you
+    /// pick one; with none, Prism is in paper mode.
+    pub active: Option<String>,
+    pub paper_mode: bool,
+}
+
+impl SettingsSection for BrokerSettings {
+    const KEY: &'static str = "broker";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ActiveError {
+    #[error("no broker called {0}")]
+    UnknownBroker(String),
+    #[error("paper is a mode, not a broker: turn on paper mode instead")]
+    PaperIsAMode,
+    #[error("{0} cannot take orders")]
+    NoOrders(String),
+    #[error("{id} is {status:?}; log in first")]
+    NotLoggedIn { id: String, status: SessionStatus },
+    #[error("cannot read the current broker's orders: {0}")]
+    Orders(String),
+    #[error("choice applied for this run but not saved: {0}")]
+    Save(String),
+}
+
+/// Where orders went before a change, and where they go now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Switch {
+    pub previous: &'static str,
+    pub current: &'static str,
+}
+
+/// Writes the choice to the `broker` settings row.
+pub type SaveFn = Box<dyn Fn(&BrokerSettings) -> Result<(), String> + Send + Sync>;
+
+pub struct ActiveBroker {
+    registry: Registry,
+    /// The choice as saved. What is in effect can differ while the saved
+    /// broker is logged out; that fallback is never saved.
+    saved: BrokerSettings,
+    save: Option<SaveFn>,
+}
+
+impl ActiveBroker {
+    /// Points the OMS at the saved choice, or at paper while the saved
+    /// broker cannot take orders. Never saves.
+    pub fn restore(registry: Registry, saved: BrokerSettings, oms: &Oms) -> Self {
+        let me = Self {
+            registry,
+            saved,
+            save: None,
+        };
+        me.apply(oms);
+        me
+    }
+
+    /// Saves every choice made from now on.
+    pub fn with_saver(
+        mut self,
+        save: impl Fn(&BrokerSettings) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.save = Some(Box::new(save));
+        self
+    }
+
+    /// The choice as saved.
+    pub fn settings(&self) -> &BrokerSettings {
+        &self.saved
+    }
+
+    /// Points the OMS at the saved choice again, for example after a login
+    /// or a logout changes what is usable.
+    pub fn apply(&self, oms: &Oms) -> Switch {
+        if let (false, Some(id)) = (self.saved.paper_mode, &self.saved.active)
+            && let Err(e) = self.usable(id)
+        {
+            tracing::warn!(broker = %id, error = %e, "active broker unusable; using paper");
+        }
+        match self.target(&self.saved) {
+            Some(broker) => {
+                let current = broker.id();
+                Switch {
+                    previous: oms.set_route(broker),
+                    current,
+                }
+            }
+            None => {
+                tracing::warn!("the registry has no paper broker; keeping the current route");
+                let id = oms.broker().id();
+                Switch {
+                    previous: id,
+                    current: id,
+                }
+            }
+        }
+    }
+
+    /// How many orders at the current broker would leave Prism's view if
+    /// `id` became the active broker; the app warns while that is not 0.
+    /// Checks `id` and changes nothing.
+    pub async fn preview_set_active(&self, id: &str, oms: &Oms) -> Result<usize, ActiveError> {
+        self.usable(id)?;
+        let next = BrokerSettings {
+            active: Some(id.to_owned()),
+            ..self.saved.clone()
+        };
+        self.left_behind(&next, oms).await
+    }
+
+    /// Like [`Self::preview_set_active`], for turning paper mode on or off.
+    pub async fn preview_paper_mode(&self, on: bool, oms: &Oms) -> Result<usize, ActiveError> {
+        let next = BrokerSettings {
+            paper_mode: on,
+            ..self.saved.clone()
+        };
+        self.left_behind(&next, oms).await
+    }
+
+    /// Makes `id` the active broker and saves it. While paper mode is on,
+    /// orders still go to paper.
+    pub fn set_active(&mut self, id: &str, oms: &Oms) -> Result<Switch, ActiveError> {
+        self.usable(id)?;
+        self.saved.active = Some(id.to_owned());
+        let switch = self.apply(oms);
+        self.persist()?;
+        Ok(switch)
+    }
+
+    /// Turns paper mode on or off and saves it.
+    pub fn set_paper_mode(&mut self, on: bool, oms: &Oms) -> Result<Switch, ActiveError> {
+        self.saved.paper_mode = on;
+        let switch = self.apply(oms);
+        self.persist()?;
+        Ok(switch)
+    }
+
+    fn persist(&self) -> Result<(), ActiveError> {
+        match &self.save {
+            Some(save) => save(&self.saved).map_err(ActiveError::Save),
+            None => Ok(()),
+        }
+    }
+
+    async fn left_behind(&self, next: &BrokerSettings, oms: &Oms) -> Result<usize, ActiveError> {
+        let current = oms.broker().id();
+        let next = self.target(next).map_or(current, |b| b.id());
+        if next == current {
+            return Ok(0);
+        }
+        oms.open_orders()
+            .await
+            .map_err(|e| ActiveError::Orders(e.to_string()))
+    }
+
+    /// Where orders go under `s`: the active broker if it is usable and
+    /// paper mode is off, else paper.
+    fn target(&self, s: &BrokerSettings) -> Option<Arc<dyn ExecutionBroker>> {
+        if !s.paper_mode
+            && let Some(broker) = s.active.as_deref().and_then(|id| self.usable(id).ok())
+        {
+            return Some(broker);
+        }
+        self.registry.get(PAPER_ID).and_then(|p| p.execution())
+    }
+
+    /// The execution adapter of `id`, if it can be the active broker now.
+    fn usable(&self, id: &str) -> Result<Arc<dyn ExecutionBroker>, ActiveError> {
+        if id == PAPER_ID {
+            return Err(ActiveError::PaperIsAMode);
+        }
+        let plugin: &Arc<dyn BrokerPlugin> = self
+            .registry
+            .get(id)
+            .ok_or_else(|| ActiveError::UnknownBroker(id.to_owned()))?;
+        if !plugin.capabilities().orders {
+            return Err(ActiveError::NoOrders(id.to_owned()));
+        }
+        match plugin.session_status() {
+            SessionStatus::LoggedIn => {}
+            status => {
+                return Err(ActiveError::NotLoggedIn {
+                    id: id.to_owned(),
+                    status,
+                });
+            }
+        }
+        plugin
+            .execution()
+            .ok_or_else(|| ActiveError::NoOrders(id.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Resting, limit_buy};
+    use crate::{PaperBroker, PaperPlugin, RiskLimits};
+    use prism_broker::{Capabilities, SessionFlag};
+    use rust_decimal_macros::dec;
+    use std::sync::Mutex;
+
+    struct Fake {
+        id: &'static str,
+        caps: Capabilities,
+        session: SessionFlag,
+        broker: Option<Arc<Resting>>,
+    }
+
+    impl BrokerPlugin for Fake {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn display_name(&self) -> &'static str {
+            self.id
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.caps
+        }
+        fn session_status(&self) -> SessionStatus {
+            self.session.get()
+        }
+        fn execution(&self) -> Option<Arc<dyn ExecutionBroker>> {
+            self.broker.clone().map(|b| b as Arc<dyn ExecutionBroker>)
+        }
+    }
+
+    const ORDERS: Capabilities = Capabilities {
+        live_data: false,
+        history: false,
+        orders: true,
+        sandbox: true,
+        order_updates: false,
+    };
+    const DATA: Capabilities = Capabilities {
+        live_data: true,
+        history: true,
+        orders: false,
+        sandbox: false,
+        order_updates: false,
+    };
+
+    struct World {
+        oms: Oms,
+        registry: Registry,
+        sandbox: Arc<Resting>,
+        sandbox_session: SessionFlag,
+        other: Arc<Resting>,
+    }
+
+    fn world() -> World {
+        let paper = Arc::new(PaperBroker::default());
+        let sandbox = Resting::new("sandbox");
+        let other = Resting::new("other");
+        let sandbox_session = SessionFlag::new(SessionStatus::LoggedIn);
+        let fake = |id, caps, session, broker| -> Arc<dyn BrokerPlugin> {
+            Arc::new(Fake {
+                id,
+                caps,
+                session,
+                broker,
+            })
+        };
+        let registry = Registry::new(vec![
+            Arc::new(PaperPlugin::new(paper.clone())),
+            fake(
+                "feed",
+                DATA,
+                SessionFlag::new(SessionStatus::LoggedIn),
+                None,
+            ),
+            fake(
+                "sandbox",
+                ORDERS,
+                sandbox_session.clone(),
+                Some(sandbox.clone()),
+            ),
+            fake(
+                "other",
+                ORDERS,
+                SessionFlag::new(SessionStatus::LoggedIn),
+                Some(other.clone()),
+            ),
+            fake(
+                "expired",
+                ORDERS,
+                SessionFlag::new(SessionStatus::Expired),
+                Some(Resting::new("expired")),
+            ),
+        ]);
+        World {
+            oms: Oms::new(paper, RiskLimits::default()),
+            registry,
+            sandbox,
+            sandbox_session,
+            other,
+        }
+    }
+
+    type Row = Arc<Mutex<Option<BrokerSettings>>>;
+
+    /// A stand-in for the settings row, and a saver that writes to it.
+    fn saved_row() -> (Row, impl Fn(&BrokerSettings) -> Result<(), String>) {
+        let row: Row = Arc::default();
+        let sink = row.clone();
+        (row, move |s: &BrokerSettings| {
+            *sink.lock().unwrap() = Some(s.clone());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn only_a_logged_in_broker_with_orders_can_be_active() {
+        let w = world();
+        let mut active = ActiveBroker::restore(w.registry, BrokerSettings::default(), &w.oms);
+        assert_eq!(w.oms.broker().id(), "paper", "no active broker means paper");
+        assert_eq!(
+            active.set_active("feed", &w.oms),
+            Err(ActiveError::NoOrders("feed".into()))
+        );
+        assert_eq!(
+            active.set_active("paper", &w.oms),
+            Err(ActiveError::PaperIsAMode)
+        );
+        assert_eq!(
+            active.set_active("gone", &w.oms),
+            Err(ActiveError::UnknownBroker("gone".into()))
+        );
+        assert!(matches!(
+            active.set_active("expired", &w.oms),
+            Err(ActiveError::NotLoggedIn {
+                status: SessionStatus::Expired,
+                ..
+            })
+        ));
+        assert_eq!(
+            active.settings(),
+            &BrokerSettings::default(),
+            "refusals change nothing"
+        );
+
+        let switch = active.set_active("sandbox", &w.oms).unwrap();
+        assert_eq!(
+            switch,
+            Switch {
+                previous: "paper",
+                current: "sandbox"
+            }
+        );
+        assert_eq!(w.oms.broker().id(), "sandbox");
+    }
+
+    #[tokio::test]
+    async fn switching_warns_then_shows_only_the_new_brokers_books() {
+        let w = world();
+        let saved = BrokerSettings {
+            active: Some("sandbox".into()),
+            paper_mode: false,
+        };
+        let mut active = ActiveBroker::restore(w.registry, saved, &w.oms);
+        w.oms
+            .submit(&limit_buy(1, dec!(10)), None, None)
+            .await
+            .unwrap();
+        w.sandbox.add_outside_order(limit_buy(2, dec!(10)));
+
+        // The warning comes before the switch, and changes nothing.
+        assert_eq!(active.preview_set_active("other", &w.oms).await.unwrap(), 2);
+        assert_eq!(
+            active.preview_set_active("sandbox", &w.oms).await.unwrap(),
+            0
+        );
+        assert_eq!(active.preview_paper_mode(true, &w.oms).await.unwrap(), 2);
+        assert!(active.preview_set_active("feed", &w.oms).await.is_err());
+        assert_eq!(w.oms.broker().id(), "sandbox");
+
+        active.set_active("other", &w.oms).unwrap();
+        assert!(
+            w.oms.orders().await.unwrap().is_empty(),
+            "sandbox orders leave the view"
+        );
+        assert_eq!(
+            w.sandbox.orders.lock().unwrap().len(),
+            2,
+            "and keep running there"
+        );
+        assert!(w.other.orders.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn paper_mode_sends_orders_to_paper() {
+        let w = world();
+        let (row, save) = saved_row();
+        let saved = BrokerSettings {
+            active: Some("sandbox".into()),
+            paper_mode: false,
+        };
+        let mut active = ActiveBroker::restore(w.registry, saved, &w.oms).with_saver(save);
+        let switch = active.set_paper_mode(true, &w.oms).unwrap();
+        assert_eq!(
+            switch,
+            Switch {
+                previous: "sandbox",
+                current: "paper"
+            }
+        );
+        w.oms
+            .submit(&limit_buy(1, dec!(10)), None, None)
+            .await
+            .unwrap();
+        assert!(w.sandbox.orders.lock().unwrap().is_empty());
+        assert_eq!(w.oms.orders().await.unwrap()[0].broker, "paper");
+
+        // Picking another broker in paper mode saves it but keeps paper.
+        active.set_active("other", &w.oms).unwrap();
+        assert_eq!(w.oms.broker().id(), "paper");
+        let written = row.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            written,
+            BrokerSettings {
+                active: Some("other".into()),
+                paper_mode: true
+            }
+        );
+
+        active.set_paper_mode(false, &w.oms).unwrap();
+        assert_eq!(w.oms.broker().id(), "other");
+    }
+
+    #[test]
+    fn a_logged_out_saved_broker_stays_saved() {
+        let w = world();
+        w.sandbox_session.set(SessionStatus::Expired);
+        let (row, save) = saved_row();
+        let saved = BrokerSettings {
+            active: Some("sandbox".into()),
+            paper_mode: false,
+        };
+        let mut active = ActiveBroker::restore(w.registry, saved.clone(), &w.oms).with_saver(save);
+        assert_eq!(w.oms.broker().id(), "paper", "paper until you log in");
+        assert_eq!(active.settings(), &saved);
+        assert_eq!(*row.lock().unwrap(), None, "restore never saves");
+
+        // Another change keeps the logged-out broker in the saved row.
+        active.set_paper_mode(true, &w.oms).unwrap();
+        active.set_paper_mode(false, &w.oms).unwrap();
+        assert_eq!(
+            row.lock().unwrap().as_ref().unwrap().active.as_deref(),
+            Some("sandbox")
+        );
+
+        // Logging in again puts it back in effect.
+        w.sandbox_session.set(SessionStatus::LoggedIn);
+        assert_eq!(active.apply(&w.oms).current, "sandbox");
+    }
+
+    #[test]
+    fn the_choice_survives_a_reload() {
+        let w = world();
+        let (row, save) = saved_row();
+        let mut active =
+            ActiveBroker::restore(w.registry.clone(), BrokerSettings::default(), &w.oms)
+                .with_saver(save);
+        active.set_active("sandbox", &w.oms).unwrap();
+        let json = serde_json::to_string(row.lock().unwrap().as_ref().unwrap()).unwrap();
+        let loaded: BrokerSettings = serde_json::from_str(&json).unwrap();
+        let fresh = Oms::new(Arc::new(PaperBroker::default()), RiskLimits::default());
+        ActiveBroker::restore(w.registry, loaded, &fresh);
+        assert_eq!(fresh.broker().id(), "sandbox");
+        // An old or partial row loads with defaults.
+        let partial: BrokerSettings = serde_json::from_str(r#"{"paper_mode":true}"#).unwrap();
+        assert_eq!(partial.active, None);
+    }
+
+    #[test]
+    fn a_failed_save_is_reported() {
+        let w = world();
+        let mut active = ActiveBroker::restore(w.registry, BrokerSettings::default(), &w.oms)
+            .with_saver(|_| Err("disk full".into()));
+        assert_eq!(
+            active.set_active("sandbox", &w.oms),
+            Err(ActiveError::Save("disk full".into()))
+        );
+        assert_eq!(
+            w.oms.broker().id(),
+            "sandbox",
+            "the switch still applies this run"
+        );
+    }
+}

@@ -374,7 +374,7 @@ You log in to each broker once each morning in your own browser; the engine catc
 2. Clicking Log in opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/callback/<broker>`) as the redirect and a random one-time `state` tied to that broker. The callback is accepted only with that broker's `state`, within 10 minutes, so a stale or crafted redirect can never write any broker's token.
 3. You enter your user id, password and TOTP on the broker’s own page.
 4. The engine receives the request id or token, completes the broker’s session calls (Nuvama: vendor session, then session for the request id), and stores the result.
-5. The toolbar turns green; data and orders start. Logging in to an order broker makes it the active broker (Broker plugins and picker).
+5. The toolbar turns green; data and orders start. Logging in to an order broker makes it the active broker (Broker plugins and active broker).
 
 **Dhan sandbox:** the sandbox client id and access token are pasted once into settings and kept until they expire. Until the settings screen exists, `prism-engine secrets set <owner>.<field>` stores them.
 

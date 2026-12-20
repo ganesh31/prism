@@ -116,44 +116,46 @@ pub struct OrderRequest {
     pub trigger_price: Option<Decimal>,
     #[serde(default)]
     pub validity: Validity,
-    /// Free-form tag for tracing an order back to its strategy.
+    /// Free-form name of the strategy that sent the order (OpenAlgo's
+    /// `strategy`). Not the [`OrderTag`].
     #[serde(default)]
-    pub tag: Option<String>,
+    pub strategy: Option<String>,
 }
 
-/// The id Prism gives an order before any broker sees it, and the one the
-/// app and API use for the order's whole life (docs/adr/0001). A UUIDv7, so
-/// ids sort by creation time.
+/// The one-off id Prism sends with a new order (Dhan `correlationId`) so a
+/// retry finds the order instead of placing it twice (docs/adr/0004). The
+/// broker holds it; the engine never stores it. A UUIDv7.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ClientOrderId(pub Uuid);
+pub struct OrderTag(pub Uuid);
 
-impl ClientOrderId {
+impl OrderTag {
     pub fn new() -> Self {
         Self(Uuid::now_v7())
     }
 }
 
-impl Default for ClientOrderId {
+impl Default for OrderTag {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl fmt::Display for ClientOrderId {
+impl fmt::Display for OrderTag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
 
-impl std::str::FromStr for ClientOrderId {
+impl std::str::FromStr for OrderTag {
     type Err = uuid::Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Uuid::parse_str(s).map(Self)
     }
 }
 
-/// The id a broker assigns once it accepts an order.
+/// The id a broker assigns to an order. With the broker's id, it is how
+/// Prism names an order (docs/adr/0004).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct BrokerOrderId(pub String);
@@ -184,42 +186,30 @@ impl OrderStatus {
     }
 }
 
-/// An order as the OMS keeps it, whichever broker it went to.
+/// An order as a broker reports it in its own order book, which is the
+/// record (docs/adr/0004). Orders placed outside Prism look the same, with
+/// no tag.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Order {
-    pub client_order_id: ClientOrderId,
-    /// The broker plugin the order was sent to, e.g. `"paper"`.
-    pub broker_id: String,
-    /// Set once the broker acknowledges the order.
-    pub broker_order_id: Option<BrokerOrderId>,
+pub struct BrokerOrder {
+    pub broker_order_id: BrokerOrderId,
+    /// Present when the broker carries Prism's tag back (Dhan
+    /// `correlationId`); `None` for orders placed outside Prism.
+    pub tag: Option<OrderTag>,
+    /// The order as it stands: instrument, side, type, prices, quantity.
     pub request: OrderRequest,
     pub status: OrderStatus,
     pub filled_quantity: u32,
     pub average_price: Option<Decimal>,
     /// Why the order was rejected or cancelled, when the broker says.
     pub reason: Option<String>,
-    pub updated_at: DateTime<Utc>,
 }
 
-/// An order as a broker reports it in its own order book.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BrokerOrder {
-    pub broker_order_id: BrokerOrderId,
-    /// Present when the broker carries Prism's id back (Dhan `correlationId`).
-    pub client_order_id: Option<ClientOrderId>,
-    pub instrument: InstrumentKey,
-    pub side: Side,
-    pub quantity: u32,
-    pub filled_quantity: u32,
-    pub average_price: Option<Decimal>,
-    pub status: OrderStatus,
-}
-
-/// One change to an order, pushed by a broker or found by polling.
+/// One change to an order, pushed by a broker or found by polling. It
+/// belongs to the broker whose stream carried it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrderUpdate {
-    pub client_order_id: ClientOrderId,
-    pub broker_order_id: Option<BrokerOrderId>,
+    pub broker_order_id: BrokerOrderId,
+    pub tag: Option<OrderTag>,
     pub status: OrderStatus,
     pub filled_quantity: u32,
     pub average_price: Option<Decimal>,
@@ -336,7 +326,7 @@ mod tests {
             price: None,
             trigger_price: None,
             validity: Validity::Day,
-            tag: None,
+            strategy: None,
         }
     }
 
@@ -354,11 +344,11 @@ mod tests {
     }
 
     #[test]
-    fn client_order_ids_sort_by_creation_and_round_trip() {
-        let a = ClientOrderId::new();
-        let b = ClientOrderId::new();
+    fn order_tags_sort_by_creation_and_round_trip() {
+        let a = OrderTag::new();
+        let b = OrderTag::new();
         assert!(a < b);
-        assert_eq!(a.to_string().parse::<ClientOrderId>().unwrap(), a);
+        assert_eq!(a.to_string().parse::<OrderTag>().unwrap(), a);
         assert_eq!(a.0.get_version_num(), 7);
         let json = serde_json::to_string(&a).unwrap();
         assert_eq!(json, format!("\"{a}\""));

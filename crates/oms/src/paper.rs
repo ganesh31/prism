@@ -1,6 +1,10 @@
 //! A paper broker: fills every order immediately at its limit or trigger
 //! price. Good enough until resting orders and trade-through fills arrive
 //! with paper broker v2 (P-13).
+//!
+//! Paper is a broker, so it keeps its own order book, the record for paper
+//! orders (docs/adr/0004), and the tag of each order so a retry fills once.
+//! Both are in memory until P-13 saves them.
 
 use async_trait::async_trait;
 use prism_broker::{
@@ -29,8 +33,8 @@ impl Default for PaperBroker {
 #[derive(Default)]
 struct State {
     orders: Vec<BrokerOrder>,
-    /// So a retried place with the same client order id fills only once.
-    by_client_id: HashMap<ClientOrderId, BrokerOrderId>,
+    /// So a retried place with the same tag fills only once.
+    by_tag: HashMap<OrderTag, BrokerOrderId>,
     positions: HashMap<(InstrumentKey, Product), Position>,
 }
 
@@ -40,14 +44,10 @@ impl ExecutionBroker for PaperBroker {
         PAPER_ID
     }
 
-    async fn place_order(
-        &self,
-        client_order_id: &ClientOrderId,
-        req: &OrderRequest,
-    ) -> BrokerResult<BrokerOrderId> {
+    async fn place_order(&self, tag: &OrderTag, req: &OrderRequest) -> BrokerResult<BrokerOrderId> {
         req.validate().map_err(BrokerError::Rejected)?;
         let mut st = self.state.lock().await;
-        if let Some(existing) = st.by_client_id.get(client_order_id) {
+        if let Some(existing) = st.by_tag.get(tag) {
             return Ok(existing.clone());
         }
         let price = req.price.or(req.trigger_price).ok_or_else(|| {
@@ -73,22 +73,20 @@ impl ExecutionBroker for PaperBroker {
 
         st.orders.push(BrokerOrder {
             broker_order_id: id.clone(),
-            client_order_id: Some(*client_order_id),
-            instrument: req.instrument.clone(),
-            side: req.side,
-            quantity: req.quantity,
+            tag: Some(*tag),
+            request: req.clone(),
+            status: OrderStatus::Complete,
             filled_quantity: req.quantity,
             average_price: Some(price),
-            status: OrderStatus::Complete,
+            reason: None,
         });
-        st.by_client_id.insert(*client_order_id, id.clone());
+        st.by_tag.insert(*tag, id.clone());
         drop(st);
 
-        // No receiver yet is fine: the OMS also records the fill from this
-        // call's result.
+        // No receiver yet is fine: the order book has the fill.
         let _ = self.updates.send(OrderUpdate {
-            client_order_id: *client_order_id,
-            broker_order_id: Some(id.clone()),
+            broker_order_id: id.clone(),
+            tag: Some(*tag),
             status: OrderStatus::Complete,
             filled_quantity: req.quantity,
             average_price: Some(price),
@@ -128,7 +126,7 @@ impl ExecutionBroker for PaperBroker {
 
 pub const PAPER_ID: &str = "paper";
 
-/// Paper trading as an entry in the order slot. Always logged in.
+/// The paper broker as a plugin, for paper mode. Always logged in.
 pub struct PaperPlugin {
     broker: Arc<PaperBroker>,
 }
@@ -219,14 +217,14 @@ mod tests {
             price: Some(price),
             trigger_price: None,
             validity: Validity::Day,
-            tag: None,
+            strategy: None,
         }
     }
 
     #[tokio::test]
-    async fn same_client_id_fills_once() {
+    async fn same_tag_fills_once() {
         let paper = PaperBroker::default();
-        let id = ClientOrderId::new();
+        let id = OrderTag::new();
         let a = paper.place_order(&id, &buy(10, dec!(100))).await.unwrap();
         let b = paper.place_order(&id, &buy(10, dec!(100))).await.unwrap();
         assert_eq!(a, b);
@@ -238,11 +236,11 @@ mod tests {
     async fn emits_a_complete_update() {
         let paper = PaperBroker::default();
         let mut rx = paper.order_updates();
-        let id = ClientOrderId::new();
+        let id = OrderTag::new();
         let broker_id = paper.place_order(&id, &buy(5, dec!(200))).await.unwrap();
         let u = rx.try_recv().unwrap();
-        assert_eq!(u.client_order_id, id);
-        assert_eq!(u.broker_order_id, Some(broker_id));
+        assert_eq!(u.tag, Some(id));
+        assert_eq!(u.broker_order_id, broker_id);
         assert_eq!(u.status, OrderStatus::Complete);
         assert_eq!(u.filled_quantity, 5);
         assert_eq!(u.average_price, Some(dec!(200)));
@@ -251,7 +249,7 @@ mod tests {
     #[tokio::test]
     async fn modify_and_cancel_reject_until_orders_can_rest() {
         let paper = PaperBroker::default();
-        let id = ClientOrderId::new();
+        let id = OrderTag::new();
         let broker_id = paper.place_order(&id, &buy(1, dec!(1))).await.unwrap();
         let err = paper.modify_order(&broker_id, &buy(2, dec!(1))).await;
         assert!(matches!(err, Err(BrokerError::Rejected(m)) if m == "order is not open"));

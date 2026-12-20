@@ -144,17 +144,18 @@ pub fn order_type(t: OrderType) -> &'static str {
     }
 }
 
-/// Prism's client order id as a Dhan `correlationId`: the UUID's 16 bytes
-/// in base64url, 22 characters, inside Dhan's 30-character limit and its
+/// Prism's order tag as a Dhan `correlationId`: the UUID's 16 bytes in
+/// base64url, 22 characters, inside Dhan's 30-character limit and its
 /// `a-zA-Z0-9-_` alphabet.
-pub fn correlation_id(id: &ClientOrderId) -> String {
-    URL_SAFE_NO_PAD.encode(id.0.as_bytes())
+pub fn correlation_id(tag: &OrderTag) -> String {
+    URL_SAFE_NO_PAD.encode(tag.0.as_bytes())
 }
 
-/// The reverse of [`correlation_id`]; `None` for ids Prism did not make.
-pub fn client_order_id_from_correlation(s: &str) -> Option<ClientOrderId> {
+/// The reverse of [`correlation_id`]; `None` for orders placed outside
+/// Prism.
+pub fn tag_from_correlation(s: &str) -> Option<OrderTag> {
     let bytes: [u8; 16] = URL_SAFE_NO_PAD.decode(s).ok()?.try_into().ok()?;
-    Some(ClientOrderId(uuid::Uuid::from_bytes(bytes)))
+    Some(OrderTag(uuid::Uuid::from_bytes(bytes)))
 }
 
 /// Builds the body for `POST /v2/orders`.
@@ -162,7 +163,7 @@ pub fn order_payload(
     req: &OrderRequest,
     client_id: &str,
     security_id: &str,
-    client_order_id: &ClientOrderId,
+    tag: &OrderTag,
 ) -> Value {
     let mut body = json!({
         "dhanClientId": client_id,
@@ -183,7 +184,7 @@ pub fn order_payload(
     ) {
         body["triggerPrice"] = json!(req.trigger_price.unwrap_or_default());
     }
-    body["correlationId"] = json!(correlation_id(client_order_id));
+    body["correlationId"] = json!(correlation_id(tag));
     body
 }
 
@@ -209,6 +210,16 @@ pub fn modify_payload(id: &BrokerOrderId, updated: &OrderRequest, client_id: &st
     body
 }
 
+fn order_type_from_dhan(s: &str) -> Option<OrderType> {
+    Some(match s {
+        "MARKET" => OrderType::Market,
+        "LIMIT" => OrderType::Limit,
+        "STOP_LOSS" => OrderType::StopLoss,
+        "STOP_LOSS_MARKET" => OrderType::StopLossMarket,
+        _ => return None,
+    })
+}
+
 fn status_from_dhan(s: &str) -> OrderStatus {
     match s {
         "TRADED" => OrderStatus::Complete,
@@ -232,28 +243,57 @@ struct DhanOrder {
     traded_quantity: u32,
     traded_price: Option<Decimal>,
     correlation_id: Option<String>,
+    product_type: String,
+    order_type: String,
+    #[serde(default)]
+    validity: Option<String>,
+    #[serde(default)]
+    price: Option<Decimal>,
+    #[serde(default)]
+    trigger_price: Option<Decimal>,
+    /// Dhan's rejection or cancellation reason.
+    #[serde(default)]
+    oms_error_description: Option<String>,
 }
 
 impl DhanOrder {
     fn into_broker_order(self) -> Option<BrokerOrder> {
         let exchange = exchange_from_segment(&self.exchange_segment)?;
+        // Dhan reports 0 for a price that does not apply.
+        let nonzero = |p: Option<Decimal>| p.filter(|v| !v.is_zero());
+        let status = status_from_dhan(&self.order_status);
         Some(BrokerOrder {
             broker_order_id: BrokerOrderId(self.order_id),
-            client_order_id: self
+            tag: self
                 .correlation_id
                 .as_deref()
-                .and_then(client_order_id_from_correlation),
-            instrument: InstrumentKey::new(exchange, self.trading_symbol.unwrap_or_default()),
-            side: if self.transaction_type == "SELL" {
-                Side::Sell
-            } else {
-                Side::Buy
+                .and_then(tag_from_correlation),
+            request: OrderRequest {
+                instrument: InstrumentKey::new(exchange, self.trading_symbol.unwrap_or_default()),
+                side: if self.transaction_type == "SELL" {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                },
+                quantity: self.quantity,
+                order_type: order_type_from_dhan(&self.order_type)?,
+                product: product_from_dhan(&self.product_type),
+                price: nonzero(self.price),
+                trigger_price: nonzero(self.trigger_price),
+                validity: if self.validity.as_deref() == Some("IOC") {
+                    Validity::Ioc
+                } else {
+                    Validity::Day
+                },
+                strategy: None,
             },
-            quantity: self.quantity,
+            status,
             filled_quantity: self.traded_quantity,
-            // Dhan reports 0 for orders with no fills yet.
-            average_price: self.traded_price.filter(|p| !p.is_zero()),
-            status: status_from_dhan(&self.order_status),
+            average_price: nonzero(self.traded_price),
+            reason: matches!(status, OrderStatus::Rejected | OrderStatus::Cancelled)
+                .then_some(self.oms_error_description)
+                .flatten()
+                .filter(|r| !r.is_empty()),
         })
     }
 }
@@ -327,31 +367,22 @@ impl ExecutionBroker for Dhan {
         DHAN_SANDBOX_ID
     }
 
-    async fn place_order(
-        &self,
-        client_order_id: &ClientOrderId,
-        req: &OrderRequest,
-    ) -> BrokerResult<BrokerOrderId> {
+    async fn place_order(&self, tag: &OrderTag, req: &OrderRequest) -> BrokerResult<BrokerOrderId> {
         req.validate().map_err(BrokerError::Rejected)?;
         let sec_id = self
             .symbols
             .broker_symbol(&req.instrument)
             .ok_or_else(|| BrokerError::UnknownInstrument(req.instrument.clone()))?;
-        let body = order_payload(
-            req,
-            self.cfg.client_id.expose_secret(),
-            &sec_id,
-            client_order_id,
-        );
+        let body = order_payload(req, self.cfg.client_id.expose_secret(), &sec_id, tag);
         match self.post_order(&body).await {
             Err(BrokerError::Network(first)) => {
                 // The order may have reached Dhan before the connection
                 // dropped: look it up before sending it again.
-                let correlation = correlation_id(client_order_id);
+                let correlation = correlation_id(tag);
                 if let Some(found) = self.order_by_correlation(&correlation).await? {
                     return Ok(found.broker_order_id);
                 }
-                tracing::warn!(order = %client_order_id, error = %first, "retrying order after a network error");
+                tracing::warn!(tag = %tag, error = %first, "retrying order after a network error");
                 self.post_order(&body).await
             }
             other => other,
@@ -405,7 +436,7 @@ impl ExecutionBroker for Dhan {
     }
 }
 
-/// The Dhan sandbox as an entry in the order slot.
+/// The Dhan sandbox as a plugin; it can be the active broker.
 pub struct DhanPlugin {
     broker: Option<Arc<Dhan>>,
     session: SessionFlag,
@@ -465,7 +496,7 @@ mod tests {
             price,
             trigger_price: trigger,
             validity: Validity::Day,
-            tag: Some("ema-cross".into()),
+            strategy: Some("ema-cross".into()),
         }
     }
 
@@ -476,7 +507,7 @@ mod tests {
 
     #[test]
     fn limit_order_payload_matches_dhan_v2() {
-        let id = ClientOrderId::new();
+        let id = OrderTag::new();
         let body = order_payload(
             &req(OrderType::Limit, Some(dec!(1501.5)), None),
             "1000000001",
@@ -489,7 +520,7 @@ mod tests {
         assert_eq!(body["securityId"], "1594");
         assert_eq!(body["price"], "1501.5");
         assert!(body.get("triggerPrice").is_none());
-        // Prism's id, not the strategy tag, is the correlation id.
+        // Prism's tag, not the strategy name, is the correlation id.
         assert_eq!(body["correlationId"], correlation_id(&id));
     }
 
@@ -499,7 +530,7 @@ mod tests {
         r.instrument = InstrumentKey::new(Exchange::Nfo, "NIFTY26DECFUT");
         r.side = Side::Sell;
         r.product = Product::Nrml;
-        let body = order_payload(&r, "1", "35000", &ClientOrderId::new());
+        let body = order_payload(&r, "1", "35000", &OrderTag::new());
         assert_eq!(body["exchangeSegment"], "NSE_FNO");
         assert_eq!(body["productType"], "MARGIN");
         assert!(body.get("price").is_none());
@@ -508,17 +539,17 @@ mod tests {
     #[test]
     fn correlation_id_fits_dhan_and_round_trips() {
         for _ in 0..100 {
-            let id = ClientOrderId::new();
+            let id = OrderTag::new();
             let c = correlation_id(&id);
             assert_eq!(c.len(), 22);
             assert!(
                 c.chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
             );
-            assert_eq!(client_order_id_from_correlation(&c), Some(id));
+            assert_eq!(tag_from_correlation(&c), Some(id));
         }
-        assert_eq!(client_order_id_from_correlation("ema-cross"), None);
-        assert_eq!(client_order_id_from_correlation(""), None);
+        assert_eq!(tag_from_correlation("ema-cross"), None);
+        assert_eq!(tag_from_correlation(""), None);
     }
 
     #[test]
@@ -564,21 +595,40 @@ mod tests {
 
         let ours = &orders[0];
         assert_eq!(ours.broker_order_id.0, "112111182198");
-        let expected = client_order_id_from_correlation("AZQ0kbs8dSmBXQq1K9R0vQ");
+        let expected = tag_from_correlation("AZQ0kbs8dSmBXQq1K9R0vQ");
         assert!(expected.is_some());
-        assert_eq!(ours.client_order_id, expected);
+        assert_eq!(ours.tag, expected);
         assert_eq!(ours.status, OrderStatus::Open);
         assert_eq!(ours.average_price, None);
-        assert_eq!(ours.instrument, InstrumentKey::new(Exchange::Nse, "INFY"));
+        assert_eq!(ours.reason, None);
+        // The full order comes back, so it can be modified from Prism.
+        assert_eq!(
+            ours.request,
+            OrderRequest {
+                strategy: None,
+                ..req(OrderType::Limit, Some(dec!(1501.5)), None)
+            }
+        );
 
+        // Placed outside Prism: no tag, shown like any other order.
         let foreign = &orders[1];
-        assert_eq!(foreign.client_order_id, None);
+        assert_eq!(foreign.tag, None);
         assert_eq!(foreign.status, OrderStatus::Complete);
-        assert_eq!(foreign.side, Side::Sell);
+        assert_eq!(foreign.request.side, Side::Sell);
+        assert_eq!(foreign.request.order_type, OrderType::Market);
+        assert_eq!(foreign.request.product, Product::Nrml);
+        assert_eq!(foreign.request.price, None);
         assert_eq!(foreign.filled_quantity, 75);
         assert_eq!(foreign.average_price, Some(dec!(24150.05)));
 
-        assert_eq!(orders[2].status, OrderStatus::Cancelled);
+        let expired = &orders[2];
+        assert_eq!(expired.status, OrderStatus::Cancelled);
+        assert_eq!(expired.request.order_type, OrderType::StopLoss);
+        assert_eq!(expired.request.trigger_price, Some(dec!(3990)));
+        assert_eq!(
+            expired.reason.as_deref(),
+            Some("Order expired at end of day")
+        );
     }
 
     #[test]

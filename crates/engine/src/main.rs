@@ -2,7 +2,8 @@
 //! broker sessions and exposes a small OpenAlgo-style REST API
 //! (`/api/v1/...`) on 127.0.0.1.
 //!
-//! Orders go to the broker in the picker's order slot (paper by default).
+//! Orders go to the active broker, or to paper in paper mode; the order
+//! book and positions are read from that broker (docs/adr/0004, 0005).
 //! Risk limits come from the `risk` settings row in SQLite; the API key and
 //! broker credentials come from the OS keychain.
 
@@ -18,7 +19,9 @@ use axum::{
 use prism_broker::{BrokerPlugin, Registry};
 use prism_broker_dhan::{DhanConfig, DhanPlugin};
 use prism_core::*;
-use prism_oms::{Oms, OmsError, PaperBroker, PaperPlugin, Picker, PickerSettings, RiskLimits};
+use prism_oms::{
+    ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperPlugin, Placed, RiskLimits,
+};
 use prism_secrets::{ExposeSecret, KeychainStore, SecretName, SecretStore, SecretString, names};
 use serde::Deserialize;
 use serde_json::json;
@@ -26,9 +29,10 @@ use std::sync::Arc;
 
 struct AppState {
     oms: Oms,
-    /// Read and changed through the settings API (P-19).
+    /// Read and changed through the settings API (P-19); async because a
+    /// switch first counts the orders it would leave behind.
     #[allow(dead_code)]
-    picker: std::sync::Mutex<Picker>,
+    active: tokio::sync::Mutex<ActiveBroker>,
     api_key: SecretString,
 }
 
@@ -127,7 +131,8 @@ async fn main() -> anyhow::Result<()> {
     let limits: RiskLimits = store.load_settings()?;
 
     // Dhan has no security ids until the symbol master (P-06): it can be
-    // picked, but its orders are rejected as unknown instruments until then.
+    // active, but its orders are rejected as unknown instruments until then.
+    // It gets only its own credentials (docs/adr/0005).
     let dhan = DhanPlugin::new(
         dhan_config(secrets.as_ref())?,
         Arc::new(std::collections::HashMap::new()),
@@ -142,21 +147,22 @@ async fn main() -> anyhow::Result<()> {
         .and_then(|p| p.execution())
         .expect("paper always has an execution broker");
     let oms = Oms::new(paper, limits);
-    let saved: PickerSettings = store.load_settings()?;
-    // A broker that is only logged out falls back for this run; the saved
+    // A saved broker that is only logged out runs as paper mode; the saved
     // row keeps your choice until you change it.
-    let picker_store = store.clone();
-    let picker = Picker::restore(registry, saved, &oms)
-        .with_saver(move |s| picker_store.save_settings(s).map_err(|e| e.to_string()));
+    let saved: BrokerSettings = store.load_settings()?;
+    let saver = store.clone();
+    let active = ActiveBroker::restore(registry, saved, &oms)
+        .with_saver(move |s| saver.save_settings(s).map_err(|e| e.to_string()));
     tracing::info!(
-        order_broker = %picker.settings().order_broker,
-        data_broker = ?picker.settings().data_broker,
-        "broker picker ready"
+        orders_to = oms.broker().id(),
+        saved_active = ?active.settings().active,
+        paper_mode = active.settings().paper_mode,
+        "active broker ready"
     );
 
     let state = Arc::new(AppState {
         oms,
-        picker: std::sync::Mutex::new(picker),
+        active: tokio::sync::Mutex::new(active),
         api_key,
     });
 
@@ -209,10 +215,11 @@ struct PlaceOrderBody {
     price: Option<rust_decimal::Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     trigger_price: Option<rust_decimal::Decimal>,
-    /// Prism's addition to the OpenAlgo body: send the same id again and you
-    /// get the same order back instead of a second one.
+    /// Prism's addition to the OpenAlgo body: an order tag. Send the same
+    /// tag again and the broker returns the same order instead of placing a
+    /// second one.
     #[serde(default)]
-    client_order_id: Option<ClientOrderId>,
+    tag: Option<OrderTag>,
 }
 
 async fn place_order(
@@ -239,12 +246,26 @@ async fn place_order(
         price: zero_to_none(b.price),
         trigger_price: zero_to_none(b.trigger_price),
         validity: Validity::Day,
-        tag: b.strategy,
+        strategy: b.strategy,
     };
-    match st.oms.submit(&req, b.client_order_id, None).await {
-        Ok(order) => (
+    match st.oms.submit(&req, b.tag, None).await {
+        Ok(Placed::Accepted { broker, orderid }) => (
             StatusCode::OK,
-            Json(json!({ "status": "success", "orderid": order.client_order_id })),
+            Json(json!({ "status": "success", "broker": broker, "orderid": orderid })),
+        ),
+        // Not retried: the order shows in the order book if it was placed.
+        Ok(Placed::Unknown {
+            broker,
+            tag,
+            reason,
+        }) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "unknown",
+                "broker": broker,
+                "tag": tag,
+                "message": format!("{reason}; check the order book before placing it again"),
+            })),
         ),
         Err(OmsError::Halted) => error(StatusCode::SERVICE_UNAVAILABLE, OmsError::Halted),
         Err(e @ OmsError::Risk(_)) => error(StatusCode::UNPROCESSABLE_ENTITY, e),
@@ -256,25 +277,26 @@ async fn order_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoRe
     if !authorized(&st, &headers, None) {
         return error(StatusCode::UNAUTHORIZED, "invalid api key");
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "status": "success", "data": st.oms.orders() })),
-    )
+    match st.oms.orders().await {
+        Ok(rows) => (
+            StatusCode::OK,
+            Json(json!({ "status": "success", "broker": st.oms.broker().id(), "data": rows })),
+        ),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
     if !authorized(&st, &headers, None) {
         return error(StatusCode::UNAUTHORIZED, "invalid api key");
     }
-    let book = st.oms.positions().await;
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "success",
-            "data": book.positions,
-            "unavailable": book.unavailable,
-        })),
-    )
+    match st.oms.positions().await {
+        Ok(rows) => (
+            StatusCode::OK,
+            Json(json!({ "status": "success", "broker": st.oms.broker().id(), "data": rows })),
+        ),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -339,11 +361,14 @@ mod tests {
         let paper = Arc::new(PaperBroker::default());
         let oms = Oms::new(paper.clone(), RiskLimits::default());
         let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
-        let picker =
-            std::sync::Mutex::new(Picker::restore(registry, PickerSettings::default(), &oms));
+        let active = tokio::sync::Mutex::new(ActiveBroker::restore(
+            registry,
+            BrokerSettings::default(),
+            &oms,
+        ));
         AppState {
             oms,
-            picker,
+            active,
             api_key: SecretString::from(key),
         }
     }
