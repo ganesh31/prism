@@ -1,5 +1,6 @@
 //! Joining the two brokers' rows on exchange plus exchange token.
 
+use crate::{SymbolError, UNDERLYINGS};
 use prism_core::{Exchange, Instrument, InstrumentKey, InstrumentKind};
 use std::collections::{HashMap, HashSet};
 
@@ -12,6 +13,54 @@ pub struct Mismatch {
     pub field: &'static str,
     pub nuvama: String,
     pub dhan: String,
+}
+
+/// Refuses a file that is missing a whole segment, so a broken download
+/// never replaces the stored table: Nuvama must list NSE equity, both
+/// indices, and futures and options on each underlying; Dhan the same
+/// without the indices. A contract missing from a file that has its
+/// segment is a real delisting and is kept out.
+pub fn complete(nuvama: &[Instrument], dhan: &[Instrument]) -> Result<(), SymbolError> {
+    let has = |rows: &[Instrument], kind, underlying: Option<&str>| {
+        rows.iter().any(|i| {
+            i.kind == kind
+                && underlying.is_none_or(|u| match kind {
+                    InstrumentKind::Index => i.key.symbol == u,
+                    _ => i.name == u,
+                })
+        })
+    };
+    let mut needs: Vec<(&'static str, &[Instrument], InstrumentKind, Option<&str>)> = vec![
+        ("Nuvama contract file", nuvama, InstrumentKind::Equity, None),
+        ("Dhan scrip master", dhan, InstrumentKind::Equity, None),
+    ];
+    for u in UNDERLYINGS {
+        needs.push((
+            "Nuvama contract file",
+            nuvama,
+            InstrumentKind::Index,
+            Some(u),
+        ));
+        for (what, rows) in [
+            ("Nuvama contract file", nuvama),
+            ("Dhan scrip master", dhan),
+        ] {
+            needs.push((what, rows, InstrumentKind::Future, Some(u)));
+            needs.push((what, rows, InstrumentKind::Option, Some(u)));
+        }
+    }
+    for (what, rows, kind, underlying) in needs {
+        if !has(rows, kind, underlying) {
+            return Err(SymbolError::Format {
+                what,
+                reason: format!(
+                    "no {kind:?} rows{}; keeping the stored table",
+                    underlying.map(|u| format!(" for {u}")).unwrap_or_default()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// One row per contract: rows on both sides merged, the rest kept and
@@ -71,13 +120,40 @@ pub(crate) mod tests {
     use prism_core::Availability;
     use rust_decimal_macros::dec;
 
-    pub(crate) fn joined() -> (Vec<Instrument>, Vec<Mismatch>) {
-        join(
+    fn sides() -> (Vec<Instrument>, Vec<Instrument>) {
+        (
             nuvama::parse(&include_bytes!("../../../testdata/symbols/nuvama_instruments.csv")[..])
                 .unwrap(),
             dhan::parse(&include_bytes!("../../../testdata/symbols/dhan_scrip_master.csv")[..])
                 .unwrap(),
         )
+    }
+
+    pub(crate) fn joined() -> (Vec<Instrument>, Vec<Mismatch>) {
+        let (n, d) = sides();
+        join(n, d)
+    }
+
+    #[test]
+    fn a_file_missing_a_segment_is_refused() {
+        let (n, d) = sides();
+        assert!(complete(&n, &d).is_ok());
+        // Dhan's file without its NFO rows: refused, not read as delistings.
+        let eq_only: Vec<_> = d
+            .iter()
+            .filter(|i| i.key.exchange == Exchange::Nse)
+            .cloned()
+            .collect();
+        let err = complete(&n, &eq_only).unwrap_err().to_string();
+        assert!(err.contains("Dhan scrip master"), "{err}");
+        // Nuvama's without BANKNIFTY options.
+        let no_bank_opts: Vec<_> = n
+            .iter()
+            .filter(|i| !(i.name == "BANKNIFTY" && i.kind == InstrumentKind::Option))
+            .cloned()
+            .collect();
+        let err = complete(&no_bank_opts, &d).unwrap_err().to_string();
+        assert!(err.contains("Option rows for BANKNIFTY"), "{err}");
     }
 
     fn get<'a>(rows: &'a [Instrument], ex: Exchange, sym: &str) -> &'a Instrument {

@@ -1,6 +1,6 @@
 //! Downloading and reading both brokers' files.
 
-use crate::{Mismatch, SymbolError, dhan, join, nuvama};
+use crate::{Mismatch, SymbolError, complete, dhan, join, nuvama};
 use chrono::NaiveDate;
 use prism_core::Instrument;
 use std::time::Duration;
@@ -46,6 +46,7 @@ pub async fn fetch(
     tokio::task::spawn_blocking(move || {
         let nuv = nuvama::parse(&nuvama::unzip(&nuv)?[..])?;
         let dh = dhan::parse(&dh[..])?;
+        complete(&nuv, &dh)?;
         let (mut rows, mismatches) = join(nuv, dh);
         rows.retain(|i| !i.is_expired(today));
         Ok((rows, mismatches))

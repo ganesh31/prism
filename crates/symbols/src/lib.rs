@@ -18,7 +18,7 @@ pub mod nuvama;
 pub mod refresh;
 
 pub use download::fetch;
-pub use join::{Mismatch, join};
+pub use join::{Mismatch, complete, join};
 pub use master::{SymbolMaster, Symbols};
 
 use chrono::NaiveDate;

@@ -70,7 +70,7 @@ impl SymbolMaster {
     /// futures and options before NIFTYBEES); other symbol prefixes; name
     /// prefix; symbol contains, or holds each word of the query in order
     /// (`nifty 26000 ce`); then the query's letters in order within the
-    /// symbol. Ties go index, equity, future, option, then
+    /// symbol or the name. Ties go index, equity, future, option, then
     /// nearest expiry and lowest strike. Contracts past expiry on `today`
     /// are left out.
     pub fn search(
@@ -119,7 +119,7 @@ fn rank(e: &Entry, q: &str, words: &[String]) -> Option<u8> {
         Some(3)
     } else if e.symbol.contains(q) || (words.len() > 1 && words_in_order(&e.symbol, words)) {
         Some(4)
-    } else if q.len() >= 2 && in_order(&e.symbol, q) {
+    } else if q.len() >= 2 && (in_order(&e.symbol, q) || in_order(&e.name, q)) {
         Some(5)
     } else {
         None
@@ -218,6 +218,8 @@ mod tests {
         let m = master();
         assert_eq!(found(&m, "INFY", None), ["NSE:INFY"]);
         assert_eq!(found(&m, "infosys", None), ["NSE:INFY"]);
+        // A typo still finds it through the name's letters.
+        assert_eq!(found(&m, "INFSYS", None), ["NSE:INFY"]);
         assert_eq!(found(&m, "reliance ind", None), ["NSE:RELIANCE"]);
         assert_eq!(
             found(&m, "NIFTY", None),

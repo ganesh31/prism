@@ -27,7 +27,7 @@
 
 Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces both in M3: the order book comes from the broker and a retry is deduped by its order tag, and the slot picker becomes the active broker plus paper mode; P-37's acceptance tests are in its issue (#15).
 
-**Known gap:** the Dhan sandbox placed no real orders in M1, because its security ids come from the symbol master; P-06 closes it.
+**Known gap:** the Dhan sandbox placed no real orders in M1, because its security ids come from the symbol master. P-06 supplies the ids; orders still go to paper on a fresh engine until the active broker can be chosen through the settings API (P-19).
 
 ## M2 · Data
 

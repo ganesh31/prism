@@ -12,7 +12,7 @@ mod symbol_master;
 
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -140,7 +140,7 @@ async fn main() -> anyhow::Result<()> {
     let http = reqwest::Client::new();
     if symbols.current().is_empty() {
         match symbol_master::download(&store, &symbols, &http).await {
-            Ok(()) => due = false,
+            Ok(at) => due = prism_symbols::refresh::is_due(Some(at), chrono::Utc::now()),
             Err(e) => tracing::warn!(
                 error = %e,
                 "no symbol master yet: every order is refused until a download succeeds"
@@ -397,11 +397,15 @@ fn search_row(i: &Instrument) -> serde_json::Value {
 async fn search(
     State(st): State<Shared>,
     headers: HeaderMap,
-    Query(q): Query<SearchQuery>,
+    q: Result<Query<SearchQuery>, QueryRejection>,
 ) -> impl IntoResponse {
     if !authorized(&st, &headers, None) {
         return unauthorized();
     }
+    let q = match q {
+        Ok(Query(q)) => q,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request", e.body_text()),
+    };
     if q.query.trim().is_empty() {
         return error(
             StatusCode::BAD_REQUEST,

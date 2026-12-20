@@ -5,7 +5,7 @@
 //! engine downloads again at 08:00 IST each day. A failed download keeps
 //! the stored copy and tries again every 15 minutes.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use prism_core::ist_date;
 use prism_store::Store;
 use prism_symbols::{SymbolMaster, Symbols, refresh};
@@ -30,12 +30,13 @@ pub fn load(store: &Store) -> anyhow::Result<(Symbols, bool)> {
     Ok((symbols, due))
 }
 
-/// Downloads both files, stores the joined table and swaps it in.
+/// Downloads both files, stores the joined table and swaps it in. Returns
+/// the time recorded as the download time: when it started.
 pub async fn download(
     store: &Store,
     symbols: &Symbols,
     client: &reqwest::Client,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<DateTime<Utc>> {
     let now = Utc::now();
     let (rows, mismatches) = prism_symbols::fetch(client, ist_date(now)).await?;
     for m in mismatches.iter().take(LOGGED_MISMATCHES) {
@@ -56,16 +57,24 @@ pub async fn download(
     let count = rows.len();
     symbols.replace(SymbolMaster::new(rows));
     tracing::info!(instruments = count, "symbol master downloaded");
-    Ok(())
+    Ok(now)
 }
 
-async fn download_until_done(store: &Store, symbols: &Symbols, client: &reqwest::Client) {
-    while let Err(e) = download(store, symbols, client).await {
-        tracing::warn!(
-            error = %e,
-            "symbol master download failed; keeping the stored copy and trying again in 15 minutes"
-        );
-        tokio::time::sleep(RETRY).await;
+/// Downloads until one succeeds, and again if that one started before a
+/// cutoff it finished after (a 07:59 download is stale at 08:01).
+async fn download_until_fresh(store: &Store, symbols: &Symbols, client: &reqwest::Client) {
+    loop {
+        match download(store, symbols, client).await {
+            Ok(at) if !refresh::is_due(Some(at), Utc::now()) => return,
+            Ok(_) => tracing::info!("symbol master download crossed 08:00 IST; downloading again"),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "symbol master download failed; keeping the stored copy and trying again in 15 minutes"
+                );
+                tokio::time::sleep(RETRY).await;
+            }
+        }
     }
 }
 
@@ -73,7 +82,7 @@ async fn download_until_done(store: &Store, symbols: &Symbols, client: &reqwest:
 /// at each 08:00 IST.
 pub async fn keep_fresh(store: Store, symbols: Symbols, client: reqwest::Client, due: bool) {
     if due {
-        download_until_done(&store, &symbols, &client).await;
+        download_until_fresh(&store, &symbols, &client).await;
     }
     loop {
         let now = Utc::now();
@@ -81,6 +90,6 @@ pub async fn keep_fresh(store: Store, symbols: Symbols, client: reqwest::Client,
             .to_std()
             .unwrap_or_default();
         tokio::time::sleep(wait).await;
-        download_until_done(&store, &symbols, &client).await;
+        download_until_fresh(&store, &symbols, &client).await;
     }
 }
