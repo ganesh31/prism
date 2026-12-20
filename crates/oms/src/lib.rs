@@ -15,10 +15,10 @@ pub use active::{ActiveBroker, ActiveError, BrokerSettings, Switch};
 pub use paper::{PAPER_ID, PaperBroker, PaperPlugin};
 pub use risk::{RiskError, RiskLimits};
 
-use prism_broker::{BrokerError, ExecutionBroker};
+use prism_broker::{BrokerError, ExecutionBroker, Tradability};
 use prism_core::{
-    BrokerOrder, BrokerOrderId, OrderModify, OrderRequest, OrderStatus, OrderTag, OrderUpdate,
-    Position,
+    BrokerOrder, BrokerOrderId, InstrumentKey, NotTradable, OrderModify, OrderRequest, OrderStatus,
+    OrderTag, OrderUpdate, Position,
 };
 use rust_decimal::Decimal;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +43,11 @@ pub enum OmsError {
     NotFound(BrokerOrderId),
     #[error("order is {0:?}, not open")]
     NotOpen(OrderStatus),
+    #[error("{instrument} {reason}")]
+    NotTradable {
+        instrument: InstrumentKey,
+        reason: NotTradable,
+    },
 }
 
 /// What became of a new order.
@@ -89,6 +94,9 @@ pub struct Oms {
     limits: RiskLimits,
     halted: AtomicBool,
     read_deadline: Duration,
+    /// The symbol master's check; without one every instrument may be
+    /// ordered (unit tests of other rules).
+    tradability: Option<Arc<dyn Tradability>>,
 }
 
 impl Oms {
@@ -98,7 +106,15 @@ impl Oms {
             limits,
             halted: AtomicBool::new(false),
             read_deadline: READ_DEADLINE,
+            tradability: None,
         }
+    }
+
+    /// Refuses new orders for instruments the symbol master does not list,
+    /// lists as data only, or has past expiry.
+    pub fn with_tradability(mut self, check: Arc<dyn Tradability>) -> Self {
+        self.tradability = Some(check);
+        self
     }
 
     /// Bounds a broker read, so a broker that accepts a request and never
@@ -160,6 +176,14 @@ impl Oms {
     ) -> Result<Placed, OmsError> {
         if self.is_halted() {
             return Err(OmsError::Halted);
+        }
+        if let Some(check) = &self.tradability {
+            check
+                .tradable(&req.instrument)
+                .map_err(|reason| OmsError::NotTradable {
+                    instrument: req.instrument.clone(),
+                    reason,
+                })?;
         }
         self.limits.check(req, last_price)?;
         // Taken once, so a switch mid-call cannot split the order.
@@ -485,6 +509,42 @@ mod tests {
             oms.submit(&limit_buy(1, dec!(100)), None, None).await,
             Err(OmsError::Halted)
         ));
+    }
+
+    /// Knows INFY only, and treats NIFTY's index as data only.
+    struct Master;
+    impl Tradability for Master {
+        fn tradable(&self, key: &InstrumentKey) -> Result<(), NotTradable> {
+            match key.symbol.as_str() {
+                "INFY" => Ok(()),
+                "NIFTY" => Err(NotTradable::DataOnly),
+                _ => Err(NotTradable::Unknown),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn orders_need_a_tradable_instrument() {
+        let paper = Arc::new(PaperBroker::default());
+        let oms = Oms::new(paper.clone(), RiskLimits::default()).with_tradability(Arc::new(Master));
+        assert!(
+            oms.submit(&limit_buy(1, dec!(100)), None, None)
+                .await
+                .is_ok()
+        );
+        for (symbol, reason) in [
+            ("NIFTY", NotTradable::DataOnly),
+            ("TCS", NotTradable::Unknown),
+        ] {
+            let mut req = limit_buy(1, dec!(100));
+            req.instrument.symbol = symbol.into();
+            match oms.submit(&req, None, None).await {
+                Err(OmsError::NotTradable { reason: r, .. }) => assert_eq!(r, reason),
+                other => panic!("{symbol}: {other:?}"),
+            }
+        }
+        // Refused before paper saw them.
+        assert_eq!(oms.orders().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

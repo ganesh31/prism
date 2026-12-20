@@ -1,0 +1,41 @@
+info:
+  name: An order on an index is refused as not tradable
+  type: http
+  seq: 4
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/placeorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "symbol": "NIFTY",
+        "exchange": "NSE_INDEX",
+        "action": "BUY",
+        "pricetype": "LIMIT",
+        "product": "MIS",
+        "quantity": "1",
+        "price": "100"
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "422"
+    - expression: res.body.code
+      operator: eq
+      value: not_tradable
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

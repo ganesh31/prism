@@ -1,0 +1,41 @@
+info:
+  name: Search finds INFY, joined to both brokers
+  type: http
+  seq: 1
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/search?query=INFY&exchange=NSE"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("INFY comes first, tradable, with its sizes", () => {
+          const infy = res.body.data[0];
+          expect(infy.symbol).to.equal("INFY");
+          expect(infy.exchange).to.equal("NSE");
+          expect(infy.instrumenttype).to.equal("EQ");
+          expect(infy.availability).to.equal("both");
+          expect(infy.lotsize).to.equal(1);
+          expect(infy.tick_size).to.be.a("string");
+          expect(infy.isin).to.equal("INE009A01021");
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.status
+      operator: eq
+      value: success
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

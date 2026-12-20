@@ -1,8 +1,8 @@
 //! All engine state lives in one SQLite file (docs/adr/0002).
 //!
-//! [`Store`] opens the file, runs the migrations and serves two things so
-//! far: candles behind the [`CandleStore`] trait, and typed settings
-//! sections. Other tables arrive with the tickets that first use them, each
+//! [`Store`] opens the file, runs the migrations and serves candles behind
+//! the [`CandleStore`] trait, typed settings sections, and the symbol
+//! master (`instruments`). Other tables arrive with the tickets that first use them, each
 //! as a new migration.
 //!
 //! Encoding: money and prices are `TEXT` holding the `Decimal` string, never
@@ -17,6 +17,8 @@ use rust_decimal::Decimal;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
+
+mod instruments;
 
 /// The file name inside the data directory.
 pub const DB_FILE: &str = "prism.db";
@@ -43,9 +45,10 @@ pub enum StoreError {
 pub type StoreResult<T> = Result<T, StoreError>;
 
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(include_str!(
-        "../migrations/0001_candles_and_settings.sql"
-    ))])
+    Migrations::new(vec![
+        M::up(include_str!("../migrations/0001_candles_and_settings.sql")),
+        M::up(include_str!("../migrations/0002_instruments.sql")),
+    ])
 }
 
 /// The OS data directory for Prism, e.g. `~/.local/share/prism` on Linux,
@@ -333,7 +336,10 @@ mod tests {
                 Ok(s.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
             })
             .unwrap();
-        assert_eq!(tables, ["candles", "settings"]);
+        assert_eq!(
+            tables,
+            ["candles", "instruments", "settings", "symbol_master"]
+        );
         drop(store);
         // Reopening runs no migration twice.
         Store::open_in(&nested).unwrap();

@@ -142,8 +142,9 @@ One instruments table maps every NSE equity, the NIFTY and BANKNIFTY indices and
 - **Scope:** NSE EQ series; NFO contracts whose underlying is NIFTY or BANKNIFTY; the NIFTY and BANKNIFTY indices.
 - **Storage:** SQLite table `instruments`, swapped in one transaction; the old copy stays until the new one has loaded.
 - **Expired contracts:** a refresh drops contracts past expiry, so they can't be searched or ordered; their stored candles stay in `candles`.
-- **Search:** prefix and fuzzy match on symbol and display name, under 50 ms on the full table, served at `GET /api/v1/search` from P-06 with its Bruno requests.
-- **Failure:** if a download fails, keep the last table and warn in the app.
+- **Search:** prefix and fuzzy match on symbol and display name, under 50 ms on the full table, served at `GET /api/v1/search?query=…&exchange=…&limit=…` (limit 20 by default, 100 at most) from P-06 with its Bruno requests. Results come best first: exact symbol, then contracts on that underlying (so `NIFTY` lists the index and NIFTY contracts before NIFTYBEES), then other matches; rows use OpenAlgo's field names (`symbol`, `exchange`, `token`, `instrumenttype`, `expiry` as `29-DEC-26`, `lotsize`, `tick_size`) plus `availability`.
+- **Orders:** every new order is checked against the table before any broker sees it: an unlisted symbol gets `unknown_symbol`, and a `data_only` or expired contract gets `not_tradable`. Paper is checked too.
+- **Failure:** if a download fails, keep the last table, try again every 15 minutes, and warn (in the log from P-06; in the app through the `status` message from P-20). On a first run with no table, the engine waits for the first download before serving, and refuses every order until one succeeds.
 
 **Acceptance:** unit tests join sample files from both brokers; lot size and tick size are correct for five known contracts; a lot-size mismatch takes Dhan's value; an expired contract is rejected; the indices load as `data_only`.
 
@@ -438,7 +439,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 
 **WebSocket** at `/ws`: the client subscribes to instruments and receives `tick`, `candle` (each finished 1m), `order` (every order update), `position`, `risk` (limit breach or kill switch change) and `status` (feed and broker health) messages, all JSON with a `type` field.
 
-**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`.
+**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`, `not_tradable`.
 
 **Acceptance:** unit tests cover request parsing, the API key check and the error codes for each endpoint.
 

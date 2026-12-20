@@ -27,13 +27,13 @@
 
 Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces both in M3: the order book comes from the broker and a retry is deduped by its order tag, and the slot picker becomes the active broker plus paper mode; P-37's acceptance tests are in its issue (#15).
 
-**Known gap:** the Dhan sandbox places no real orders in M1, because its security ids come from the symbol master (P-06); until then it is tested only against recorded JSON.
+**Known gap:** the Dhan sandbox placed no real orders in M1, because its security ids come from the symbol master; P-06 closes it.
 
 ## M2 · Data
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-06 | Symbol master: Nuvama and Dhan loaders in OpenAlgo's symbol format, join on exchange token (Dhan wins on lot and tick size), NIFTY and BANKNIFTY indices as data only, 08:00 IST refresh, search and `GET /api/v1/search` | Symbol master | P-03 | To do |
+| P-06 | Symbol master: Nuvama and Dhan loaders in OpenAlgo's symbol format, join on exchange token (Dhan wins on lot and tick size), NIFTY and BANKNIFTY indices as data only, 08:00 IST refresh, search and `GET /api/v1/search` | Symbol master | P-03 | Done |
 | P-38 | Market calendar: `calendar/nse.toml` of holidays and special sessions, seeded from OpenAlgo's 2026 data; trading day and session times | Feed bus, candles and replay | P-03 | To do |
 | P-07 | Nuvama guided login: `nuvama.api_key` and `nuvama.api_secret`, vendor session, request id, session in keychain, `prism-engine login nuvama`, `/nuvama/callback` bound to a one-time pending login (10 min) | Broker login and secrets | P-04 | To do |
 | P-08 | Nuvama live ticks: TCP feed, whole symbol set in one batched request, 30 s heartbeat, reconnect after 180 s of silence with backoff | Nuvama data | P-02, P-07, P-38 | To do |

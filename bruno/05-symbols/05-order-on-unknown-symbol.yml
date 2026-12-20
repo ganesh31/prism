@@ -1,0 +1,41 @@
+info:
+  name: An order on a symbol the master does not list is refused
+  type: http
+  seq: 5
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/placeorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "symbol": "NOSUCHSTOCK",
+        "exchange": "NSE",
+        "action": "BUY",
+        "pricetype": "LIMIT",
+        "product": "MIS",
+        "quantity": "1",
+        "price": "100"
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "400"
+    - expression: res.body.code
+      operator: eq
+      value: unknown_symbol
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
