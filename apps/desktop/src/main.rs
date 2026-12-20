@@ -2,8 +2,9 @@
 //! prism-engine over REST/WebSocket. This is the starting shell.
 
 use gpui_kit::component::button::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use td_core::{Exchange, InstrumentKey};
+use prism_core::{Exchange, InstrumentKey};
 
 struct Shell {
     engine_url: SharedString,
@@ -14,7 +15,7 @@ struct Shell {
 impl Shell {
     fn new() -> Self {
         Self {
-            engine_url: std::env::var("TD_ENGINE_URL")
+            engine_url: std::env::var("PRISM_ENGINE_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:5005".into())
                 .into(),
             watchlist: ["INFY", "TCS", "HDFCBANK", "RELIANCE", "SBIN"]

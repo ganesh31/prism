@@ -1,5 +1,5 @@
-prism
-Copyright (C) 2026 prism contributors
+Prism
+Copyright (C) 2026 Prism contributors
 Licensed under the GNU Affero General Public License v3.0 only (see LICENSE).
 
 This project adapts broker field mappings and API conventions from:
@@ -8,8 +8,8 @@ This project adapts broker field mappings and API conventions from:
   Copyright (C) Rajandran R / marketcalls and contributors
   Licensed under the GNU Affero General Public License v3.0
 
-  Used in: crates/broker-dhan (from broker/dhan), crates/broker-kite
-  (from broker/zerodha), and the /api/v1 request shapes in crates/engine.
+  Used in: crates/broker-dhan (prism-broker-dhan, from broker/dhan), and
+  the /api/v1 request shapes in crates/engine (prism-engine).
   Reference commit: 166c16a
 
 Third-party libraries keep their own licenses, including GPUI and GPUI Kit

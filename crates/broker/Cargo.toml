@@ -1,12 +1,13 @@
 [package]
-name = "td-broker"
+name = "prism-broker"
 description = "Broker traits: order execution and market data"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
-td-core.workspace = true
+prism-core.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

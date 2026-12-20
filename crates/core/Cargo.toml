@@ -1,9 +1,10 @@
 [package]
-name = "td-core"
+name = "prism-core"
 description = "Shared trading types: instruments, orders, positions, ticks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 chrono.workspace = true

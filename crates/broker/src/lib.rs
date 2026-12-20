@@ -1,11 +1,11 @@
 //! The two broker-facing traits.
 //!
 //! Execution and market data are separate on purpose: on Indian brokers the
-//! order APIs are free and data is a paid add-on, so one paid feed (say Dhan)
-//! can drive strategies that send orders through another broker (say Kite).
+//! order APIs are free and data is a paid add-on, so one broker can supply data
+//! (say Nuvama) while another receives the orders (say the Dhan sandbox).
 
 use async_trait::async_trait;
-use td_core::{InstrumentKey, Order, OrderId, OrderRequest, Position, Tick};
+use prism_core::{InstrumentKey, Order, OrderId, OrderRequest, Position, Tick};
 use tokio::sync::broadcast;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +45,7 @@ pub trait MarketData: Send + Sync {
 }
 
 /// Maps the platform's `NSE:INFY` to what a broker expects
-/// (a Dhan security id, a Kite trading symbol). Filled from the broker's
+/// (for example a Dhan security id). Filled from the broker's
 /// daily instrument master.
 pub trait SymbolMap: Send + Sync {
     fn broker_symbol(&self, key: &InstrumentKey) -> Option<String>;
