@@ -13,6 +13,11 @@ use std::time::Duration;
 
 const RETRY: Duration = Duration::from_secs(15 * 60);
 
+/// How often the scheduler looks at the wall clock. tokio's timers run on
+/// the monotonic clock, which stops while a laptop sleeps, so one long
+/// sleep could wake hours after 08:00 IST; a short tick never does.
+const TICK: Duration = Duration::from_secs(60);
+
 /// Mismatches past this many are counted, not each logged.
 const LOGGED_MISMATCHES: usize = 50;
 
@@ -94,8 +99,12 @@ pub async fn keep_fresh(
 ) {
     tokio::time::sleep(first_wait).await;
     loop {
-        tokio::time::sleep(refresh::wait_for_next(last, Utc::now())).await;
-        last = Some(download_until_done(&store, &symbols, &client).await);
+        let wait = refresh::wait_for_next(last, Utc::now());
+        if wait.is_zero() {
+            last = Some(download_until_done(&store, &symbols, &client).await);
+        } else {
+            tokio::time::sleep(wait.min(TICK)).await;
+        }
     }
 }
 

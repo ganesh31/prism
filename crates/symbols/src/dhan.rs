@@ -41,11 +41,16 @@ pub fn parse(csv: impl Read) -> Result<Vec<Instrument>, SymbolError> {
         what: "Dhan scrip master",
         reason,
     };
-    let mut reader = csv::Reader::from_reader(csv);
+    // One malformed row is skipped, not fatal; a file missing whole
+    // segments is refused later by `complete`.
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(csv);
     let mut out = Vec::new();
     let mut skipped = 0usize;
     for row in reader.deserialize::<Row>() {
-        let row = row.map_err(|e| bad(e.to_string()))?;
+        let Ok(row) = row else {
+            skipped += 1;
+            continue;
+        };
         match instrument(&row) {
             Some(Some(i)) => out.push(i),
             Some(None) => skipped += 1,
@@ -166,6 +171,15 @@ mod tests {
                 "NSE:TCS",
             ]
         );
+    }
+
+    #[test]
+    fn a_malformed_row_is_skipped() {
+        let file = include_str!("../../../testdata/symbols/dhan_scrip_master.csv");
+        let (header, rows) = file.split_once('\n').unwrap();
+        // Too few columns, and a stray quote mid-field.
+        let csv = format!("{header}\nMCX,M,1,FUTCOM,bro\"ken\n{rows}");
+        assert_eq!(parse(csv.as_bytes()).unwrap().len(), sample().len());
     }
 
     #[test]

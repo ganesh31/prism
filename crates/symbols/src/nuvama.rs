@@ -67,17 +67,26 @@ pub fn parse(csv: impl Read) -> Result<Vec<Instrument>, SymbolError> {
         what: "Nuvama contract file",
         reason,
     };
-    let mut reader = csv::Reader::from_reader(csv);
+    // One malformed row (a stray quote, an extra column) is skipped, not
+    // fatal; a file missing whole segments is refused later by `complete`.
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(csv);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut skipped = 0usize;
     for row in reader.deserialize::<Row>() {
-        let row = row.map_err(|e| bad(e.to_string()))?;
-        if !seen.insert(row.exchangetoken.clone()) {
+        let Ok(row) = row else {
+            skipped += 1;
             continue;
-        }
+        };
         match instrument(&row) {
-            Some(Ok(i)) => out.push(i),
+            // NSE rows can appear twice, identical. Index tokens are bare
+            // (`-29`), so the exchange is part of the key, and only rows in
+            // scope are counted.
+            Some(Ok(i)) => {
+                if seen.insert((i.key.exchange, i.nuvama_token.clone())) {
+                    out.push(i);
+                }
+            }
             Some(Err(())) => skipped += 1,
             None => {}
         }
@@ -240,6 +249,25 @@ mod tests {
         assert_eq!(ce.option_type, Some(OptionType::Call));
         assert_eq!((ce.lot_size, ce.tick_size), (65, dec!(0.05)));
         assert_eq!(ce.exchange_token, "71501");
+    }
+
+    #[test]
+    fn a_bad_row_or_a_borrowed_token_drops_nothing_in_scope() {
+        let file = include_str!("../../../testdata/symbols/nuvama_instruments.csv");
+        let (header, rows) = file.split_once('\n').unwrap();
+        // First a BSE index with Nifty 50's bare token, then a row with an
+        // extra column and a stray quote mid-field, then the real file.
+        let csv = format!(
+            "{header}\n-29,SENSEX,SENSEX,SENSEX,,,,,,,INDEX,BSE,,,,,1,false,\n\
+             1_MCX,X,Y\"Z,,,,,,,,FUTCOM,MCX,,,,,1,false,,extra\n{rows}"
+        );
+        let parsed = parse(csv.as_bytes()).unwrap();
+        assert_eq!(parsed.len(), sample().len());
+        assert!(
+            parsed
+                .iter()
+                .any(|i| i.key.symbol == "NIFTY" && i.kind == InstrumentKind::Index)
+        );
     }
 
     #[test]
