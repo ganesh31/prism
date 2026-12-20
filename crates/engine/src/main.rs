@@ -3,7 +3,10 @@
 //! (`/api/v1/...`) on 127.0.0.1.
 //!
 //! Until the broker picker (P-05) lands, orders go to the paper broker.
-//! Risk limits come from the `risk` settings row in SQLite.
+//! Risk limits come from the `risk` settings row in SQLite; the API key and
+//! broker credentials come from the OS keychain.
+
+mod secrets_cmd;
 
 use axum::{
     Json, Router,
@@ -12,16 +15,18 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use prism_broker::Registry;
+use prism_broker::{BrokerPlugin, Registry};
+use prism_broker_dhan::{DhanConfig, DhanPlugin};
 use prism_core::*;
 use prism_oms::{Oms, OmsError, PaperBroker, PaperPlugin, RiskLimits};
+use prism_secrets::{ExposeSecret, KeychainStore, SecretName, SecretStore, SecretString, names};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
 struct AppState {
     oms: Oms,
-    api_key: String,
+    api_key: SecretString,
 }
 
 type Shared = Arc<AppState>;
@@ -30,12 +35,58 @@ type Shared = Arc<AppState>;
 #[derive(clap::Parser, Debug)]
 #[command(name = "prism-engine", version)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Port on 127.0.0.1. Keep it fixed: broker login redirects point at it.
     #[arg(long, default_value_t = 5005)]
     port: u16,
     /// Where prism.db lives. Defaults to the OS data directory.
     #[arg(long)]
     data_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Store, list or delete secrets in the OS keychain.
+    Secrets {
+        #[command(subcommand)]
+        action: secrets_cmd::SecretsCmd,
+    },
+}
+
+/// Opens the keychain. Without one the app could never learn the API key,
+/// so the engine refuses to start (docs/adr/0003).
+fn open_keychain(
+    opened: prism_secrets::SecretResult<KeychainStore>,
+) -> anyhow::Result<Arc<dyn SecretStore>> {
+    match opened {
+        Ok(store) => Ok(Arc::new(store)),
+        Err(e) => anyhow::bail!("prism-engine needs the OS keychain and cannot start. {e}"),
+    }
+}
+
+/// Dhan sandbox credentials, if both are stored.
+fn dhan_config(store: &dyn SecretStore) -> anyhow::Result<Option<DhanConfig>> {
+    // A blank stored value counts as not set up.
+    let get = |n: &str| {
+        Ok::<_, prism_secrets::SecretError>(
+            store
+                .get(SecretName::parse(n)?)?
+                .filter(|v| !v.expose_secret().trim().is_empty()),
+        )
+    };
+    Ok(
+        match (
+            get(names::DHAN_SANDBOX_CLIENT_ID)?,
+            get(names::DHAN_SANDBOX_ACCESS_TOKEN)?,
+        ) {
+            (Some(client_id), Some(access_token)) => Some(DhanConfig {
+                client_id,
+                access_token,
+            }),
+            _ => None,
+        },
+    )
 }
 
 #[tokio::main]
@@ -47,6 +98,23 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = <Args as clap::Parser>::parse();
+    let secrets = open_keychain(KeychainStore::open())?;
+    if let Some(Command::Secrets { action }) = &args.command {
+        return secrets_cmd::run(
+            secrets.as_ref(),
+            action,
+            secrets_cmd::read_value,
+            &mut std::io::stdout(),
+        );
+    }
+    // Bind before touching the API key: only one engine can hold the port,
+    // so a second engine started alongside exits here instead of writing a
+    // different key to the shared keychain entry.
+    let bind = std::net::SocketAddr::from(([127, 0, 0, 1], args.port));
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot listen on {bind}: {e}"))?;
+    let api_key = prism_secrets::load_or_create_api_key(secrets.as_ref())?;
     let data_dir = match args.data_dir {
         Some(d) => d,
         None => prism_store::default_data_dir()?,
@@ -55,11 +123,17 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(db = %data_dir.join(prism_store::DB_FILE).display(), "database ready");
     let limits: RiskLimits = store.load_settings()?;
 
-    // Dhan sandbox joins the registry once its credentials (P-04) and the
-    // picker (P-05) exist.
-    let registry = Registry::new(vec![Arc::new(PaperPlugin::new(Arc::new(
-        PaperBroker::default(),
-    )))]);
+    // Dhan has no security ids until the symbol master (P-06), and orders
+    // stay on paper until the picker (P-05) can switch them.
+    let dhan = DhanPlugin::new(
+        dhan_config(secrets.as_ref())?,
+        Arc::new(std::collections::HashMap::new()),
+    );
+    tracing::info!(session = ?dhan.session_status(), "dhan sandbox");
+    let registry = Registry::new(vec![
+        Arc::new(PaperPlugin::new(Arc::new(PaperBroker::default()))),
+        Arc::new(dhan),
+    ]);
     let broker = registry
         .get(prism_oms::PAPER_ID)
         .and_then(|p| p.execution())
@@ -68,11 +142,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = Arc::new(AppState {
         oms: Oms::new(broker, limits),
-        // Temporary until the keychain API key (P-04) replaces it.
-        api_key: std::env::var("PRISM_API_KEY")
-            .ok()
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("environment variable PRISM_API_KEY is not set"))?,
+        api_key,
     });
 
     let app = Router::new()
@@ -83,8 +153,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/killswitch", post(kill_switch))
         .with_state(state);
 
-    let bind = std::net::SocketAddr::from(([127, 0, 0, 1], args.port));
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("listening on {bind}");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -96,7 +164,9 @@ async fn main() -> anyhow::Result<()> {
 
 fn authorized(state: &AppState, headers: &HeaderMap, body_key: Option<&str>) -> bool {
     let header_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-    header_key.or(body_key) == Some(state.api_key.as_str())
+    header_key
+        .or(body_key)
+        .is_some_and(|k| prism_secrets::keys_match(k, &state.api_key))
 }
 
 fn error(code: StatusCode, msg: impl ToString) -> (StatusCode, Json<serde_json::Value>) {
@@ -212,4 +282,60 @@ async fn kill_switch(
         StatusCode::OK,
         Json(json!({ "status": "success", "halted": st.oms.is_halted() })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prism_secrets::MemoryStore;
+
+    #[test]
+    fn refuses_to_start_without_a_keychain() {
+        let missing = Err(prism_secrets::SecretError::Unavailable {
+            reason: "no Secret Service on the session bus".into(),
+            fix: "Start and unlock a keyring.",
+        });
+        let msg = open_keychain(missing).err().unwrap().to_string();
+        assert!(msg.contains("cannot start"));
+        assert!(msg.contains("Start and unlock a keyring."));
+    }
+
+    #[test]
+    fn dhan_needs_both_credentials() {
+        let store = MemoryStore::default();
+        assert!(dhan_config(&store).unwrap().is_none());
+        let id = SecretName::parse(names::DHAN_SANDBOX_CLIENT_ID).unwrap();
+        store.set(id, &SecretString::from("1000000001")).unwrap();
+        assert!(dhan_config(&store).unwrap().is_none());
+        let tok = SecretName::parse(names::DHAN_SANDBOX_ACCESS_TOKEN).unwrap();
+        store
+            .set(tok, &SecretString::from("not-a-real-token"))
+            .unwrap();
+        let cfg = dhan_config(&store).unwrap().unwrap();
+        assert_eq!(cfg.client_id.expose_secret(), "1000000001");
+
+        store.set(tok, &SecretString::from("   ")).unwrap();
+        assert!(dhan_config(&store).unwrap().is_none());
+    }
+
+    fn state(key: &str) -> AppState {
+        AppState {
+            oms: Oms::new(Arc::new(PaperBroker::default()), RiskLimits::default()),
+            api_key: SecretString::from(key),
+        }
+    }
+
+    #[test]
+    fn api_key_check() {
+        let st = state("right-key");
+        let mut headers = HeaderMap::new();
+        assert!(!authorized(&st, &headers, None));
+        assert!(authorized(&st, &headers, Some("right-key")));
+        headers.insert("x-api-key", "wrong".parse().unwrap());
+        assert!(!authorized(&st, &headers, None));
+        headers.insert("x-api-key", "right-key".parse().unwrap());
+        assert!(authorized(&st, &headers, None));
+        headers.insert("x-api-key", "".parse().unwrap());
+        assert!(!authorized(&st, &headers, None));
+    }
 }

@@ -5,9 +5,37 @@ use gpui_kit::component::button::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use prism_core::{Exchange, InstrumentKey};
+use prism_secrets::{KeychainStore, SecretString};
+
+/// The local API key the engine created, read from the same keychain entry.
+enum EngineKey {
+    // Sent as x-api-key once the app calls the engine (P-22).
+    Found(#[allow(dead_code)] SecretString),
+    NotCreated,
+    Unavailable(String),
+}
+
+impl EngineKey {
+    fn load() -> Self {
+        match KeychainStore::open().and_then(|s| prism_secrets::read_api_key(&s)) {
+            Ok(Some(key)) => Self::Found(key),
+            Ok(None) => Self::NotCreated,
+            Err(e) => Self::Unavailable(e.to_string()),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Found(_) => "engine key: found".into(),
+            Self::NotCreated => "engine key: not created yet, start prism-engine once".into(),
+            Self::Unavailable(e) => format!("engine key: {e}"),
+        }
+    }
+}
 
 struct Shell {
     engine_url: SharedString,
+    engine_key: EngineKey,
     watchlist: Vec<InstrumentKey>,
     selected: usize,
 }
@@ -18,6 +46,7 @@ impl Shell {
             engine_url: std::env::var("PRISM_ENGINE_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:5005".into())
                 .into(),
+            engine_key: EngineKey::load(),
             watchlist: ["INFY", "TCS", "HDFCBANK", "RELIANCE", "SBIN"]
                 .into_iter()
                 .map(|s| InstrumentKey::new(Exchange::Nse, s))
@@ -50,7 +79,11 @@ impl Render for Shell {
                     .flex()
                     .justify_between()
                     .child("prism")
-                    .child(format!("engine: {}", self.engine_url)),
+                    .child(format!(
+                        "engine: {} · {}",
+                        self.engine_url,
+                        self.engine_key.label()
+                    )),
             )
             .child(
                 div()
