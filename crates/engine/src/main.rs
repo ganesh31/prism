@@ -19,7 +19,7 @@ use prism_broker::{BrokerPlugin, Registry};
 use prism_broker_dhan::{DhanConfig, DhanPlugin};
 use prism_core::*;
 use prism_oms::{Oms, OmsError, PaperBroker, PaperPlugin, RiskLimits};
-use prism_secrets::{KeychainStore, SecretName, SecretStore, SecretString, names};
+use prism_secrets::{ExposeSecret, KeychainStore, SecretName, SecretStore, SecretString, names};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -67,7 +67,14 @@ fn open_keychain(
 
 /// Dhan sandbox credentials, if both are stored.
 fn dhan_config(store: &dyn SecretStore) -> anyhow::Result<Option<DhanConfig>> {
-    let get = |n: &str| store.get(SecretName::parse(n)?);
+    // A blank stored value counts as not set up.
+    let get = |n: &str| {
+        Ok::<_, prism_secrets::SecretError>(
+            store
+                .get(SecretName::parse(n)?)?
+                .filter(|v| !v.expose_secret().trim().is_empty()),
+        )
+    };
     Ok(
         match (
             get(names::DHAN_SANDBOX_CLIENT_ID)?,
@@ -100,6 +107,13 @@ async fn main() -> anyhow::Result<()> {
             &mut std::io::stdout(),
         );
     }
+    // Bind before touching the API key: only one engine can hold the port,
+    // so a second engine started alongside exits here instead of writing a
+    // different key to the shared keychain entry.
+    let bind = std::net::SocketAddr::from(([127, 0, 0, 1], args.port));
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot listen on {bind}: {e}"))?;
     let api_key = prism_secrets::load_or_create_api_key(secrets.as_ref())?;
     let data_dir = match args.data_dir {
         Some(d) => d,
@@ -139,8 +153,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/killswitch", post(kill_switch))
         .with_state(state);
 
-    let bind = std::net::SocketAddr::from(([127, 0, 0, 1], args.port));
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("listening on {bind}");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -275,7 +287,7 @@ async fn kill_switch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_secrets::{ExposeSecret, MemoryStore};
+    use prism_secrets::MemoryStore;
 
     #[test]
     fn refuses_to_start_without_a_keychain() {
@@ -301,6 +313,9 @@ mod tests {
             .unwrap();
         let cfg = dhan_config(&store).unwrap().unwrap();
         assert_eq!(cfg.client_id.expose_secret(), "1000000001");
+
+        store.set(tok, &SecretString::from("   ")).unwrap();
+        assert!(dhan_config(&store).unwrap().is_none());
     }
 
     fn state(key: &str) -> AppState {

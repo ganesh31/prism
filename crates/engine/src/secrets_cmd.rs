@@ -42,8 +42,8 @@ pub fn run(
         SecretsCmd::Set { name } => {
             let name = SecretName::parse(name)?;
             let value = read(name)?;
-            if value.is_empty() {
-                anyhow::bail!("empty value: nothing stored for {name}");
+            if value.trim().is_empty() {
+                anyhow::bail!("blank value: nothing stored for {name}");
             }
             store.set(name, &SecretString::from(value))?;
             writeln!(out, "stored {name}")?;
@@ -125,6 +125,10 @@ mod tests {
             name: "dhan_sandbox.client_id".into(),
         };
         assert!(exec(&store, empty, "").is_err());
+        let blank = SecretsCmd::Set {
+            name: "dhan_sandbox.client_id".into(),
+        };
+        assert!(exec(&store, blank, "  \t ").is_err());
         let name = SecretName::parse("dhan_sandbox.client_id").unwrap();
         assert!(store.get(name).unwrap().is_none());
     }
