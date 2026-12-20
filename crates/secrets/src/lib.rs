@@ -227,7 +227,11 @@ mod tests {
                 .as_str(),
             "dhan_sandbox.access_token"
         );
-        for n in ["nuvama.api_key", "nuvama.api_secret", "nuvama.session_token"] {
+        for n in [
+            "nuvama.api_key",
+            "nuvama.api_secret",
+            "nuvama.session_token",
+        ] {
             assert_eq!(SecretName::parse(n).unwrap().as_str(), n);
         }
         let err = SecretName::parse("dhan.access_token").unwrap_err();

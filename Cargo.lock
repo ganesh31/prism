@@ -1504,6 +1504,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-broker-nuvama"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "prism-broker",
+ "prism-core",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "prism-core"
 version = "0.1.0"
 dependencies = [

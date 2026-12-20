@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/broker",
     "crates/broker-dhan",
+    "crates/broker-nuvama",
     "crates/oms",
     "crates/store",
     "crates/secrets",
@@ -26,6 +27,7 @@ prism-oms = { path = "crates/oms" }
 prism-store = { path = "crates/store" }
 prism-secrets = { path = "crates/secrets" }
 prism-broker-dhan = { path = "crates/broker-dhan" }
+prism-broker-nuvama = { path = "crates/broker-nuvama" }
 
 anyhow = "1"
 async-trait = "0.1"
