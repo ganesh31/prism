@@ -41,11 +41,13 @@ reviews:
       instructions: |
         - Orders may only go to the paper broker or a broker sandbox. Flag any live broker base URL (for example api.dhan.co) or any switch that could reach one (docs/adr/0003).
         - Logic ported from OpenAlgo keeps the attribution comment at the top of the file, and NOTICE names the OpenAlgo commit used.
-        - Every order carries Prism's client order id to the broker where it supports one; a retry must not place a second order (docs/adr/0001).
+        - Every new order sends Prism's order tag to the broker where it takes one (Dhan correlationId); a retry looks the order up by its tag first and must not place a second order (docs/adr/0004).
+        - Sessions are isolated (docs/adr/0005): an adapter gets only its own secrets from the engine and never reads the keychain itself; it owns its HTTP client, cookies and rate-limit state; nothing is shared with another broker's adapter. Live and sandbox accounts use separate secret names.
     - path: "crates/oms/**"
       instructions: |
         - Every order passes the risk limits and the kill switch before reaching a broker. The kill switch blocks new orders only.
-        - The OMS owns order ids; a repeated client order id returns the existing order (docs/adr/0001).
+        - The broker's order book is the record (docs/adr/0004): no Prism-owned order book or orders table for other brokers; orders are named (broker, orderid). An in-memory copy of the last poll, used only to produce updates, is allowed.
+        - One active broker at a time plus paper mode (docs/adr/0005). An update or request for one broker must never change or reach another broker's orders; daily loss and P&L are per broker.
     - path: "crates/store/**"
       instructions: |
         - Migrations are append-only: never edit a migration that has shipped; add a new one.
@@ -102,6 +104,10 @@ reviews:
         mode: error
         instructions: |
           Fail if the change stores broker passwords or TOTP secrets, or automates entering them. Login is the guided browser flow in docs/SPEC.md.
+      - name: "Broker sessions are isolated"
+        mode: error
+        instructions: |
+          Fail if one broker session can read, write or count another's state: an adapter reading the keychain directly or receiving another broker's secrets, a shared HTTP client or cookie jar across brokers, an order update applied to an order of a different broker, a login callback accepted without the one-time state of that same broker, or loss and P&L summed across brokers (docs/adr/0005).
       - name: "OpenAlgo attribution"
         mode: warning
         instructions: |

@@ -24,14 +24,14 @@ Prism MVP is a desktop app for NSE equity and index F&O where you trade from the
 
 ## Decision log
 
-All MVP decisions were settled in the grill session on 19 Dec 2026, and the M1 foundations decisions in a second session the same day; changing one means updating the matching spec below. Hard-to-reverse decisions also have an ADR in `docs/adr/`.
+All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 foundations decisions in a second session the same day, and the broker session and order book decisions on 20 Dec 2026; changing one means updating the matching spec below. Hard-to-reverse decisions also have an ADR in `docs/adr/`.
 
 | Area | Decision |
 | --- | --- |
 | Market data | Nuvama: live ticks over WebSocket, history from its charts endpoint |
 | History fallback | If the charts endpoint fails, use stored candles plus live ticks and show a warning |
 | History depth | First open of a symbol fetches 60 days of 1m and 5 years of daily candles. Everything is stored in SQLite; candles sit behind a CandleStore trait so a DuckDB store can replace it in Phase 2, with backtesting |
-| Orders | Paper broker and Dhan sandbox only; no live orders in the MVP. Brokers are plugins; you pick the data broker and the order broker, or one broker for both |
+| Orders | Paper broker and Dhan sandbox only; no live orders in the MVP. Brokers are plugins; one active broker at a time, with paper as a mode (ADR-0005) |
 | Hosting | Engine and app both on the laptop; VPS arrives with live trading |
 | Instruments | NSE equity, plus NIFTY and BANKNIFTY futures and options |
 | Symbols | One master joining Nuvama and Dhan contract files on the NSE exchange token, refreshed daily |
@@ -55,14 +55,18 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, and the M1 f
 | Name | Prism |
 | Dhan adapter | Sandbox URL only; the code holds no live Dhan URL and no live/sandbox switch until Phase 2 (ADR-0003) |
 | Kite | Crate removed for the MVP; it returns as `prism-broker-kite` in Phase 2 |
-| Order ids | The engine owns every order id: a UUIDv7 client order id created before the broker is called; the broker's id is stored alongside (ADR-0001) |
+| Order book | The broker's order book is the record; Prism keeps none of its own and names orders by `(broker, orderid)` (ADR-0004, superseding ADR-0001) |
+| Order tag | A UUIDv7 sent to the broker with each order (Dhan `correlationId`), never stored, so a retry never places a second order |
+| Active broker | One broker logged in for orders at a time; changing broker is logging in to another; Nuvama stays the data source in the MVP (ADR-0005) |
+| Session isolation | Broker sessions share no secrets, HTTP state, callbacks, loss limits or P&L (ADR-0005) |
+| Parked for Phase 2 | A merged order book across brokers; several accounts or one window per broker |
 | Storage library | `prism-store` crate on rusqlite with bundled SQLite and rusqlite_migration (ADR-0002) |
 | Config | No config file: settings live in SQLite; the engine takes only `--port` (default 5005) and `--data-dir` |
 | Keychain scope | The keychain is the laptop's own; a headless VPS needs another secret store in Phase 2 (ADR-0003) |
 
 ## Architecture
 
-The engine and the app both run on your laptop: the data broker feeds prices through one feed bus, and every order passes the OMS risk checks before it reaches the order broker or the paper broker.
+The engine and the app both run on your laptop: the data broker feeds prices through one feed bus, and every order passes the OMS risk checks before it reaches the active broker or, in paper mode, the paper broker.
 
 ```
                     ┌──────────────── Engine (laptop, 127.0.0.1) ────────────────┐
@@ -71,26 +75,35 @@ The engine and the app both run on your laptop: the data broker feeds prices thr
                     │                   │  ▼             │                       │   REST + WebSocket
                     │              Replay ◀──────────────┘                       │ ◀──────────────▶  Desktop app (GPUI Kit)
                     │                                                            │                   chart + chart trading,
- Order broker ◀───  │ Order plugin ◀── OMS + risk (limits, kill switch)          │                   watchlists, positions,
+ Active broker ◀──  │ Order plugin ◀── OMS + risk (limits, kill switch)          │                   watchlists, positions,
  (Dhan sandbox)     │                     │                                      │                   guided broker login
-                    │ Paper broker ◀──────┘        Broker picker (data/order)    │
+                    │ Paper broker ◀──────┘        Active broker + paper mode    │
                     └────────────────────────────────────────────────────────────┘
 ```
 
-In the MVP the picker’s data slot holds Nuvama and its order slot holds the Dhan sandbox or Paper; a broker that supports both can fill both slots once its plugin is complete.
+In the MVP Nuvama supplies data in every mode, and orders go to the active broker (the Dhan sandbox) or, in paper mode, to the paper broker. In Phase 2 the active broker supplies its own data too.
 
-## Broker plugins and picker
+## Broker plugins and active broker
 
-Every broker is a plugin that declares what it can do, and you pick which broker supplies data and which places orders; once a broker supports both, one pick runs everything, as in OpenAlgo.
+Every broker is a plugin that declares what it can do. Prism is logged in to one active broker at a time, as OpenAlgo is, and paper trading is a mode rather than a broker you switch to (ADR-0005).
 
-**Capabilities** a plugin declares: `live_data`, `history`, `orders`, `sandbox`, `order_updates`. The engine only offers a broker in a slot it supports.
+**Capabilities** a plugin declares: `live_data`, `history`, `orders`, `sandbox`, `order_updates`. The engine only offers a broker for what it supports.
 
-**Picker**
+**Active broker and paper mode**
 
-- Settings has two slots, **Data broker** and **Order broker**, plus a **Use one broker for both** switch that greys out brokers lacking either capability.
-- Changing a slot needs that broker logged in; the engine then rebuilds the feed or the order route without restarting.
-- Orders already open at the old order broker stay there and remain visible; the app warns before switching while orders are open.
-- Paper trading is its own entry in the Order broker slot and works with any data broker.
+- The **active broker** is the one broker logged in for orders; its order book, positions and trades are what Prism shows. Changing broker means logging in to another one, which logs the old one out and stops its feed.
+- Before that login, if orders are open at the current broker, the app warns that they keep running there but leave Prism's view, and asks you to confirm.
+- **Paper mode** sends orders to the paper broker instead, and Prism then shows paper's books. With no active broker, Prism is in paper mode.
+- In the MVP Nuvama is the data source in every mode, because the Dhan sandbox has no market data and Nuvama may not take orders. In Phase 2 the active broker supplies its own data.
+- The choice is saved as the `broker` settings row (active broker id, paper mode). A saved broker that is logged out at startup stays saved; Prism runs in paper mode until you log in.
+
+**Session isolation**: nothing from one broker session is read, written or counted by another (ADR-0005).
+
+- The engine hands each adapter only its own keychain entries; adapters never read the keychain. Live Dhan (Phase 2) gets `dhan.*` names, separate from `dhan_sandbox.*`.
+- Each adapter owns its HTTP client, cookie jar and rate-limit state.
+- Login callbacks need the one-time `state` of that broker's login (Broker login and secrets).
+- The daily loss limit and day P&L are per broker.
+- Candles carry no source column in the MVP, since only Nuvama supplies them; revisit when Dhan data arrives.
 
 **Plugin shape:** one crate per broker (`prism-broker-<name>`) implementing `MarketData`, `HistorySource` and `ExecutionBroker` as far as it can, plus its own login flow and symbol-file loader for the symbol master.
 
@@ -99,7 +112,7 @@ Every broker is a plugin that declares what it can do, and you pick which broker
 - `Capabilities` is a plain struct of bools: `live_data`, `history`, `orders`, `sandbox`, `order_updates`. `order_updates` means the broker pushes order updates itself; brokers without it are polled, and every broker still emits `OrderUpdate` events.
 - `SessionStatus` is `LoggedIn`, `Expired` or `NotSetUp`. Dhan sandbox is `LoggedIn` when its client id and token are in the keychain and turns `Expired` on a 401; paper is always `LoggedIn`.
 - The registry of plugins lives in `prism-broker`: paper and Dhan sandbox in M1, Nuvama from M2.
-- The picker lives in `prism-oms`: it filters brokers by capability, applies the one-broker-for-both rule, saves the choice in the `settings` table and swaps the order route without a restart. Until Nuvama lands the data slot may be empty; the feed is rebuilt on a switch once the feed bus exists.
+- The active broker and paper mode live in `prism-oms` (P-37, replacing the M1 slot picker): only a logged-in broker with `orders` can be active, and the choice is saved in the `settings` table.
 
 **MVP coverage**
 
@@ -110,7 +123,7 @@ Every broker is a plugin that declares what it can do, and you pick which broker
 | Kite | Phase 2 (paid plan) | Phase 2 (paid plan) | Phase 2 |
 | Paper | — | — | MVP |
 
-**Acceptance:** unit tests check that the picker only offers capable brokers, that switching the order broker leaves old orders visible, and that paper works with the Nuvama feed (a fake data plugin stands in for Nuvama until M2).
+**Acceptance:** unit tests check that only a logged-in broker with orders can be active, that logging in to another broker warns about open orders and then shows only the new broker's books, that paper mode works with the Nuvama feed (a fake data plugin stands in for Nuvama until M2), that a logged-out saved broker stays saved, and that one broker's update or token never reaches another.
 
 ## Symbol master
 
@@ -237,7 +250,7 @@ Every order can be placed, changed and cancelled on the chart, and every order a
 
 ## Orders, paper broker and Dhan sandbox
 
-Orders follow one lifecycle whichever broker gets them, and the engine pushes every change to the app as it happens.
+Orders follow one lifecycle whichever broker gets them. The broker's order book is the record (ADR-0004): the engine reads it and pushes every change to the app as it happens.
 
 **Order lifecycle:** `pending` (sent, not yet acknowledged) → `open` → `complete`, `cancelled` or `rejected`. An SL or SL-M sits in `open` with a trigger until price reaches it. A modify keeps the same order id.
 
@@ -245,12 +258,12 @@ Orders follow one lifecycle whichever broker gets them, and the engine pushes ev
 
 - Add `modify_order(id, price, trigger_price, quantity)` to `ExecutionBroker`.
 - Add an order-update stream: each broker emits `OrderUpdate` events (status, filled quantity, average price, reason).
-- Every order carries a client order id, so a retried request never places a second order.
-- The engine owns the id (ADR-0001): the OMS creates a UUIDv7 `client_order_id` before calling the broker, and that is the id the API and app use. Once the broker acknowledges, the order also stores `(broker_id, broker_order_id)`.
-- `placeorder` accepts an optional `client_order_id` (an addition to the OpenAlgo body); a repeated id returns the existing order instead of placing another. The engine generates one when it is missing.
-- Adapters pass the client id to the broker where it supports one (Dhan `correlationId`); after a network error they look the order up by it before retrying.
-- `ExecutionBroker::order_updates()` returns a broadcast receiver of `OrderUpdate { client_order_id, broker_order_id, status, filled_quantity, average_price, reason, time }`.
-- The OMS keeps every order in one book keyed by client order id, whichever broker it went to; that book is what keeps old orders visible after a broker switch. It is in memory in M1 and stored in SQLite from P-13.
+- Orders are named `(broker, orderid)` with the broker's own order id, as OpenAlgo returns it; every order row and every modify or cancel carries `broker`, and a request for a broker that is not active (or paper, in paper mode) is refused.
+- Each new order gets a UUIDv7 **order tag**, sent where the broker takes one (Dhan `correlationId`) and never stored. After a network error the adapter looks the order up by its tag before retrying, so a retry never places a second order; paper dedupes on the tag.
+- If a place request fails and the tag lookup cannot say whether the order exists, `placeorder` answers `"status": "unknown"` with the tag and does not retry; the next poll shows the order if it was placed.
+- `orderbook`, `positionbook` and `tradebook` read the active broker's books (paper's in paper mode). Orders placed outside Prism appear like any other and can be modified and cancelled.
+- `ExecutionBroker::order_updates()` returns a broadcast receiver of `OrderUpdate { broker_order_id, status, filled_quantity, average_price, reason, time }`. For polled brokers the engine keeps the last poll of the book in memory only, to turn polls into updates; it is never saved and is fetched again after a restart.
+- An update is applied only to an order of the broker that sent it.
 
 **Paper broker**
 
@@ -264,10 +277,10 @@ Orders follow one lifecycle whichever broker gets them, and the engine pushes ev
 **Dhan sandbox**
 
 - The adapter only knows the sandbox URL (`https://sandbox.dhan.co`) and uses sandbox credentials; no live URL exists in the code (ADR-0003). Its request mapping matches live Dhan, so Phase 2 adds a URL, not a new adapter.
-- Order updates by polling the order book every 2 s if the sandbox has no push feed.
+- Order updates by polling the order book every 2 s if the sandbox has no push feed, plus once after login and at startup.
 - Symbols map through the symbol master’s Dhan security id.
 
-**Acceptance:** unit tests cover every lifecycle transition, trade-through fills, SL triggers, modify keeping the id, restart recovery, and Dhan payload mapping for all four order types.
+**Acceptance:** unit tests cover every lifecycle transition, trade-through fills, SL triggers, modify keeping the id, restart recovery, Dhan payload mapping for all four order types, a retry after a network error finding the order by its tag, the `unknown` answer, and an order placed outside Prism showing in the book.
 
 ## Risk limits and kill switch
 
@@ -277,7 +290,7 @@ Three limits are checked on every new order and every modify, before anything re
 | --- | --- | --- | --- |
 | Max order value | ₹2,00,000 | New order, modify | Quantity × limit price; for market and SL-M, quantity × last price |
 | Max quantity | 5,000 shares or 20 lots | New order, modify | Order quantity |
-| Max daily loss | ₹5,000 | Every fill and every tick | Realised + unrealised net P&L for the day |
+| Max daily loss | ₹5,000 | Every fill and every tick | Realised + unrealised net P&L for the day at that broker, from its own positions |
 
 - Limits are set in the app’s settings and stored by the engine; changing one while the kill switch is on does not turn it off.
 - A rejected order returns the limit name, the value and the cap, shown in the app’s toast.
@@ -285,7 +298,8 @@ Three limits are checked on every new order and every modify, before anything re
 
 **Kill switch**
 
-- Turned on by hand from the app’s toolbar, or automatically when the day’s net loss reaches the daily limit.
+- Turned on by hand from the app’s toolbar, or automatically when the day’s net loss at a broker reaches the daily limit.
+- Covers the active broker and paper, whichever the loss came from.
 - While on: new orders and modifies are rejected; cancels and exits still go through, so you can always reduce risk.
 - Open orders and positions are left as they are.
 - Stays on until turned off by hand; resets with the trading day at 09:00 IST.
@@ -311,7 +325,7 @@ Every fill is charged with Dhan’s rates for its segment, so each position show
 - Position P&L uses weighted average price, as brokers show it.
 - Realised P&L books on each closing fill; unrealised uses the last price.
 - Net P&L = gross − charges, shown per position and as a day total.
-- Every fill and its charge breakdown is stored, so the Phase 2 tax ledger can rebuild FIFO lots from the same records.
+- Every fill and its charge breakdown is stored in SQLite, with its broker, so the Phase 2 tax ledger can rebuild FIFO lots; this is a ledger of fills, not an order book, and it is needed because a broker's trade book only covers today.
 
 **Acceptance:** unit tests check the charge breakdown for one fill in each segment against a hand calculation, and net P&L for 10 sample trades.
 
@@ -343,9 +357,9 @@ The app has one fixed layout in the MVP: watchlists on the left, the chart in th
 All engine state lives in one SQLite file in the OS data directory (for example `~/.local/share/prism/prism.db`), reached through the `prism-store` crate (ADR-0002).
 
 - **Library:** rusqlite with SQLite bundled, migrations by rusqlite_migration; the engine calls it through `spawn_blocking`.
-- **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, `orders` and `fills` in P-13, `watchlists` in P-24. Each is a new migration.
+- **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, the paper broker's `paper_orders` in P-13, `fills` in P-18, `watchlists` in P-24. Each is a new migration. There is no table of orders sent to other brokers (ADR-0004).
 - **Encoding:** money and prices are `TEXT` holding the `Decimal` string; timestamps are `INTEGER` Unix milliseconds in UTC.
-- **Settings:** `settings(key TEXT PRIMARY KEY, value TEXT)`, one JSON row per section (`risk`, `picker`, `trading`) read into a typed struct with defaults; a missing row means defaults, and new fields need no migration.
+- **Settings:** `settings(key TEXT PRIMARY KEY, value TEXT)`, one JSON row per section (`risk`, `broker`, `trading`) read into a typed struct with defaults; a missing row means defaults, and new fields need no migration.
 - **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`.
 
 **Acceptance:** unit tests run migrations on a fresh database, round-trip `Decimal` and UTC values, and read defaults for a missing settings row.
@@ -357,10 +371,10 @@ You log in to each broker once each morning in your own browser; the engine catc
 **Guided login**
 
 1. The toolbar shows each broker as Logged in, Expired or Not set up.
-2. Clicking Log in opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/callback/<broker>`) as the redirect.
+2. Clicking Log in opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/callback/<broker>`) as the redirect and a random one-time `state` tied to that broker. The callback is accepted only with that broker's `state`, within 10 minutes, so a stale or crafted redirect can never write any broker's token.
 3. You enter your user id, password and TOTP on the broker’s own page.
 4. The engine receives the request id or token, completes the broker’s session calls (Nuvama: vendor session, then session for the request id), and stores the result.
-5. The toolbar turns green; data and orders start.
+5. The toolbar turns green; data and orders start. Logging in to an order broker makes it the active broker (Broker plugins and picker).
 
 **Dhan sandbox:** the sandbox client id and access token are pasted once into settings and kept until they expire. Until the settings screen exists, `prism-engine secrets set <owner>.<field>` stores them.
 
@@ -370,6 +384,7 @@ You log in to each broker once each morning in your own browser; the engine catc
 - Nothing secret is written to config files, logs or SQLite; logs redact tokens.
 - The app talks to the engine with a random local API key, created on first run and kept in the keychain.
 - If the keychain is unavailable (for example a Linux session without Secret Service), the engine refuses to start and says what is missing and how to fix it, since without the keychain the app cannot get the local API key.
+- Only the engine reads the keychain; it hands each broker adapter its own entries and nothing else.
 - Secrets are reached through a `SecretStore` trait: a keychain implementation (`keyring` crate) and an in-memory one for unit tests. Accounts are named `<owner>.<field>`, for example `engine.api_key`, `dhan_sandbox.client_id`, `dhan_sandbox.access_token`, `nuvama.session_token`.
 - The local API key is 32 random bytes from the OS, base64url-encoded, checked in constant time. The desktop app reads it from the same keychain entry through the shared secrets crate.
 - Secrets in memory are wrapped in `secrecy::SecretString`, so `Debug` and `Display` are redacted.
@@ -378,7 +393,7 @@ You log in to each broker once each morning in your own browser; the engine catc
 
 **Expiry:** a 401 from a broker marks it Expired, stops new orders to it, and prompts you to log in again.
 
-**Acceptance:** unit tests cover callback parsing for each broker, token redaction in logs, and the Expired transition on 401.
+**Acceptance:** unit tests cover callback parsing for each broker, refusal of a missing, stale or other broker's `state`, token redaction in logs, and the Expired transition on 401.
 
 ## Engine API
 
@@ -392,20 +407,20 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | POST | `/api/v1/placeorder` | Place an order (OpenAlgo body) |
 | POST | `/api/v1/modifyorder` | Change price, trigger or quantity |
 | POST | `/api/v1/cancelorder` | Cancel one order |
-| GET | `/api/v1/orderbook` | Today's orders |
-| GET | `/api/v1/tradebook` | Today's fills with charges |
-| GET | `/api/v1/positionbook` | Positions with gross, charges and net P&L |
+| GET | `/api/v1/orderbook` | Today's orders at the active broker (or paper) |
+| GET | `/api/v1/tradebook` | Today's fills with charges at the active broker (or paper) |
+| GET | `/api/v1/positionbook` | Positions with gross, charges and net P&L at the active broker (or paper) |
 | GET | `/api/v1/history` | Candles for instrument, timeframe and range |
 | GET | `/api/v1/search` | Symbol search |
 | GET, PUT | `/api/v1/watchlists` | Read and save watchlists |
-| GET, PUT | `/api/v1/settings` | Risk limits and trading settings |
+| GET, PUT | `/api/v1/settings` | Risk limits, trading settings, paper mode |
 | POST | `/api/v1/killswitch` | Turn the kill switch on or off |
 | POST | `/api/v1/replay` | Start, pause, set speed, stop |
 | GET | `/callback/{broker}` | Login redirect target |
 
 **WebSocket** at `/ws`: the client subscribes to instruments and receives `tick`, `candle` (each finished 1m), `order` (every order update), `position`, `risk` (limit breach or kill switch change) and `status` (feed and broker health) messages, all JSON with a `type` field.
 
-**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `unknown_symbol`.
+**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`.
 
 **Acceptance:** unit tests cover request parsing, the API key check and the error codes for each endpoint.
 
@@ -429,14 +444,14 @@ Every crate ships with unit tests that run in CI on each push, and each version 
 
 ## Out of scope and risks
 
-**Not in the MVP:** live orders, the VPS and static IP, Kite, Nuvama orders, Dhan data, market depth, option chain, multiple charts, drawing tools, strategies, backtesting, webhooks, alerts, the tax ledger, partial fills, signed installers, and the DuckDB candle store (added with backtesting in Phase 2, or once candles pass about 50 million rows).
+**Not in the MVP:** live orders, the VPS and static IP, Kite, Nuvama orders, Dhan data, market depth, option chain, multiple charts, drawing tools, strategies, backtesting, webhooks, alerts, the tax ledger, partial fills, a merged order book across brokers, several accounts or one window per broker, signed installers, and the DuckDB candle store (added with backtesting in Phase 2, or once candles pass about 50 million rows).
 
 **Risks**
 
 | Risk | Effect | Mitigation |
 | --- | --- | --- |
-| Nuvama’s charts endpoint is unofficial and may change | No new history | Stored candles keep working; the picker can switch the data broker to Dhan in Phase 2 |
-| Nuvama API Connect is free only for a first year | Data cost appears later | Same picker switch; check the plan’s end date in the API Connect dashboard |
+| Nuvama’s charts endpoint is unofficial and may change | No new history | Stored candles keep working; in Phase 2 the active broker supplies its own data |
+| Nuvama API Connect is free only for a first year | Data cost appears later | Same Phase 2 change; check the plan’s end date in the API Connect dashboard |
 | GPUI is still 0.x | Breaking upgrades | Pin GPUI Kit to 1.x and commit `Cargo.lock` |
 | Unit tests alone miss UI and timing bugs in chart trading | Wrong order on the chart | The manual pre-release checklist; paper and sandbox only in the MVP |
 | Charge rates change (STT, exchange fees) | Net P&L drifts | Dated rate blocks with source links, reviewed each release |

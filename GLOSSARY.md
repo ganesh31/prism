@@ -12,17 +12,21 @@ _Avoid_: Adapter, connector, integration
 Something a broker plugin can do: live data, history, orders, sandbox, or pushing order updates itself.
 _Avoid_: Feature, flag
 
-**Data slot**:
-The picker's choice of which broker supplies live ticks and history.
-_Avoid_: Data source, feed broker
+**Active broker**:
+The one broker you are logged in to for orders; Prism shows its orders, positions and trades. Changing broker means logging in to another one.
+_Avoid_: Order slot, current broker, selected broker
 
-**Order slot**:
-The picker's choice of which broker receives orders; paper is one of its options.
-_Avoid_: Execution broker setting, order route
+**Paper mode**:
+The setting that sends orders to the paper broker instead of the active broker.
+_Avoid_: Analyze mode, simulation mode
 
-**Picker**:
-The setting that fills the data slot and the order slot, or one broker for both.
-_Avoid_: Broker selector
+**Data source**:
+The broker that supplies live ticks and history; Nuvama in the MVP, whichever broker is active.
+_Avoid_: Data slot, feed broker
+
+**Broker session**:
+Everything tied to one broker plugin's login and account: its secrets, connection, status, orders, positions and P&L. Sessions never share state.
+_Avoid_: Connection, login
 
 **Session status**:
 Whether a broker is Logged in, Expired or Not set up.
@@ -30,13 +34,17 @@ _Avoid_: Login state, auth status
 
 ## Orders
 
-**Client order id**:
-The id Prism gives an order before any broker sees it, and the one the app uses for that order's whole life.
-_Avoid_: Order id (ambiguous), engine id
+**Order book**:
+A broker's list of today's orders. Prism shows the active broker's order book and keeps none of its own.
+_Avoid_: OMS book, local book
 
 **Broker order id**:
-The id a broker assigns once it accepts an order, kept alongside the client order id.
-_Avoid_: Exchange order id
+The id a broker assigns to an order; with the broker's name, it is how Prism refers to an order.
+_Avoid_: Client order id, exchange order id
+
+**Order tag**:
+The one-off id Prism sends with a new order so a retry can find it instead of placing it twice.
+_Avoid_: Client order id, correlation id
 
 **Paper broker**:
 Prism's own simulated broker, which fills orders against the live or replayed feed without money moving.
