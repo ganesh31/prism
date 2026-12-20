@@ -291,6 +291,14 @@ pub struct Candle {
     pub volume: u64,
 }
 
+/// A group of settings stored as one JSON row of the `settings` table. A
+/// missing row means `Default`, and fields missing from a stored row take
+/// their defaults too, so adding a field needs no migration.
+pub trait SettingsSection: Serialize + serde::de::DeserializeOwned + Default {
+    /// The row key, e.g. `"risk"`.
+    const KEY: &'static str;
+}
+
 impl OrderRequest {
     /// Checks that the price fields match the order type, before any
     /// request reaches a broker.

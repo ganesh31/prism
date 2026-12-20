@@ -2,8 +2,8 @@
 //! broker sessions and exposes a small OpenAlgo-style REST API
 //! (`/api/v1/...`) on 127.0.0.1.
 //!
-//! Until the broker picker (P-05) lands, orders go to the paper broker with
-//! default risk limits.
+//! Until the broker picker (P-05) lands, orders go to the paper broker.
+//! Risk limits come from the `risk` settings row in SQLite.
 
 use axum::{
     Json, Router,
@@ -26,8 +26,17 @@ struct AppState {
 
 type Shared = Arc<AppState>;
 
-/// Fixed until `--port` arrives with P-03.
-const BIND: &str = "127.0.0.1:5005";
+/// Prism's engine: serves the desktop app on 127.0.0.1.
+#[derive(clap::Parser, Debug)]
+#[command(name = "prism-engine", version)]
+struct Args {
+    /// Port on 127.0.0.1. Keep it fixed: broker login redirects point at it.
+    #[arg(long, default_value_t = 5005)]
+    port: u16,
+    /// Where prism.db lives. Defaults to the OS data directory.
+    #[arg(long)]
+    data_dir: Option<std::path::PathBuf>,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -36,6 +45,15 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?),
         )
         .init();
+
+    let args = <Args as clap::Parser>::parse();
+    let data_dir = match args.data_dir {
+        Some(d) => d,
+        None => prism_store::default_data_dir()?,
+    };
+    let store = prism_store::Store::open_in(&data_dir)?;
+    tracing::info!(db = %data_dir.join(prism_store::DB_FILE).display(), "database ready");
+    let limits: RiskLimits = store.load_settings()?;
 
     // Dhan sandbox joins the registry once its credentials (P-04) and the
     // picker (P-05) exist.
@@ -49,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(broker = broker.id(), "broker ready");
 
     let state = Arc::new(AppState {
-        oms: Oms::new(broker, RiskLimits::default()),
+        oms: Oms::new(broker, limits),
         // Temporary until the keychain API key (P-04) replaces it.
         api_key: std::env::var("PRISM_API_KEY")
             .ok()
@@ -65,8 +83,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/killswitch", post(kill_switch))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(BIND).await?;
-    tracing::info!("listening on {BIND}");
+    let bind = std::net::SocketAddr::from(([127, 0, 0, 1], args.port));
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    tracing::info!("listening on {bind}");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             tokio::signal::ctrl_c().await.ok();

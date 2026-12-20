@@ -1,8 +1,10 @@
-use prism_core::{OrderRequest, OrderType};
+use prism_core::{OrderRequest, OrderType, SettingsSection};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize)]
+/// Stored as the `risk` settings row; missing fields take the defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RiskLimits {
     /// Largest quantity in one order.
     pub max_quantity: u32,
@@ -20,6 +22,10 @@ impl Default for RiskLimits {
             require_price_for_market: true,
         }
     }
+}
+
+impl SettingsSection for RiskLimits {
+    const KEY: &'static str = "risk";
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,5 +67,25 @@ impl RiskLimits {
             None => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn stored_row_with_missing_fields_takes_defaults() {
+        let partial: RiskLimits = serde_json::from_str(r#"{"max_quantity": 100}"#).unwrap();
+        assert_eq!(partial.max_quantity, 100);
+        assert_eq!(partial.max_order_value, dec!(200000));
+        assert!(partial.require_price_for_market);
+        let json = serde_json::to_string(&RiskLimits::default()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RiskLimits>(&json).unwrap(),
+            RiskLimits::default()
+        );
+        assert_eq!(RiskLimits::KEY, "risk");
     }
 }
