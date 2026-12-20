@@ -6,6 +6,7 @@ members = [
     "crates/broker-dhan",
     "crates/oms",
     "crates/store",
+    "crates/secrets",
     "crates/engine",
 ]
 # The GPUI desktop app has its own Cargo.toml so the engine can be built
@@ -23,6 +24,8 @@ prism-core = { path = "crates/core" }
 prism-broker = { path = "crates/broker" }
 prism-oms = { path = "crates/oms" }
 prism-store = { path = "crates/store" }
+prism-secrets = { path = "crates/secrets" }
+prism-broker-dhan = { path = "crates/broker-dhan" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -41,6 +44,10 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 directories = "6"
+getrandom = "0.4"
+keyring = "4"
+rpassword = "7"
+secrecy = "0.10"
 rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
 tempfile = "3"

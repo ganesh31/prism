@@ -18,6 +18,7 @@ base64.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+secrecy.workspace = true
 
 [dev-dependencies]
 rust_decimal_macros.workspace = true

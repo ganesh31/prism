@@ -19,6 +19,7 @@ use prism_broker::{
 use prism_core::*;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use rust_decimal::Decimal;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -29,9 +30,11 @@ pub const SANDBOX_URL: &str = "https://sandbox.dhan.co";
 
 pub const DHAN_SANDBOX_ID: &str = "dhan_sandbox";
 
+/// Sandbox credentials from the keychain. `Debug` never shows them.
+#[derive(Debug)]
 pub struct DhanConfig {
-    pub client_id: String,
-    pub access_token: String,
+    pub client_id: SecretString,
+    pub access_token: SecretString,
 }
 
 pub struct Dhan {
@@ -64,8 +67,10 @@ impl Dhan {
         let val =
             |s: &str| HeaderValue::from_str(s).map_err(|e| BrokerError::Decode(e.to_string()));
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        h.insert("access-token", val(&self.cfg.access_token)?);
-        h.insert("client-id", val(&self.cfg.client_id)?);
+        let mut token = val(self.cfg.access_token.expose_secret())?;
+        token.set_sensitive(true);
+        h.insert("access-token", token);
+        h.insert("client-id", val(self.cfg.client_id.expose_secret())?);
         Ok(h)
     }
 
@@ -332,7 +337,12 @@ impl ExecutionBroker for Dhan {
             .symbols
             .broker_symbol(&req.instrument)
             .ok_or_else(|| BrokerError::UnknownInstrument(req.instrument.clone()))?;
-        let body = order_payload(req, &self.cfg.client_id, &sec_id, client_order_id);
+        let body = order_payload(
+            req,
+            self.cfg.client_id.expose_secret(),
+            &sec_id,
+            client_order_id,
+        );
         match self.post_order(&body).await {
             Err(BrokerError::Network(first)) => {
                 // The order may have reached Dhan before the connection
@@ -350,7 +360,7 @@ impl ExecutionBroker for Dhan {
 
     async fn modify_order(&self, id: &BrokerOrderId, updated: &OrderRequest) -> BrokerResult<()> {
         updated.validate().map_err(BrokerError::Rejected)?;
-        let body = modify_payload(id, updated, &self.cfg.client_id);
+        let body = modify_payload(id, updated, self.cfg.client_id.expose_secret());
         self.send(
             self.http
                 .put(self.url(&format!("/v2/orders/{id}")))
@@ -610,9 +620,10 @@ mod tests {
         assert!(empty.execution().is_none());
 
         let cfg = DhanConfig {
-            client_id: "1000000001".into(),
-            access_token: "not-a-real-token".into(),
+            client_id: SecretString::from("1000000001"),
+            access_token: SecretString::from("not-a-real-token"),
         };
+        assert!(!format!("{cfg:?}").contains("not-a-real-token"));
         let ready = DhanPlugin::new(Some(cfg), symbols);
         assert_eq!(ready.session_status(), SessionStatus::LoggedIn);
         let caps = ready.capabilities();

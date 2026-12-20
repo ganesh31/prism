@@ -31,6 +31,7 @@ desktop app (GPUI Kit) ──REST/WS──▶ prism-engine ──▶ paper broke
 | `crates/broker-dhan` (`prism-broker-dhan`) | Dhan sandbox adapter (DhanHQ v2). |
 | `crates/oms` (`prism-oms`) | Risk limits, kill switch, paper broker. |
 | `crates/store` (`prism-store`) | SQLite storage: migrations, candles, settings. |
+| `crates/secrets` (`prism-secrets`) | OS keychain secrets and the local API key. |
 | `crates/engine` (`prism-engine`) | The engine binary with an OpenAlgo-style `/api/v1`. |
 | `apps/desktop` (`prism-desktop`) | The GPUI Kit app, binary `prism` (its own Cargo project). |
 | `docs/` | Spec, tickets and decision records (`docs/adr/`). |
@@ -40,17 +41,36 @@ desktop app (GPUI Kit) ──REST/WS──▶ prism-engine ──▶ paper broke
 Needs the latest stable Rust. On Linux, install the packages listed in
 `.github/workflows/ci.yml` first.
 
-Run the engine. Until the keychain work (P-04) lands, it reads a local API
-key from `PRISM_API_KEY` and sends every order to the paper broker:
+Run the engine. Until the broker picker (P-05) lands, every order goes to the
+paper broker:
 
 ```sh
-PRISM_API_KEY=devkey cargo run -p prism-engine
+cargo run -p prism-engine
+```
 
+The engine needs the OS keychain (macOS Keychain, Windows Credential
+Manager, or a Secret Service keyring such as GNOME Keyring on Linux) and
+refuses to start without one. On first run it creates a random local API key
+there, under service `prism`, account `engine.api_key`; the desktop app reads
+the same entry. To call the API by hand on Linux:
+
+```sh
+KEY=$(secret-tool lookup service prism username engine.api_key)
 curl -X POST localhost:5005/api/v1/placeorder -H 'content-type: application/json' \
-  -H 'x-api-key: devkey' -d '{
+  -H "x-api-key: $KEY" -d '{
   "strategy":"test","symbol":"INFY","exchange":"NSE",
   "action":"BUY","pricetype":"LIMIT","product":"MIS","quantity":"10","price":"1500"}'
-curl localhost:5005/api/v1/positionbook -H 'x-api-key: devkey'
+curl localhost:5005/api/v1/positionbook -H "x-api-key: $KEY"
+```
+
+Broker credentials go into the keychain with the `secrets` subcommand, which
+reads the value from stdin with echo off and never takes it as an argument:
+
+```sh
+cargo run -p prism-engine -- secrets set dhan_sandbox.client_id
+cargo run -p prism-engine -- secrets set dhan_sandbox.access_token
+cargo run -p prism-engine -- secrets list      # names only, never values
+cargo run -p prism-engine -- secrets delete dhan_sandbox.access_token
 ```
 
 The engine keeps its state in `prism.db` in the OS data directory

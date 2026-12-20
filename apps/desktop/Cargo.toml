@@ -15,3 +15,4 @@ path = "src/main.rs"
 # Kit minor releases, so a caret on 1.x is safe. Commit Cargo.lock.
 gpui-kit = { version = "1", features = ["decimal"] }
 prism-core = { path = "../../crates/core" }
+prism-secrets = { path = "../../crates/secrets" }
