@@ -59,6 +59,9 @@ pub struct PositionBook {
     pub unavailable: Vec<(&'static str, String)>,
 }
 
+/// How long one broker gets to report its positions.
+pub const POSITIONS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct Oms {
     /// Where new orders go: the picker's order slot. Swappable at runtime.
     route: RwLock<Arc<dyn ExecutionBroker>>,
@@ -114,8 +117,14 @@ impl Oms {
         Ok(previous)
     }
 
-    /// Positions at every broker the OMS has used, oldest broker first.
+    /// Positions at every broker the OMS has used, by broker id. Each
+    /// broker gets [`POSITIONS_DEADLINE`]; one that misses it is listed as
+    /// unavailable so a stalled broker can't hold up the others.
     pub async fn positions(&self) -> PositionBook {
+        self.positions_within(POSITIONS_DEADLINE).await
+    }
+
+    async fn positions_within(&self, deadline: std::time::Duration) -> PositionBook {
         let mut brokers: Vec<_> = self
             .brokers
             .lock()
@@ -126,15 +135,18 @@ impl Oms {
         brokers.sort_by_key(|b| b.id());
         let mut book = PositionBook::default();
         for broker in brokers {
-            match broker.positions().await {
-                Ok(list) => {
+            match tokio::time::timeout(deadline, broker.positions()).await {
+                Err(_) => book
+                    .unavailable
+                    .push((broker.id(), format!("no answer within {deadline:?}"))),
+                Ok(Err(e)) => book.unavailable.push((broker.id(), e.to_string())),
+                Ok(Ok(list)) => {
                     book.positions
                         .extend(list.into_iter().map(|position| BrokerPosition {
                             broker_id: broker.id(),
                             position,
                         }))
                 }
-                Err(e) => book.unavailable.push((broker.id(), e.to_string())),
             }
         }
         book
@@ -147,6 +159,18 @@ impl Oms {
             .iter()
             .filter(|o| o.broker_id == broker_id && !o.status.is_final())
             .count()
+    }
+
+    /// Whether `set_broker(broker)` would be accepted, without changing
+    /// anything.
+    pub fn check_route(&self, broker: &Arc<dyn ExecutionBroker>) -> Result<(), OmsError> {
+        let brokers = self.brokers.lock().unwrap_or_else(PoisonError::into_inner);
+        match brokers.get(broker.id()) {
+            Some(known) if !Arc::ptr_eq(known, broker) => {
+                Err(OmsError::BrokerConflict(broker.id()))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn remember(&self, broker: Arc<dyn ExecutionBroker>) -> Result<(), OmsError> {
@@ -644,6 +668,54 @@ mod tests {
         let json = serde_json::to_value(&book.positions[0]).unwrap();
         assert_eq!(json["broker_id"], "paper");
         assert_eq!(json["net_quantity"], 10);
+    }
+
+    /// A broker whose positions call never answers.
+    struct Stalled;
+
+    #[async_trait]
+    impl ExecutionBroker for Stalled {
+        fn id(&self) -> &'static str {
+            "stalled"
+        }
+        async fn place_order(
+            &self,
+            _: &ClientOrderId,
+            _: &OrderRequest,
+        ) -> BrokerResult<BrokerOrderId> {
+            Err(BrokerError::Rejected("unused".into()))
+        }
+        async fn modify_order(&self, _: &BrokerOrderId, _: &OrderRequest) -> BrokerResult<()> {
+            Ok(())
+        }
+        async fn cancel_order(&self, _: &BrokerOrderId) -> BrokerResult<()> {
+            Ok(())
+        }
+        async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
+            Ok(vec![])
+        }
+        async fn positions(&self) -> BrokerResult<Vec<Position>> {
+            std::future::pending().await
+        }
+        fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
+            broadcast::channel(1).1
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_broker_does_not_hold_up_positions() {
+        let oms = paper_oms();
+        oms.submit(&limit_buy(10, dec!(100)), None, None)
+            .await
+            .unwrap();
+        oms.set_broker(Arc::new(Stalled)).unwrap();
+        let book = oms
+            .positions_within(std::time::Duration::from_millis(50))
+            .await;
+        assert_eq!(book.positions.len(), 1);
+        assert_eq!(book.positions[0].broker_id, "paper");
+        assert_eq!(book.unavailable.len(), 1);
+        assert_eq!(book.unavailable[0].0, "stalled");
     }
 
     #[tokio::test]

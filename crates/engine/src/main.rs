@@ -145,7 +145,9 @@ async fn main() -> anyhow::Result<()> {
     let saved: PickerSettings = store.load_settings()?;
     // A broker that is only logged out falls back for this run; the saved
     // row keeps your choice until you change it.
-    let picker = Picker::restore(registry, saved, &oms);
+    let picker_store = store.clone();
+    let picker = Picker::restore(registry, saved, &oms)
+        .with_saver(move |s| picker_store.save_settings(s).map_err(|e| e.to_string()));
     tracing::info!(
         order_broker = %picker.settings().order_broker,
         data_broker = ?picker.settings().data_broker,

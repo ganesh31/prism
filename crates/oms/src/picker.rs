@@ -67,7 +67,12 @@ pub enum PickerError {
     OneBrokerForBoth,
     #[error("cannot route orders to {0}: {1}")]
     Route(String, String),
+    #[error("choice applied for this run but not saved: {0}")]
+    Save(String),
 }
+
+/// Writes the choice to the `picker` settings row.
+pub type SaveFn = Box<dyn Fn(&PickerSettings) -> Result<(), String> + Send + Sync>;
 
 /// What a switch of the order broker left behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +87,7 @@ pub struct Switch {
 pub struct Picker {
     registry: Registry,
     settings: PickerSettings,
+    save: Option<SaveFn>,
 }
 
 impl Picker {
@@ -94,6 +100,7 @@ impl Picker {
         let mut picker = Self {
             registry,
             settings: PickerSettings::default(),
+            save: None,
         };
         let order = picker
             .check(&saved.order_broker, Slot::Order)
@@ -125,9 +132,25 @@ impl Picker {
         picker
     }
 
-    /// The choice in effect, to save as the `picker` settings row.
+    /// Saves every choice made from now on (not the restore fallback).
+    pub fn with_saver(
+        mut self,
+        save: impl Fn(&PickerSettings) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.save = Some(Box::new(save));
+        self
+    }
+
+    /// The choice in effect.
     pub fn settings(&self) -> &PickerSettings {
         &self.settings
+    }
+
+    fn persist(&self) -> Result<(), PickerError> {
+        match &self.save {
+            Some(save) => save(&self.settings).map_err(PickerError::Save),
+            None => Ok(()),
+        }
     }
 
     /// Brokers that can fill `slot`, logged in or not, in registry order.
@@ -148,7 +171,13 @@ impl Picker {
         if self.settings.one_broker_for_both {
             return Err(PickerError::OneBrokerForBoth);
         }
-        self.check(id, Slot::Order)?;
+        let plugin = self.check(id, Slot::Order)?;
+        let broker = plugin.execution().ok_or_else(|| PickerError::NotCapable {
+            id: id.to_owned(),
+            slot: Slot::Order,
+        })?;
+        oms.check_route(&broker)
+            .map_err(|e| PickerError::Route(id.to_owned(), e.to_string()))?;
         let current = oms.broker().id();
         Ok(if current == id {
             0
@@ -163,7 +192,9 @@ impl Picker {
             return Err(PickerError::OneBrokerForBoth);
         }
         let plugin = self.check(id, Slot::Order)?.clone();
-        self.route(&plugin, oms)
+        let switch = self.route(&plugin, oms)?;
+        self.persist()?;
+        Ok(switch)
     }
 
     /// Picks the data broker, or none. The feed is rebuilt from it once the
@@ -176,7 +207,7 @@ impl Picker {
             self.check(id, Slot::Data)?;
         }
         self.settings.data_broker = id.map(str::to_owned);
-        Ok(())
+        self.persist()
     }
 
     /// Runs data and orders through one broker.
@@ -190,12 +221,14 @@ impl Picker {
         let switch = self.route(&plugin, oms)?;
         self.settings.data_broker = Some(id.to_owned());
         self.settings.one_broker_for_both = true;
+        self.persist()?;
         Ok(switch)
     }
 
     /// Goes back to choosing each slot; both keep their current broker.
-    pub fn use_separate_brokers(&mut self) {
+    pub fn use_separate_brokers(&mut self) -> Result<(), PickerError> {
         self.settings.one_broker_for_both = false;
+        self.persist()
     }
 
     fn plugin(&self, id: &str) -> Result<&Arc<dyn BrokerPlugin>, PickerError> {
@@ -578,7 +611,7 @@ mod tests {
             picker.set_order_broker("paper", &w.oms).unwrap_err(),
             PickerError::OneBrokerForBoth
         );
-        picker.use_separate_brokers();
+        picker.use_separate_brokers().unwrap();
         picker.set_order_broker("paper", &w.oms).unwrap();
         assert_eq!(picker.settings().data_broker.as_deref(), Some("both"));
         assert_eq!(w.both.cancelled.lock().unwrap().len(), 0);
@@ -598,6 +631,69 @@ mod tests {
         assert_eq!(restored.settings(), picker.settings());
         assert_eq!(fresh.broker().id(), "sandbox");
         assert_eq!(PickerSettings::KEY, "picker");
+    }
+
+    #[test]
+    fn every_choice_is_saved_but_the_fallback_is_not() {
+        let w = world();
+        let row: Arc<Mutex<Option<PickerSettings>>> = Arc::default();
+        let sink = row.clone();
+        let saved = PickerSettings {
+            order_broker: "gone".into(),
+            ..PickerSettings::default()
+        };
+        let mut picker = Picker::restore(w.registry, saved, &w.oms).with_saver(move |s| {
+            *sink.lock().unwrap() = Some(s.clone());
+            Ok(())
+        });
+        assert_eq!(*row.lock().unwrap(), None, "restore never saves");
+
+        picker.set_order_broker("sandbox", &w.oms).unwrap();
+        assert_eq!(
+            row.lock().unwrap().as_ref().unwrap().order_broker,
+            "sandbox"
+        );
+        picker.set_data_broker(Some("feed")).unwrap();
+        assert_eq!(
+            row.lock().unwrap().as_ref().unwrap().data_broker.as_deref(),
+            Some("feed")
+        );
+        picker.use_one_broker_for_both("both", &w.oms).unwrap();
+        assert!(row.lock().unwrap().as_ref().unwrap().one_broker_for_both);
+        picker.use_separate_brokers().unwrap();
+        assert!(!row.lock().unwrap().as_ref().unwrap().one_broker_for_both);
+
+        // A refused choice saves nothing.
+        let before = row.lock().unwrap().clone();
+        picker.use_separate_brokers().unwrap();
+        let _ = picker.set_order_broker("feed", &w.oms);
+        assert_eq!(*row.lock().unwrap(), before);
+    }
+
+    #[test]
+    fn a_failed_save_is_reported() {
+        let w = world();
+        let mut picker = Picker::restore(w.registry, PickerSettings::default(), &w.oms)
+            .with_saver(|_| Err("disk full".into()));
+        let err = picker.set_order_broker("sandbox", &w.oms).unwrap_err();
+        assert_eq!(err, PickerError::Save("disk full".into()));
+        assert_eq!(
+            w.oms.broker().id(),
+            "sandbox",
+            "the switch still applies this run"
+        );
+    }
+
+    #[test]
+    fn preview_refuses_what_the_switch_would_refuse() {
+        let w = world();
+        let impostor = Arc::new(PaperBroker::default());
+        let registry = Registry::new(vec![Arc::new(PaperPlugin::new(impostor))]);
+        let picker = Picker::restore(registry, PickerSettings::default(), &w.oms);
+        assert!(matches!(
+            picker.preview_order_switch("paper", &w.oms),
+            Err(PickerError::Route(..))
+        ));
     }
 
     #[test]
