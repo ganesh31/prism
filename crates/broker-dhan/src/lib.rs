@@ -333,17 +333,25 @@ impl DhanOrder {
 }
 
 /// Decodes `GET /v2/orders/external/{correlation-id}`. Dhan's docs do not
-/// say whether it returns one order or a list, so both are accepted.
+/// say whether it returns one order or a list, so both are accepted. Only
+/// an empty list proves there is no order; an empty or unreadable body, or
+/// an order Prism cannot read, is an error, because an order may exist.
 pub fn decode_order_by_correlation(v: Value) -> BrokerResult<Option<BrokerOrder>> {
     let rows: Vec<DhanOrder> = match v {
-        Value::Null => vec![],
+        Value::Null => {
+            return Err(BrokerError::Decode(
+                "empty or unreadable lookup answer".into(),
+            ));
+        }
         Value::Array(_) => decode(v)?,
         other => vec![decode(other)?],
     };
-    Ok(rows
-        .into_iter()
-        .next()
-        .and_then(DhanOrder::into_broker_order))
+    match rows.into_iter().next() {
+        None => Ok(None),
+        Some(row) => row.into_broker_order().map(Some).ok_or_else(|| {
+            BrokerError::Decode("an order holds this tag, but its fields are not readable".into())
+        }),
+    }
 }
 
 /// Decodes `GET /v2/orders`.
@@ -717,7 +725,22 @@ mod tests {
         let list = decode_order_by_correlation(Value::Array(vec![one])).unwrap();
         assert_eq!(list.unwrap().broker_order_id.0, "112111182198");
         assert_eq!(decode_order_by_correlation(json!([])).unwrap(), None);
-        assert_eq!(decode_order_by_correlation(Value::Null).unwrap(), None);
+    }
+
+    #[test]
+    fn an_inconclusive_lookup_answer_is_never_not_found() {
+        // Invalid JSON reaches the decoder as Null.
+        assert!(read_lookup(200, Value::Null).is_err());
+        assert!(read_lookup(200, json!({"unexpected": true})).is_err());
+        let mut odd = fixture("order_by_correlation.json");
+        odd["exchangeSegment"] = json!("NEW_SEGMENT");
+        assert!(
+            read_lookup(200, odd).is_err(),
+            "an order Prism cannot read still exists"
+        );
+        let mut odd = fixture("order_by_correlation.json");
+        odd["orderType"] = json!("BRACKET");
+        assert!(read_lookup(200, json!([odd])).is_err());
     }
 
     #[test]
