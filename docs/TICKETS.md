@@ -1,6 +1,6 @@
 # Prism MVP tickets
 
-36 tickets in six milestones, in build order; each names the spec section it implements and the tickets it waits on.
+37 tickets in six milestones, in build order; each names the spec section it implements and the tickets it waits on.
 
 ## M1 · Foundations
 
@@ -25,6 +25,8 @@
 4. `prism-engine secrets set`, `list` and `delete` work, and no secret appears in logs, files or SQLite.
 5. Picker unit tests pass: only capable brokers are offered, switching keeps old orders visible, and paper works with a fake data feed.
 
+Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces both in M3: the order book comes from the broker and a retry is deduped by its order tag, and the slot picker becomes the active broker plus paper mode; P-37's acceptance tests are in its issue (#15).
+
 **Known gap:** the Dhan sandbox places no real orders in M1, because its security ids come from the symbol master (P-06); until then it is tested only against recorded JSON.
 
 ## M2 · Data
@@ -43,20 +45,25 @@
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery, day reset | Orders | P-10, P-03 | To do |
-| P-14 | Dhan sandbox adapter: modify, order-book polling for updates, security id from the symbol master | Orders | P-02, P-06 | To do |
-| P-15 | Risk limits: order value, quantity in shares or lots, daily loss | Risk limits and kill switch | P-13 | To do |
-| P-16 | Kill switch: manual and automatic, cancels and exits allowed, 09:00 reset | Risk limits and kill switch | P-15 | To do |
+| P-37 | Broker's order book is the record (ADR-0004, ADR-0005): remove the OMS order book; orders named `(broker, orderid)`; order tag sent as `correlationId` and looked up before a retry; `unknown` answer; the slot picker becomes the active broker plus paper mode, saved as the `broker` row; an update applies only to its own broker's orders | Orders; Broker plugins and active broker | P-05 | To do |
+| P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery of paper's own book with each order's tag, so dedupe survives a restart; day reset | Orders | P-10, P-03, P-37 | To do |
+| P-14 | Dhan sandbox adapter: modify, order-book polling for updates (in-memory last poll only), lookup by order tag, orders placed outside Prism shown, security id from the symbol master | Orders | P-06, P-37 | To do |
+| P-15 | Risk limits: order value, quantity in shares or lots, daily loss per broker from its own positions | Risk limits and kill switch | P-13 | To do |
+| P-16 | Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset | Risk limits and kill switch | P-15 | To do |
 | P-17 | Charges: dated Dhan rate file, per-fill breakdown for four segments | Charges and P&L | P-13 | To do |
-| P-18 | P&L: realised, unrealised, gross, charges, net, day total; fills stored for the tax ledger | Charges and P&L | P-17 | To do |
+| P-18 | P&L per broker: realised, unrealised, gross, charges, net, day total; fills stored for the tax ledger | Charges and P&L | P-17 | To do |
+
+**Build order:** P-37 first: it replaces the M1 OMS order book and slot picker (ADR-0004, ADR-0005) before the paper broker and Dhan adapter build on them.
+
+**GitHub issues:** P-37 #15.
 
 ## M4 · Engine API
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-19 | REST endpoints and error codes | Engine API | P-05, P-13, P-15 | To do |
+| P-19 | REST endpoints and error codes, including `broker_not_active` and switching the active broker with the open-orders warning | Engine API | P-37, P-13, P-15 | To do |
 | P-20 | WebSocket `/ws`: tick, candle, order, position, risk, status | Engine API | P-10, P-13 | To do |
-| P-21 | Login callback routes for Nuvama and Dhan | Broker login and secrets | P-07 | To do |
+| P-21 | Login callback routes for Nuvama and Dhan, bound to a one-time per-broker `state` (10 min) | Broker login and secrets | P-07 | To do |
 
 ## M5 · Desktop app
 
@@ -72,7 +79,7 @@
 | P-29 | Click to order: side rules, modifiers, mini ticket, one-click mode, market buttons | Chart trading | P-28 | To do |
 | P-30 | Drag to modify, × to cancel, exit position | Chart trading | P-28 | To do |
 | P-31 | Bottom panel: open orders, positions with net P&L, trades | Desktop app and watchlists | P-22, P-18 | To do |
-| P-32 | Settings: default quantity, SL offset, risk limits, broker picker | Desktop app; Broker plugins | P-22, P-05 | To do |
+| P-32 | Settings: default quantity, SL offset, risk limits, active broker and paper mode | Desktop app; Broker plugins | P-22, P-37 | To do |
 | P-33 | Replay controls and REPLAY banner | Feed bus, candles and replay | P-12, P-25 | To do |
 
 ## M6 · Release

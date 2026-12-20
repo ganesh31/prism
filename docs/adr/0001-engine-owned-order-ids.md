@@ -1,5 +1,7 @@
 # The engine owns every order id
 
+**Status:** superseded by [ADR-0004](0004-broker-order-book-is-the-record.md) on 20 Dec 2026.
+
 The OMS creates a UUIDv7 client order id before it calls any broker, and that is the order id the API and the app use; the broker's own id is stored alongside once the broker acknowledges. We chose this over exposing broker order ids because the spec needs four things a broker id cannot give: an order visible in `pending` before the broker answers, a modify that keeps the same id, retries that never place a second order, and orders left at an old broker staying visible after the order slot switches.
 
 ## Consequences
