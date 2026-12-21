@@ -1,0 +1,23 @@
+info:
+  name: Callback without a request id uses up the pending login
+  type: http
+  seq: 2
+
+http:
+  method: GET
+  url: "{{baseUrl}}/nuvama/callback"
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "400"
+    - expression: res.body
+      operator: contains
+      value: did not send back a request id
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

@@ -7,6 +7,7 @@
 //! Risk limits come from the `risk` settings row in SQLite; the API key and
 //! broker credentials come from the OS keychain.
 
+mod login;
 mod secrets_cmd;
 
 use axum::{
@@ -16,8 +17,9 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use prism_broker::{BrokerPlugin, Registry};
+use prism_broker::{BrokerPlugin, PendingLogins, Registry};
 use prism_broker_dhan::{DhanConfig, DhanPlugin};
+use prism_broker_nuvama::NuvamaPlugin;
 use prism_core::*;
 use prism_oms::{
     ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperPlugin, Placed, RiskLimits,
@@ -34,6 +36,14 @@ struct AppState {
     #[allow(dead_code)]
     active: tokio::sync::Mutex<ActiveBroker>,
     api_key: SecretString,
+    /// The keychain: the Nuvama callback stores the new session in it.
+    secrets: Arc<dyn SecretStore>,
+    /// The data source in the MVP; logged in through `/nuvama/callback`.
+    nuvama: Arc<NuvamaPlugin>,
+    /// One-time pending logins, in memory only (docs/adr/0005).
+    pending: PendingLogins,
+    /// Set by `--record-dir`: login answers are written there, redacted.
+    record_dir: Option<std::path::PathBuf>,
 }
 
 type Shared = Arc<AppState>;
@@ -50,6 +60,10 @@ struct Args {
     /// Where prism.db lives. Defaults to the OS data directory.
     #[arg(long)]
     data_dir: Option<std::path::PathBuf>,
+    /// Write each Nuvama login answer, redacted, to this directory (to
+    /// record `testdata/nuvama/`).
+    #[arg(long, hide = true)]
+    record_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -58,6 +72,11 @@ enum Command {
     Secrets {
         #[command(subcommand)]
         action: secrets_cmd::SecretsCmd,
+    },
+    /// Log in to a broker in your browser. The engine must be running.
+    Login {
+        #[arg(value_enum)]
+        broker: login::LoginBroker,
     },
 }
 
@@ -96,6 +115,28 @@ fn dhan_config(store: &dyn SecretStore) -> anyhow::Result<Option<DhanConfig>> {
     )
 }
 
+/// Nuvama's API key and secret, if both are stored, and the stored session.
+fn nuvama_config(
+    store: &dyn SecretStore,
+) -> anyhow::Result<(Option<prism_broker_nuvama::Credentials>, Option<String>)> {
+    let get = |n: &str| {
+        Ok::<_, prism_secrets::SecretError>(
+            store
+                .get(SecretName::parse(n)?)?
+                .filter(|v| !v.expose_secret().trim().is_empty()),
+        )
+    };
+    let creds = match (get(names::NUVAMA_API_KEY)?, get(names::NUVAMA_API_SECRET)?) {
+        (Some(api_key), Some(api_secret)) => Some(prism_broker_nuvama::Credentials {
+            api_key,
+            api_secret,
+        }),
+        _ => None,
+    };
+    let session = get(names::NUVAMA_SESSION_TOKEN)?.map(|s| s.expose_secret().to_owned());
+    Ok((creds, session))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -113,6 +154,9 @@ async fn main() -> anyhow::Result<()> {
             secrets_cmd::read_value,
             &mut std::io::stdout(),
         );
+    }
+    if let Some(Command::Login { broker }) = &args.command {
+        return login::run(secrets.as_ref(), args.port, *broker, &mut std::io::stdout()).await;
     }
     // Bind before touching the API key: only one engine can hold the port,
     // so a second engine started alongside exits here instead of writing a
@@ -138,9 +182,14 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(std::collections::HashMap::new()),
     );
     tracing::info!(session = ?dhan.session_status(), "dhan sandbox");
+    // Nuvama gets only its own entries too.
+    let (nuvama_creds, nuvama_session) = nuvama_config(secrets.as_ref())?;
+    let nuvama = Arc::new(NuvamaPlugin::new(nuvama_creds, nuvama_session.as_deref()));
+    tracing::info!(session = ?nuvama.session_status(), "nuvama");
     let registry = Registry::new(vec![
         Arc::new(PaperPlugin::new(Arc::new(PaperBroker::default()))),
         Arc::new(dhan),
+        nuvama.clone(),
     ]);
     let paper = registry
         .get(prism_oms::PAPER_ID)
@@ -164,6 +213,10 @@ async fn main() -> anyhow::Result<()> {
         oms,
         active: tokio::sync::Mutex::new(active),
         api_key,
+        secrets,
+        nuvama,
+        pending: PendingLogins::default(),
+        record_dir: args.record_dir,
     });
 
     let app = Router::new()
@@ -172,6 +225,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/orderbook", get(order_book))
         .route("/api/v1/positionbook", get(position_book))
         .route("/api/v1/killswitch", post(kill_switch))
+        .route("/api/v1/login/{broker}", post(login::start))
+        .route("/nuvama/callback", get(login::nuvama_callback))
         .with_state(state);
 
     tracing::info!("listening on {bind}");
@@ -388,7 +443,7 @@ mod tests {
         assert!(dhan_config(&store).unwrap().is_none());
     }
 
-    fn state(key: &str) -> AppState {
+    pub(crate) fn state(key: &str) -> AppState {
         let paper = Arc::new(PaperBroker::default());
         let oms = Oms::new(paper.clone(), RiskLimits::default());
         let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
@@ -401,7 +456,29 @@ mod tests {
             oms,
             active,
             api_key: SecretString::from(key),
+            secrets: Arc::new(MemoryStore::default()),
+            nuvama: Arc::new(NuvamaPlugin::new(None, None)),
+            pending: PendingLogins::default(),
+            record_dir: None,
         }
+    }
+
+    #[test]
+    fn nuvama_needs_both_credentials() {
+        let store = MemoryStore::default();
+        let set = |n: &str, v: &str| {
+            store
+                .set(SecretName::parse(n).unwrap(), &SecretString::from(v))
+                .unwrap()
+        };
+        assert!(nuvama_config(&store).unwrap().0.is_none());
+        set(names::NUVAMA_API_KEY, "key");
+        assert!(nuvama_config(&store).unwrap().0.is_none());
+        set(names::NUVAMA_API_SECRET, "secret");
+        set(names::NUVAMA_SESSION_TOKEN, "{}");
+        let (creds, session) = nuvama_config(&store).unwrap();
+        assert_eq!(creds.unwrap().api_key.expose_secret(), "key");
+        assert_eq!(session.as_deref(), Some("{}"));
     }
 
     #[test]

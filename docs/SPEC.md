@@ -389,7 +389,7 @@ You log in to each broker once each morning in your own browser; the engine catc
 **Guided login**
 
 1. The toolbar shows each broker as Logged in, Expired or Not set up.
-2. Clicking Log in opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/<broker>/callback`, OpenAlgo's path) as the redirect. Starting the login records a one-time pending login for that broker, valid for 10 minutes; the callback is accepted only while it exists and uses it up, so a stale, repeated or crafted redirect can never write any broker's token. (Nuvama does not echo a `state` parameter, so the binding lives in the engine.)
+2. Clicking Log in opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/<broker>/callback`, OpenAlgo's path) as the redirect. Starting the login records a one-time pending login for that broker, valid for 10 minutes; the callback is accepted only while it exists and uses it up, so a stale, repeated or crafted redirect can never write any broker's token. (Nuvama does not echo a `state` parameter, so the binding lives in the engine.) The running engine starts the login (`POST /api/v1/login/{broker}`) and keeps the pending login in memory only; `prism-engine login nuvama` calls that endpoint and opens the page it answers with, so the engine must be running.
 3. You enter your user id, password and TOTP on the broker’s own page.
 4. The engine receives the request id or token, completes the broker’s session calls (Nuvama: vendor session from `nuvama.api_key` and `nuvama.api_secret`, then the session for the request id), and stores the session in `nuvama.session_token`.
 5. The toolbar turns green; data and orders start. Logging in to an order broker makes it the active broker (Broker plugins and active broker).
@@ -434,6 +434,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | GET, PUT | `/api/v1/settings` | Risk limits, trading settings, paper mode |
 | POST | `/api/v1/killswitch` | Turn the kill switch on or off |
 | POST | `/api/v1/replay` | Start, pause, set speed, stop |
+| POST | `/api/v1/login/{broker}` | Start a broker's login: record the pending login, answer with the login page (Nuvama from P-07) |
 | GET | `/{broker}/callback` | Login redirect target (Nuvama from P-07) |
 
 **WebSocket** at `/ws`: the client subscribes to instruments and receives `tick`, `candle` (each finished 1m), `order` (every order update), `position`, `risk` (limit breach or kill switch change) and `status` (feed and broker health) messages, all JSON with a `type` field.

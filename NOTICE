@@ -9,11 +9,13 @@ This project adapts broker field mappings and API conventions from:
   Licensed under the GNU Affero General Public License v3.0
 
   Used in: crates/broker-dhan (prism-broker-dhan, from broker/dhan and
-  broker/dhan_sandbox), and the /api/v1 request shapes in crates/engine
-  (prism-engine).
+  broker/dhan_sandbox), crates/broker-nuvama (prism-broker-nuvama, the
+  login flow, hosts and headers from broker/nuvama/api/auth_api.py,
+  broker/nuvama/api/baseurl.py and blueprints/brlogin.py), and the /api/v1
+  request shapes in crates/engine (prism-engine).
   Reference commits: 166c16a (order, segment and product mappings) and
   701f303 (modify-order payload, from
-  broker/dhan_sandbox/mapping/transform_data.py).
+  broker/dhan_sandbox/mapping/transform_data.py, and the Nuvama login).
 
 Third-party libraries keep their own licenses, including GPUI and GPUI Kit
 (Apache-2.0).

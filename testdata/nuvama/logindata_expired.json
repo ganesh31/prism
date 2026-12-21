@@ -1,0 +1,10 @@
+{
+  "status": 222,
+  "app_id_key": null,
+  "body": {
+    "error": {
+      "errCd": "PROVISIONAL",
+      "errMsg": "Request id is invalid or expired"
+    }
+  }
+}

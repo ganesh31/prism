@@ -76,7 +76,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | --- | --- | --- | --- | --- |
 | P-19 | REST endpoints and error codes (search and history come from P-06 and P-09), including `broker_not_active` and switching the active broker with the open-orders warning | Engine API | P-37, P-13, P-15 | To do |
 | P-20 | WebSocket `/ws`: tick, candle, order, position, risk, status | Engine API | P-10, P-13 | To do |
-| P-21 | Login API for the app: start a broker's login and read its status (the Nuvama callback itself is built in P-07) | Broker login and secrets | P-07 | To do |
+| P-21 | Login API for the app: read each broker's login status (starting a login, `POST /api/v1/login/{broker}`, and the Nuvama callback are built in P-07) | Broker login and secrets | P-07 | To do |
 
 ## M5 · Desktop app
 
