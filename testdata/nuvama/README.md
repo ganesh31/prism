@@ -13,10 +13,16 @@ header is replaced too (`login::redact_for_fixture`).
 | `logindata.json` | `POST accounts/logindata/` with a fresh request id |
 | `logindata_expired.json` | the same request id sent a second time |
 
-**Provisional:** all four files are shaped by hand from OpenAlgo's
-`broker/nuvama/api/auth_api.py` (commit 701f303) until a real login is
-recorded. `loginvendor.json` and `logindata.json` are then replaced by the
-recording; the two refusals keep `errCd: PROVISIONAL` until one is seen live.
+`loginvendor.json` and `logindata.json` were recorded from a real login on
+21 Dec 2026. The two refusals (`loginvendor_bad_secret.json`,
+`logindata_expired.json`) are still shaped by hand from OpenAlgo's
+`broker/nuvama/api/auth_api.py` (commit 701f303) and keep
+`errCd: PROVISIONAL` until one is seen live.
+
+The real `logindata` answer also carries the account's TOTP and app-code
+secret keys (`accs.totpCode`, `accs.appCode`). Prism reads only `auth`, the
+account id and `accTyp` from it; the rest is never stored or logged, and the
+recording replaces them like every other value.
 
 ## Recording
 

@@ -3,6 +3,7 @@
   "app_id_key": "REDACTED-app-id-key",
   "body": {
     "msg": "REDACTED-msg",
-    "success": true
+    "success": true,
+    "type": "REDACTED-type"
   }
 }
