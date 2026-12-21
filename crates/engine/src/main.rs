@@ -146,7 +146,14 @@ async fn main() -> anyhow::Result<()> {
         .get(prism_oms::PAPER_ID)
         .and_then(|p| p.execution())
         .expect("paper always has an execution broker");
-    let oms = Oms::new(paper, limits);
+    // One feed bus for every tick, live or replayed. Nuvama's live ticks
+    // (P-08) and replay (P-12) publish into it; until then it is empty, so
+    // MARKET and SL-M orders are refused for want of a last price. The
+    // session test is plain weekday hours until the market calendar
+    // (P-38) replaces it.
+    let feed = Arc::new(prism_feed::FeedBus::default());
+    let prices = prism_feed::OrderPrices::new(feed, prism_feed::regular_hours);
+    let oms = Oms::new(paper, limits).with_prices(Arc::new(prices));
     // A saved broker that is only logged out runs as paper mode; the saved
     // row keeps your choice until you change it.
     let saved: BrokerSettings = store.load_settings()?;
@@ -281,7 +288,7 @@ async fn place_order(
         validity: Validity::Day,
         strategy: b.strategy,
     };
-    match st.oms.submit(&req, b.tag, None).await {
+    match st.oms.submit(&req, b.tag).await {
         Ok(Placed::Accepted { broker, orderid }) => (
             StatusCode::OK,
             Json(json!({ "status": "success", "broker": broker, "orderid": orderid })),

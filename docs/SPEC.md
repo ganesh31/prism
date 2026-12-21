@@ -182,7 +182,8 @@ Every tick, live or replayed, flows through one feed bus, so the chart, the pape
 - A tokio broadcast channel of ticks, plus a latest-price map per instrument.
 - Consumers: candle builder, paper broker, risk checks, the app's WebSocket.
 - A slow consumer drops old ticks rather than blocking the feed, and logs how many it dropped.
-- The latest price values MARKET and SL-M orders for the order-value limit; it counts only if under 60 s old during a session. Without one, such orders are still refused.
+- The latest price values MARKET and SL-M orders for the order-value limit, on new orders and modifies; it counts only if under 60 s old during a session, and at any age outside one (no ticks are expected then). Without one, such orders are still refused; an SL-M's trigger price never stands in for it. Until the market calendar is merged, "during a session" means weekdays 09:15 to 15:30 IST.
+- The bus lives in `prism-feed`; the OMS asks it for prices through a `LastPrice` trait, so the OMS needs no feed of its own.
 
 **Market calendar**
 

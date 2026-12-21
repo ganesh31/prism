@@ -36,7 +36,7 @@ pub enum RiskError {
     Quantity { qty: u32, max: u32 },
     #[error("order value ₹{value} is above the limit of ₹{max}")]
     OrderValue { value: Decimal, max: Decimal },
-    #[error("no last price to value a MARKET order")]
+    #[error("no recent last price to value a MARKET or SL-M order")]
     NoPrice,
 }
 
@@ -51,7 +51,9 @@ impl RiskLimits {
         }
         let price = match req.order_type {
             OrderType::Limit | OrderType::StopLoss => req.price,
-            OrderType::Market | OrderType::StopLossMarket => last_price.or(req.trigger_price),
+            // Valued at the last price only: an SL-M fills at market, so
+            // its trigger price says nothing about the fill.
+            OrderType::Market | OrderType::StopLossMarket => last_price,
         };
         match price {
             Some(p) => {

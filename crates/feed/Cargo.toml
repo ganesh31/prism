@@ -1,0 +1,17 @@
+[package]
+name = "prism-feed"
+description = "Feed bus: one broadcast of ticks, live or replayed, and the latest price per instrument"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prism-core.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true

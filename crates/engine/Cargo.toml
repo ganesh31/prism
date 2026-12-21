@@ -17,6 +17,7 @@ prism-oms.workspace = true
 prism-store.workspace = true
 prism-secrets.workspace = true
 prism-broker-dhan.workspace = true
+prism-feed.workspace = true
 rpassword.workspace = true
 clap.workspace = true
 anyhow.workspace = true

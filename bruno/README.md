@@ -33,7 +33,7 @@ cd bruno && bru run --env local
 |---|---|
 | `01-health` | The engine is up. |
 | `02-orders` | A paper order fills; a retry with the same tag returns the same order; the order book holds it once; the position book shows it. |
-| `03-errors` | A wrong API key gets `401 invalid_api_key`; quantity and order value over the risk limits get `422 risk_limit`. |
+| `03-errors` | A wrong API key gets `401 invalid_api_key`; quantity and order value over the risk limits get `422 risk_limit`; with no live feed, MARKET and SL-M orders get `422 risk_limit` for want of a last price (an SL-M's trigger price does not count). |
 | `04-kill-switch` | Halting refuses orders with `503 kill_switch`; resuming lifts it. The run always ends resumed. |
 
 The order run places real paper orders and leaves an INFY MIS long position
