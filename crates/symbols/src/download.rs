@@ -8,13 +8,18 @@ use std::time::Duration;
 /// Both files can be tens of megabytes.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The most either download may be. In December 2026 Dhan's file was 29 MB
+/// and Nuvama's zip 3.9 MB; a bigger answer is refused as it streams in, so
+/// a broken or hostile upstream cannot use up the engine's memory.
+pub const MAX_DOWNLOAD: usize = 256 * 1024 * 1024;
+
 async fn get(
     client: &reqwest::Client,
     what: &'static str,
     url: &str,
 ) -> Result<Vec<u8>, SymbolError> {
     let failed = |reason: String| SymbolError::Download { what, reason };
-    let resp = client
+    let mut resp = client
         .get(url)
         .timeout(TIMEOUT)
         .send()
@@ -23,11 +28,27 @@ async fn get(
     if !resp.status().is_success() {
         return Err(failed(format!("answered {}", resp.status())));
     }
-    Ok(resp
-        .bytes()
-        .await
-        .map_err(|e| failed(e.to_string()))?
-        .to_vec())
+    let too_big = || failed(format!("larger than {} MiB", MAX_DOWNLOAD >> 20));
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_DOWNLOAD as u64)
+    {
+        return Err(too_big());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| failed(e.to_string()))? {
+        push_capped(&mut body, &chunk, MAX_DOWNLOAD).map_err(|()| too_big())?;
+    }
+    Ok(body)
+}
+
+/// Appends `chunk`, or fails once `buf` would pass `cap` bytes.
+fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), ()> {
+    if buf.len() + chunk.len() > cap {
+        return Err(());
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Downloads both files and joins them, leaving out contracts past expiry
@@ -56,4 +77,18 @@ pub async fn fetch(
         what: "contract files",
         reason: e.to_string(),
     })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_download_past_the_cap_is_refused() {
+        let mut buf = Vec::new();
+        assert!(push_capped(&mut buf, &[0; 6], 10).is_ok());
+        assert!(push_capped(&mut buf, &[0; 4], 10).is_ok());
+        assert!(push_capped(&mut buf, &[0; 1], 10).is_err());
+        assert_eq!(buf.len(), 10);
+    }
 }

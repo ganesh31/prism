@@ -42,8 +42,17 @@ struct Row {
     isin: String,
 }
 
+/// The most the CSV inside the zip may unpack to. In December 2026 it was
+/// 22 MB. The read stops at the cap whatever the zip's header claims, so a
+/// zip bomb cannot use up the engine's memory.
+pub const MAX_CSV: u64 = 256 * 1024 * 1024;
+
 /// The CSV inside `instruments.zip`.
 pub fn unzip(bytes: &[u8]) -> Result<Vec<u8>, SymbolError> {
+    unzip_capped(bytes, MAX_CSV)
+}
+
+fn unzip_capped(bytes: &[u8], cap: u64) -> Result<Vec<u8>, SymbolError> {
     let bad = |reason: String| SymbolError::Format {
         what: "Nuvama contract file",
         reason,
@@ -54,8 +63,18 @@ pub fn unzip(bytes: &[u8]) -> Result<Vec<u8>, SymbolError> {
         let mut file = archive.by_index(i).map_err(|e| bad(e.to_string()))?;
         let name = file.name().map_err(|e| bad(e.to_string()))?.to_lowercase();
         if name.ends_with(".csv") {
+            let too_big = || bad(format!("the CSV unpacks to more than {} MiB", cap >> 20));
+            if file.size() > cap {
+                return Err(too_big());
+            }
             let mut out = Vec::new();
-            file.read_to_end(&mut out).map_err(|e| bad(e.to_string()))?;
+            file.by_ref()
+                .take(cap + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| bad(e.to_string()))?;
+            if out.len() as u64 > cap {
+                return Err(too_big());
+            }
             return Ok(out);
         }
     }
@@ -187,6 +206,24 @@ fn sizes(mut i: Instrument, r: &Row) -> Result<Instrument, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zip_with_csv(len: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file("instruments.csv", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(&vec![b'a'; len]).unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_csv_past_the_cap_is_refused() {
+        let zip = zip_with_csv(2048);
+        assert_eq!(unzip_capped(&zip, 4096).unwrap().len(), 2048);
+        assert_eq!(unzip_capped(&zip, 2048).unwrap().len(), 2048);
+        let e = unzip_capped(&zip, 1024).unwrap_err().to_string();
+        assert!(e.contains("unpacks to more than"), "{e}");
+    }
     use rust_decimal_macros::dec;
 
     fn sample() -> Vec<Instrument> {
