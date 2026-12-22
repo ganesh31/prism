@@ -2,17 +2,30 @@
 
 use crate::{SymbolError, UNDERLYINGS};
 use prism_core::{Exchange, Instrument, InstrumentKey, InstrumentKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// A field the two files disagree on for one contract. Dhan's value is
-/// kept for lot and tick size (Dhan takes the orders); Nuvama's for the
-/// symbol.
+/// kept for lot and tick size (Dhan takes the orders). A disagreement on
+/// which contract it is (the symbol for one token, or the token for one
+/// symbol) quarantines it: Nuvama's row is kept without Dhan's id, so it
+/// is `data_only` and no order can reach a contract other than the one
+/// named. See [`Mismatch::outcome`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mismatch {
     pub key: InstrumentKey,
     pub field: &'static str,
     pub nuvama: String,
     pub dhan: String,
+}
+
+impl Mismatch {
+    /// What the join did about it, for the log.
+    pub fn outcome(&self) -> &'static str {
+        match self.field {
+            "lot size" | "tick size" => "using Dhan's value",
+            _ => "kept data only, so it cannot be ordered",
+        }
+    }
 }
 
 /// Refuses a file that is missing a whole segment, so a broken download
@@ -87,7 +100,13 @@ pub fn join(nuvama: Vec<Instrument>, dhan: Vec<Instrument>) -> (Vec<Instrument>,
                     });
                 }
             };
-            differ("symbol", n.key.symbol.clone(), d.key.symbol.clone());
+            if n.key.symbol != d.key.symbol {
+                // One token, two names: which contract Dhan would trade is
+                // unclear, so Dhan's id is not attached.
+                differ("symbol", n.key.symbol.clone(), d.key.symbol.clone());
+                out.push(n);
+                continue;
+            }
             differ("lot size", n.lot_size.to_string(), d.lot_size.to_string());
             differ(
                 "tick size",
@@ -108,8 +127,26 @@ pub fn join(nuvama: Vec<Instrument>, dhan: Vec<Instrument>) -> (Vec<Instrument>,
     rest.sort_by_key(|a| a.key.to_string());
     out.extend(rest);
     // Two rows with one symbol on one exchange: keep the first, as OpenAlgo.
-    let mut seen = HashSet::new();
-    out.retain(|i| seen.insert(i.key.clone()));
+    // When those are Nuvama's and Dhan's under different tokens, say so:
+    // the kept row is Nuvama's, `data_only`, on purpose and not by order.
+    let mut seen: HashMap<InstrumentKey, String> = HashMap::new();
+    out.retain(|i| match seen.get(&i.key) {
+        None => {
+            seen.insert(i.key.clone(), i.exchange_token.clone());
+            true
+        }
+        Some(kept) => {
+            if i.nuvama_token.is_none() && i.dhan_security_id.is_some() {
+                mismatches.push(Mismatch {
+                    key: i.key.clone(),
+                    field: "exchange token",
+                    nuvama: kept.clone(),
+                    dhan: i.exchange_token.clone(),
+                });
+            }
+            false
+        }
+    });
     (out, mismatches)
 }
 
@@ -201,6 +238,44 @@ pub(crate) mod tests {
             sizes(Exchange::Nfo, "BANKNIFTY29DEC2655800PE"),
             (30, dec!(0.05))
         );
+    }
+
+    #[test]
+    fn one_token_with_two_symbols_is_kept_data_only() {
+        let (rows, _) = joined();
+        let fut = get(&rows, Exchange::Nfo, "NIFTY29DEC26FUT").clone();
+        let mut nuv = fut.clone();
+        nuv.dhan_security_id = None;
+        let mut dh = fut;
+        dh.nuvama_token = None;
+        dh.key.symbol = "NIFTY26JAN27FUT".into();
+        let (rows, mismatches) = join(vec![nuv], vec![dh]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key.symbol, "NIFTY29DEC26FUT");
+        assert_eq!(rows[0].dhan_security_id, None);
+        assert_eq!(rows[0].availability(), Availability::DataOnly);
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].field, "symbol");
+        assert!(mismatches[0].outcome().contains("data only"));
+    }
+
+    #[test]
+    fn one_symbol_with_two_tokens_is_flagged_not_dropped_silently() {
+        let (rows, _) = joined();
+        let infy = get(&rows, Exchange::Nse, "INFY").clone();
+        let mut nuv = infy.clone();
+        nuv.dhan_security_id = None;
+        let mut dh = infy;
+        dh.nuvama_token = None;
+        dh.exchange_token = "99999".into();
+        let (rows, mismatches) = join(vec![nuv], vec![dh]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].availability(), Availability::DataOnly);
+        assert_eq!(mismatches.len(), 1);
+        let m = &mismatches[0];
+        assert_eq!(m.field, "exchange token");
+        assert_eq!((m.nuvama.as_str(), m.dhan.as_str()), ("1594", "99999"));
+        assert!(m.outcome().contains("data only"));
     }
 
     #[test]

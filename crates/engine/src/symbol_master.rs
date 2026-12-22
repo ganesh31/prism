@@ -47,7 +47,8 @@ pub async fn download(
     for m in mismatches.iter().take(LOGGED_MISMATCHES) {
         tracing::warn!(
             instrument = %m.key, field = m.field, nuvama = %m.nuvama, dhan = %m.dhan,
-            "the brokers' files disagree; using Dhan's value"
+            outcome = m.outcome(),
+            "the brokers' files disagree"
         );
     }
     if mismatches.len() > LOGGED_MISMATCHES {

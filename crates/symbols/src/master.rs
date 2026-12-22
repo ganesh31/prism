@@ -170,11 +170,18 @@ impl Symbols {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(master);
     }
 
-    /// Whether an order for `key` may be placed on `today` (IST).
+    /// Whether an order for `key` may be placed on `today` (IST). An NFO
+    /// contract a refresh dropped because it expired is still `Expired`:
+    /// its symbol names its expiry.
     pub fn check(&self, key: &InstrumentKey, today: NaiveDate) -> Result<(), NotTradable> {
         match self.current().get(key) {
-            None => Err(NotTradable::Unknown),
             Some(i) => i.tradable(today),
+            None => match crate::expiry_in_symbol(&key.symbol) {
+                Some(e) if key.exchange == Exchange::Nfo && e < today => {
+                    Err(NotTradable::Expired(e))
+                }
+                _ => Err(NotTradable::Unknown),
+            },
         }
     }
 }
@@ -301,6 +308,22 @@ mod tests {
         assert_eq!(s.check(&idx, day(20)), Err(NotTradable::DataOnly));
         let none = InstrumentKey::new(Exchange::Nse, "NOSUCH");
         assert_eq!(s.check(&none, day(20)), Err(NotTradable::Unknown));
+    }
+
+    #[test]
+    fn a_contract_dropped_on_expiry_is_still_expired() {
+        // After a refresh on 30 Dec the 29 Dec contracts are gone.
+        let rows = joined().0.into_iter().filter(|i| !i.is_expired(day(30)));
+        let s = Symbols::new(SymbolMaster::new(rows.collect()));
+        let fut = InstrumentKey::new(Exchange::Nfo, "NIFTY29DEC26FUT");
+        assert!(s.current().get(&fut).is_none());
+        assert_eq!(s.check(&fut, day(30)), Err(NotTradable::Expired(day(29))));
+        // A future date not in the table is unknown, and so is the same
+        // symbol on another exchange.
+        let later = InstrumentKey::new(Exchange::Nfo, "NIFTY26JAN27FUT");
+        assert_eq!(s.check(&later, day(30)), Err(NotTradable::Unknown));
+        let wrong = InstrumentKey::new(Exchange::Nse, "NIFTY29DEC26FUT");
+        assert_eq!(s.check(&wrong, day(30)), Err(NotTradable::Unknown));
     }
 
     #[test]

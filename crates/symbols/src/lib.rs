@@ -50,6 +50,31 @@ pub(crate) fn derivative_symbol(
     }
 }
 
+/// The expiry an in-scope derivative symbol names, if it is one: the
+/// inverse of [`derivative_symbol`], checked by building the symbol again.
+/// A refresh drops expired contracts, so this is how an order for one is
+/// still told it expired rather than that the symbol is unknown, across
+/// refreshes and restarts, without keeping old rows.
+pub(crate) fn expiry_in_symbol(symbol: &str) -> Option<NaiveDate> {
+    let (underlying, rest) = UNDERLYINGS
+        .iter()
+        .find_map(|u| symbol.strip_prefix(u).map(|r| (*u, r)))?;
+    let (date, tail) = (rest.get(..7)?, rest.get(7..)?);
+    let expiry = NaiveDate::parse_from_str(date, "%d%b%y").ok()?;
+    let option = match tail {
+        "FUT" => None,
+        _ => {
+            let kind = match tail.get(tail.len().checked_sub(2)?..)? {
+                "CE" => prism_core::OptionType::Call,
+                "PE" => prism_core::OptionType::Put,
+                _ => return None,
+            };
+            Some((Decimal::from_str(&tail[..tail.len() - 2]).ok()?, kind))
+        }
+    };
+    (derivative_symbol(underlying, expiry, option) == symbol).then_some(expiry)
+}
+
 /// A decimal field, or `None` when blank.
 pub(crate) fn decimal(field: &str) -> Option<Decimal> {
     let f = field.trim();
@@ -89,6 +114,21 @@ mod tests {
             derivative_symbol("BANKNIFTY", d, Some((dec!(101.250), OptionType::Put))),
             "BANKNIFTY29DEC26101.25PE"
         );
+    }
+
+    #[test]
+    fn the_expiry_is_read_back_from_a_symbol() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 29);
+        assert_eq!(expiry_in_symbol("NIFTY29DEC26FUT"), d);
+        assert_eq!(expiry_in_symbol("NIFTY29DEC2624000CE"), d);
+        assert_eq!(expiry_in_symbol("BANKNIFTY29DEC26101.25PE"), d);
+        // Not one of ours, or not in the canonical form.
+        assert_eq!(expiry_in_symbol("INFY"), None);
+        assert_eq!(expiry_in_symbol("FINNIFTY29DEC26FUT"), None);
+        assert_eq!(expiry_in_symbol("NIFTY29DEC26"), None);
+        assert_eq!(expiry_in_symbol("NIFTY29DEC2624000.0CE"), None);
+        assert_eq!(expiry_in_symbol("NIFTY31FEB27FUT"), None);
+        assert_eq!(expiry_in_symbol("NIFTY29DEC26XX"), None);
     }
 
     #[test]
