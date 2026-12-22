@@ -5,10 +5,12 @@
 //!    login, in memory only, valid for 10 minutes, and answers with
 //!    Nuvama's login page, which the command opens in your browser.
 //! 2. After you log in, Nuvama redirects to `GET /nuvama/callback` with
-//!    `request_id`. The callback is accepted only while the pending login
-//!    exists, and the first one uses it up (docs/adr/0005, amended in M2).
+//!    `request_id`. The callback is accepted only as a page load, while the
+//!    pending login exists; the first login that succeeds uses it up, and
+//!    one that fails leaves it in place (docs/adr/0005, amended in M2).
 //! 3. The engine runs Nuvama's two session calls, stores the session in
-//!    `nuvama.session_token` and starts using it.
+//!    `nuvama.session_token` and starts using it. If the account differs
+//!    from the last session's, the page and the log say so.
 
 use crate::{Shared, error, unauthorized};
 use axum::{
@@ -68,9 +70,18 @@ pub async fn start(
 /// admits it.
 pub async fn nuvama_callback(
     State(st): State<Shared>,
+    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let (status, message) = finish(&st, &query).await;
+    let (status, message) = if is_page_load(&headers) {
+        finish(&st, &query).await
+    } else {
+        tracing::warn!("refused a Nuvama callback that was not a page load");
+        (
+            StatusCode::FORBIDDEN,
+            "The login callback opens only as a page in your browser.".into(),
+        )
+    };
     let title = if status.is_success() {
         "Logged in to Nuvama"
     } else {
@@ -85,11 +96,21 @@ pub async fn nuvama_callback(
     )
 }
 
+/// Nuvama's redirect is a top-level navigation. A browser marks an image,
+/// script, frame or `fetch` request from another page with another
+/// `Sec-Fetch-Dest`, so those are refused. A client that sends no such
+/// header (an older browser, curl) is let through.
+fn is_page_load(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-dest")
+        .is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"document"))
+}
+
 /// The callback's work; the answer is the status and the sentence to show.
 async fn finish(st: &crate::AppState, query: &HashMap<String, String>) -> (StatusCode, String) {
-    // The pending login is used up first, so even a callback that fails
-    // below can never be replayed.
-    if let Err(refused) = st.pending.take(NUVAMA_ID, Utc::now()) {
+    // Checked, not used up: a callback that fails below leaves the pending
+    // login in place, so a junk request cannot spoil your login.
+    if let Err(refused) = st.pending.check(NUVAMA_ID, Utc::now()) {
         tracing::warn!(%refused, "refused a Nuvama callback");
         return (StatusCode::FORBIDDEN, refused.to_string());
     }
@@ -117,6 +138,13 @@ async fn finish(st: &crate::AppState, query: &HashMap<String, String>) -> (Statu
             return (StatusCode::BAD_GATEWAY, e.to_string());
         }
     };
+    // Only one login succeeds per pending login, even if two callbacks
+    // raced through the check above.
+    if let Err(refused) = st.pending.take(NUVAMA_ID, Utc::now()) {
+        tracing::warn!(%refused, "refused a Nuvama callback after its login");
+        return (StatusCode::FORBIDDEN, refused.to_string());
+    }
+    let changed = account_changed(st.nuvama.account_id().as_deref(), &session.account_id);
     if let Err(e) = store_session(st.secrets.as_ref(), &session.to_json()) {
         tracing::error!(%e, "could not store the Nuvama session");
         return (
@@ -131,10 +159,25 @@ async fn finish(st: &crate::AppState, query: &HashMap<String, String>) -> (Statu
         status = ?st.nuvama.session_status(),
         "Nuvama logged in"
     );
+    if changed {
+        tracing::warn!("this Nuvama session is for a different account than the last one");
+        return (StatusCode::OK, ACCOUNT_CHANGED.into());
+    }
     (
         StatusCode::OK,
         "The session is stored. You can close this tab.".into(),
     )
+}
+
+const ACCOUNT_CHANGED: &str = "The session is stored, but it is for a different Nuvama account \
+     than the last one. If you did not just log in to another account, run \
+     `prism-engine login nuvama` again.";
+
+/// A new session for another account than the stored one. That is expected
+/// if you switched accounts; otherwise another page may have sent its own
+/// request id.
+fn account_changed(previous: Option<&str>, new: &str) -> bool {
+    previous.is_some_and(|p| p != new)
 }
 
 fn store_session(store: &dyn SecretStore, json: &str) -> prism_secrets::SecretResult<()> {
@@ -239,14 +282,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_callback_uses_up_the_pending_login() {
+    async fn a_failed_callback_leaves_the_pending_login() {
         let st = crate::tests::state("k");
         st.pending.start(NUVAMA_ID, Utc::now());
-        // No request id: refused, and the pending login is gone.
+        // No request id: refused, but the pending login is still there.
         let (status, _) = finish(&st, &query(&[])).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, _) = finish(&st, &query(&[("request_id", "r1")])).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = finish(&st, &query(&[])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(st.pending.check(NUVAMA_ID, Utc::now()), Ok(()));
+    }
+
+    #[test]
+    fn only_a_page_load_reaches_the_callback() {
+        let with = |dest: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("sec-fetch-dest", dest.parse().unwrap());
+            is_page_load(&h)
+        };
+        assert!(with("document"));
+        assert!(with("Document"));
+        assert!(!with("image"));
+        assert!(!with("script"));
+        assert!(!with("iframe"));
+        assert!(!with("empty"));
+        assert!(is_page_load(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn a_different_account_is_flagged() {
+        assert!(!account_changed(None, "ACC1"));
+        assert!(!account_changed(Some("ACC1"), "ACC1"));
+        assert!(account_changed(Some("ACC1"), "ACC2"));
     }
 
     #[test]

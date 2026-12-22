@@ -1,5 +1,5 @@
 info:
-  name: Callback without a request id uses up the pending login
+  name: Callback without a request id leaves the pending login
   type: http
   seq: 2
 

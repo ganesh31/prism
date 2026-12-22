@@ -35,7 +35,7 @@ cd bruno && bru run --env local
 | `02-orders` | A paper order fills; a retry with the same tag returns the same order; the order book holds it once; the position book shows it. |
 | `03-errors` | A wrong API key gets `401 invalid_api_key`; quantity and order value over the risk limits get `422 risk_limit`. |
 | `04-kill-switch` | Halting refuses orders with `503 kill_switch`; resuming lifts it. The run always ends resumed. |
-| `05-login` | Starting a Nuvama login answers with its login page; a callback without a request id uses up the pending login, so the next one gets `403`; a broker without a browser login gets `404 unknown_broker`. Needs `nuvama.api_key` and `nuvama.api_secret` stored. Nothing here reaches Nuvama. |
+| `05-login` | Starting a Nuvama login answers with its login page; a callback without a request id gets `400` and leaves the pending login; a callback loaded as an image (`Sec-Fetch-Dest: image`) gets `403`; a broker without a browser login gets `404 unknown_broker`. Needs `nuvama.api_key` and `nuvama.api_secret` stored. Nothing here reaches Nuvama. |
 
 The order run places real paper orders and leaves an INFY MIS long position
 in the engine's paper broker, which lasts until the engine restarts.
