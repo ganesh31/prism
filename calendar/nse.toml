@@ -6,12 +6,13 @@
 #
 # The 2026 data is ported from OpenAlgo (https://github.com/marketcalls/openalgo,
 # AGPL-3.0), database/market_calendar_db.py, shipped_holidays_2026, at commit
-# 701f303, and checked against the NSE circulars cited on each entry.
+# 701f303, and checked against the NSE circulars cited on each entry. The 2027
+# data comes straight from NSE's circulars.
 #
 # Times are IST. `cash` is NSE equity (and its indices); `fno` is NSE equity
 # derivatives (NFO).
 
-years = [2026]
+years = [2026, 2027]
 
 # Normal weekday session times, each from its date until the next entry.
 [[regular]]
@@ -31,7 +32,8 @@ cash = ["09:15", "15:30"]
 fno = ["09:15", "15:45"]
 source = "https://nsearchives.nseindia.com/content/circulars/FAOP77356.zip (F&O to 15:45 from 7 December 2026)"
 
-# Weekdays the market is closed. Cash and F&O close together on every 2026 holiday.
+# Weekdays the market is closed. Cash and F&O close together on every 2026 and
+# 2027 holiday.
 [[holiday]]
 date = 2026-01-15
 name = "Municipal Corporation Election - Maharashtra"
@@ -111,6 +113,58 @@ source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
 date = 2026-12-25
 name = "Christmas"
 source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2027-01-26
+name = "Republic Day"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
+
+[[holiday]]
+date = 2027-03-10
+name = "Id-Ul-Fitr (Ramadan Eid)"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
+
+[[holiday]]
+date = 2027-03-22
+name = "Holi"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
+
+[[holiday]]
+date = 2027-03-26
+name = "Good Friday"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
+
+[[holiday]]
+date = 2027-04-14
+name = "Dr. Baba Saheb Ambedkar Jayanti"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
+
+[[holiday]]
+date = 2027-04-15
+name = "Shri Ram Navami"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
+
+[[holiday]]
+date = 2027-04-19
+name = "Shri Mahavir Jayanti"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
+
+[[holiday]]
+date = 2027-05-17
+name = "Bakri Id"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
+
+[[holiday]]
+date = 2027-06-16
+name = "Muharram"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
+
+# Muhurat trading runs this day. Replace this entry with a [[special]] one when
+# NSE announces the session times.
+[[holiday]]
+date = 2027-10-29
+name = "Diwali Laxmi Pujan"
+source = "https://nsearchives.nseindia.in/content/circulars/CMTR78111.pdf and https://nsearchives.nseindia.in/content/circulars/FAOP78112.pdf"
 
 # Sessions on days that are otherwise closed, or at other times.
 [[special]]
