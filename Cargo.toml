@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/broker",
     "crates/broker-dhan",
+    "crates/broker-nuvama",
     "crates/feed",
     "crates/oms",
     "crates/store",
@@ -29,6 +30,7 @@ prism-oms = { path = "crates/oms" }
 prism-store = { path = "crates/store" }
 prism-secrets = { path = "crates/secrets" }
 prism-broker-dhan = { path = "crates/broker-dhan" }
+prism-broker-nuvama = { path = "crates/broker-nuvama" }
 prism-calendar = { path = "crates/calendar" }
 prism-feed = { path = "crates/feed" }
 prism-symbols = { path = "crates/symbols" }
@@ -50,6 +52,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 directories = "6"
+open = "5"
 getrandom = "0.4"
 keyring = "4"
 rpassword = "7"

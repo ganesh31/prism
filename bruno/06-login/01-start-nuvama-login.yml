@@ -1,0 +1,33 @@
+info:
+  name: Start a Nuvama login
+  type: http
+  seq: 1
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/login/nuvama"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.broker
+      operator: eq
+      value: nuvama
+    - expression: res.body.login_url
+      operator: startsWith
+      value: https://www.nuvamawealth.com/api-connect/login?api_key=
+    - expression: res.body.expires_at
+      operator: isString
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

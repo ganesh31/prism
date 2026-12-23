@@ -35,7 +35,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | --- | --- | --- | --- | --- |
 | P-06 | Symbol master: Nuvama and Dhan loaders in OpenAlgo's symbol format, join on exchange token (Dhan wins on lot and tick size), NIFTY and BANKNIFTY indices as data only, 08:00 IST refresh, search and `GET /api/v1/search` | Symbol master | P-03 | Done |
 | P-38 | Market calendar: `calendar/nse.toml` of holidays and special sessions, seeded from OpenAlgo's 2026 data; trading day and session times | Feed bus, candles and replay | P-03 | Done |
-| P-07 | Nuvama guided login: `nuvama.api_key` and `nuvama.api_secret`, vendor session, request id, session in keychain, `prism-engine login nuvama`, `/nuvama/callback` bound to a one-time pending login (10 min) | Broker login and secrets | P-04 | To do |
+| P-07 | Nuvama guided login: `nuvama.api_key` and `nuvama.api_secret`, vendor session, request id, session in keychain, `prism-engine login nuvama`, `/nuvama/callback` bound to a one-time pending login (10 min) | Broker login and secrets | P-04 | Done |
 | P-08 | Nuvama live ticks: TCP feed, whole symbol set in one batched request, 30 s heartbeat, reconnect after 180 s of silence with backoff | Nuvama data | P-02, P-07, P-38 | To do |
 | P-09 | Nuvama history: up to 60 days 1m and 5 years daily, newest first, bar-close to bar-start, gap fill, fallback warning, `GET /api/v1/history` | Nuvama data | P-03, P-06, P-07 | To do |
 | P-10 | Feed bus and latest-price map; latest price values MARKET and SL-M orders in the risk checks | Feed bus, candles and replay | P-02 | Done |
@@ -76,7 +76,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | --- | --- | --- | --- | --- |
 | P-19 | REST endpoints and error codes (search and history come from P-06 and P-09), including `broker_not_active` and switching the active broker with the open-orders warning | Engine API | P-37, P-13, P-15 | To do |
 | P-20 | WebSocket `/ws`: tick, candle, order, position, risk, status | Engine API | P-10, P-13 | To do |
-| P-21 | Login API for the app: start a broker's login and read its status (the Nuvama callback itself is built in P-07) | Broker login and secrets | P-07 | To do |
+| P-21 | Login API for the app: read each broker's login status (starting a login, `POST /api/v1/login/{broker}`, and the Nuvama callback are built in P-07) | Broker login and secrets | P-07 | To do |
 
 ## M5 · Desktop app
 

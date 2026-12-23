@@ -15,6 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::broadcast;
 
+mod pending;
+pub use pending::{CallbackRefused, PENDING_LOGIN_TTL, PendingLogins};
+
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
     #[error("not logged in or token expired")]

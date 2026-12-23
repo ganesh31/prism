@@ -1,0 +1,609 @@
+{
+  "status": 200,
+  "app_id_key": "REDACTED-app-id-key",
+  "body": {
+    "appID": "REDACTED-appID",
+    "config": {
+      "app": 0,
+      "bseExp": 0,
+      "exp": 0,
+      "info": 0
+    },
+    "data": {
+      "auth": "REDACTED-auth",
+      "lgnData": {
+        "accTyp": "EQ",
+        "accs": {
+          "appCode": {
+            "digit": "REDACTED-digit",
+            "secretKey": "REDACTED-secretKey",
+            "time": "REDACTED-time"
+          },
+          "bseMfstwt": true,
+          "cdslAuToSl": false,
+          "cdslEsFlg": false,
+          "emailCnsnt": false,
+          "eml": "REDACTED-eml",
+          "empOrDependent": "REDACTED-empOrDependent",
+          "eqAccID": "REDACTED-eqAccID",
+          "eqAccName": "REDACTED-eqAccName",
+          "eqAlgoClnt": "REDACTED-eqAlgoClnt",
+          "eqBrId": "REDACTED-eqBrId",
+          "eqBrk": "REDACTED-eqBrk",
+          "eqBrkCode": "REDACTED-eqBrkCode",
+          "eqDob": "REDACTED-eqDob",
+          "eqEmpCat": "REDACTED-eqEmpCat",
+          "eqRmRt": "REDACTED-eqRmRt",
+          "eqstwt": true,
+          "etotpSwitch": true,
+          "invAccountDetails": {
+            "invOnlyAcc": false
+          },
+          "llt": "REDACTED-llt",
+          "mfInf": false,
+          "mfRiskProfile": "REDACTED-mfRiskProfile",
+          "mobCnsnt": false,
+          "mobile": "REDACTED-mobile",
+          "pan": "REDACTED-pan",
+          "prfId": "REDACTED-prfId",
+          "rstpwd": false,
+          "rstusr": false,
+          "totpCode": {
+            "digit": "REDACTED-digit",
+            "etotpEnabled": false,
+            "secretKey": "REDACTED-secretKey",
+            "time": "REDACTED-time"
+          },
+          "ucmCd": "REDACTED-ucmCd",
+          "uid": "REDACTED-uid",
+          "wtspCnsnt": "REDACTED-wtspCnsnt"
+        },
+        "cnsntLst": [],
+        "dfPrds": {
+          "BCD": {
+            "by": "REDACTED-by",
+            "sl": "REDACTED-sl"
+          },
+          "BFO": {
+            "by": "REDACTED-by",
+            "sl": "REDACTED-sl"
+          },
+          "BSE": {
+            "by": "REDACTED-by",
+            "sl": "REDACTED-sl"
+          },
+          "CDS": {
+            "by": "REDACTED-by",
+            "sl": "REDACTED-sl"
+          },
+          "NFO": {
+            "by": "REDACTED-by",
+            "sl": "REDACTED-sl"
+          },
+          "NSE": {
+            "by": "REDACTED-by",
+            "sl": "REDACTED-sl"
+          }
+        },
+        "encrTkn": "REDACTED-encrTkn",
+        "excs": [
+          "REDACTED-excs",
+          "REDACTED-excs",
+          "REDACTED-excs"
+        ],
+        "gtdGtcValDays": "REDACTED-gtdGtcValDays",
+        "kraRegComplete": "REDACTED-kraRegComplete",
+        "logoLnk": "REDACTED-logoLnk",
+        "marginPledgeBannerDetails": {
+          "bannerApplicable": false
+        },
+        "mfSegmentFlag": true,
+        "mndtryCnsts": [
+          {
+            "accType": "REDACTED-accType",
+            "mdtry": true,
+            "name": "REDACTED-name"
+          }
+        ],
+        "mndtryLoginCnsts": [],
+        "mrgSts": "REDACTED-mrgSts",
+        "mtf": {
+          "popFl": "REDACTED-popFl",
+          "sts": "REDACTED-sts"
+        },
+        "newMtf": {
+          "popFl": "REDACTED-popFl",
+          "sts": "REDACTED-sts"
+        },
+        "ordTypes": [
+          {
+            "key": "REDACTED-key",
+            "value": "REDACTED-value"
+          },
+          {
+            "key": "REDACTED-key",
+            "value": "REDACTED-value"
+          },
+          {
+            "key": "REDACTED-key",
+            "value": "REDACTED-value"
+          },
+          {
+            "key": "REDACTED-key",
+            "value": "REDACTED-value"
+          }
+        ],
+        "orderSlicingLimit": 0,
+        "panAadhaarLinked": "REDACTED-panAadhaarLinked",
+        "prds": [
+          {
+            "exc": "REDACTED-exc",
+            "prd": [
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "prd": [
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "prd": [
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "prd": [
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "prd": [
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "prd": [
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              },
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": [
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  },
+                  {
+                    "dpNm": "REDACTED-dpNm",
+                    "vaVal": "REDACTED-vaVal"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "prd": [
+              {
+                "prdDpNm": "REDACTED-prdDpNm",
+                "prdVal": "REDACTED-prdVal",
+                "validity": []
+              }
+            ]
+          }
+        ],
+        "productsAlias": [
+          {
+            "key": "REDACTED-key",
+            "value": "REDACTED-value"
+          },
+          {
+            "key": "REDACTED-key",
+            "value": "REDACTED-value"
+          },
+          {
+            "key": "REDACTED-key",
+            "value": "REDACTED-value"
+          },
+          {
+            "key": "REDACTED-key",
+            "value": "REDACTED-value"
+          }
+        ],
+        "quarterlySettlementDetails": {
+          "bannerApplicable": false
+        },
+        "reqId": "REDACTED-reqId",
+        "srcVendor": "REDACTED-srcVendor",
+        "sts": "REDACTED-sts",
+        "typ": "REDACTED-typ",
+        "url": "REDACTED-url",
+        "val": [
+          {
+            "exc": "REDACTED-exc",
+            "validity": [
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              },
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              },
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "validity": [
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              },
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              },
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              },
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "validity": [
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              },
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "validity": [
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              },
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "validity": [
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              },
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              }
+            ]
+          },
+          {
+            "exc": "REDACTED-exc",
+            "validity": [
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              },
+              {
+                "dpNm": "REDACTED-dpNm",
+                "vaVal": "REDACTED-vaVal"
+              }
+            ]
+          }
+        ],
+        "vndSrc": "REDACTED-vndSrc"
+      },
+      "type": "REDACTED-type"
+    },
+    "msgID": "REDACTED-msgID",
+    "srvTm": 0
+  }
+}
