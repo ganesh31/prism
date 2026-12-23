@@ -331,15 +331,18 @@ mod tests {
     #[test]
     fn the_built_in_file_parses() {
         let cal = Calendar::nse();
-        assert_eq!(cal.years().collect::<Vec<_>>(), [2026]);
+        assert_eq!(cal.years().collect::<Vec<_>>(), [2026, 2027]);
     }
 
     #[test]
-    fn the_2026_list_matches_the_circulars() {
+    fn the_holiday_lists_match_the_circulars() {
         let cal = Calendar::nse();
-        // 15 in NSE/FAOP/71777, plus 15 January from NSE/FAOP/72262; all
-        // on weekdays (weekend holidays are not listed).
-        assert_eq!(cal.holidays.len(), 16);
+        let count = |year| cal.holidays.keys().filter(|d| d.year() == year).count();
+        // 15 in NSE/FAOP/71777, plus 15 January from NSE/FAOP/72262.
+        assert_eq!(count(2026), 16);
+        // 10 in NSE/CMTR/78111 and NSE/FAOP/78112.
+        assert_eq!(count(2027), 10);
+        // All on weekdays: weekend holidays are not listed.
         for d in cal.holidays.keys() {
             assert!(!matches!(d.weekday(), Weekday::Sat | Weekday::Sun), "{d}");
         }
@@ -361,6 +364,23 @@ mod tests {
             cal.day(d(2026, 1, 15), Segment::Cash),
             Day::Closed { .. }
         ));
+    }
+
+    #[test]
+    fn a_2027_holiday_is_closed_and_other_weekdays_trade() {
+        let cal = Calendar::nse();
+        // Muhurat day too, until NSE announces its session times.
+        for date in [d(2027, 3, 22), d(2027, 6, 16), d(2027, 10, 29)] {
+            for seg in [Segment::Cash, Segment::Fno] {
+                assert!(matches!(
+                    cal.day(date, seg),
+                    Day::Closed { holiday: Some(_) }
+                ));
+            }
+        }
+        let close = |seg| open(cal.day(d(2027, 1, 1), seg)).close;
+        assert_eq!(close(Segment::Cash), hm(15, 30));
+        assert_eq!(close(Segment::Fno), hm(15, 45));
     }
 
     #[test]
@@ -430,17 +450,17 @@ mod tests {
     #[test]
     fn a_year_outside_the_file_is_unknown_not_guessed() {
         let cal = Calendar::nse();
-        assert_eq!(cal.day(d(2027, 1, 4), Segment::Cash), Day::Unknown);
+        assert_eq!(cal.day(d(2028, 1, 3), Segment::Cash), Day::Unknown);
         assert_eq!(cal.day(d(2025, 12, 31), Segment::Fno), Day::Unknown);
         // Callers that must go on get a normal weekday, flagged as assumed.
-        let (day, assumed) = cal.day_or_regular(d(2027, 1, 4), Segment::Fno);
+        let (day, assumed) = cal.day_or_regular(d(2028, 1, 3), Segment::Fno);
         assert!(assumed);
         assert_eq!(open(day).close, hm(15, 45));
         // The latest times, for a year before the file's first entry too.
         let (day, assumed) = cal.day_or_regular(d(2025, 12, 31), Segment::Fno);
         assert!(assumed);
         assert_eq!(open(day).close, hm(15, 45));
-        let (day, assumed) = cal.day_or_regular(d(2027, 1, 2), Segment::Cash);
+        let (day, assumed) = cal.day_or_regular(d(2028, 1, 1), Segment::Cash);
         assert!(assumed);
         assert_eq!(day, Day::Closed { holiday: None });
         assert!(!cal.day_or_regular(d(2026, 12, 21), Segment::Cash).1);
@@ -472,7 +492,7 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            cal.is_open(utc("2027-01-04T05:00:00Z"), Segment::Cash),
+            cal.is_open(utc("2028-01-03T05:00:00Z"), Segment::Cash),
             None
         );
     }

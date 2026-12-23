@@ -10,9 +10,6 @@ pub struct RiskLimits {
     pub max_quantity: u32,
     /// Largest value (quantity x price) of one order, in rupees.
     pub max_order_value: Decimal,
-    /// Reject MARKET orders when no last price is known to value them.
-    /// SL-M orders are rejected without one whatever this says.
-    pub require_price_for_market: bool,
 }
 
 impl Default for RiskLimits {
@@ -20,7 +17,6 @@ impl Default for RiskLimits {
         Self {
             max_quantity: 5_000,
             max_order_value: Decimal::from(200_000),
-            require_price_for_market: true,
         }
     }
 }
@@ -55,23 +51,14 @@ impl RiskLimits {
             // Valued at the last price only: an SL-M fills at market, so
             // its trigger price says nothing about the fill.
             OrderType::Market | OrderType::StopLossMarket => last_price,
-        };
-        match price {
-            Some(p) => {
-                let value = p * Decimal::from(req.quantity);
-                if value > self.max_order_value {
-                    return Err(RiskError::OrderValue {
-                        value,
-                        max: self.max_order_value,
-                    });
-                }
-            }
-            None if self.require_price_for_market
-                || req.order_type == OrderType::StopLossMarket =>
-            {
-                return Err(RiskError::NoPrice);
-            }
-            None => {}
+        }
+        .ok_or(RiskError::NoPrice)?;
+        let value = price * Decimal::from(req.quantity);
+        if value > self.max_order_value {
+            return Err(RiskError::OrderValue {
+                value,
+                max: self.max_order_value,
+            });
         }
         Ok(())
     }
@@ -84,30 +71,33 @@ mod tests {
     use rust_decimal_macros::dec;
 
     #[test]
-    fn the_market_opt_out_does_not_cover_slm() {
-        let limits = RiskLimits {
-            require_price_for_market: false,
-            ..RiskLimits::default()
-        };
-        let mut order = limit_buy(10, dec!(1));
-        order.price = None;
-        order.order_type = OrderType::Market;
-        assert!(limits.check(&order, None).is_ok());
-        order.order_type = OrderType::StopLossMarket;
-        order.trigger_price = Some(dec!(1500));
-        assert!(matches!(
-            limits.check(&order, None),
-            Err(RiskError::NoPrice)
-        ));
-        assert!(limits.check(&order, Some(dec!(1500))).is_ok());
+    fn market_and_slm_always_need_a_last_price() {
+        let limits = RiskLimits::default();
+        for order_type in [OrderType::Market, OrderType::StopLossMarket] {
+            // The order's own prices never stand in for it.
+            let mut order = limit_buy(10, dec!(1));
+            order.order_type = order_type;
+            order.trigger_price = Some(dec!(1500));
+            assert!(matches!(
+                limits.check(&order, None),
+                Err(RiskError::NoPrice)
+            ));
+            assert!(limits.check(&order, Some(dec!(1500))).is_ok());
+            assert!(matches!(
+                limits.check(&order, Some(dec!(90000))),
+                Err(RiskError::OrderValue { .. })
+            ));
+        }
     }
 
     #[test]
     fn stored_row_with_missing_fields_takes_defaults() {
-        let partial: RiskLimits = serde_json::from_str(r#"{"max_quantity": 100}"#).unwrap();
+        // A field of an older version is ignored.
+        let partial: RiskLimits =
+            serde_json::from_str(r#"{"max_quantity": 100, "require_price_for_market": false}"#)
+                .unwrap();
         assert_eq!(partial.max_quantity, 100);
         assert_eq!(partial.max_order_value, dec!(200000));
-        assert!(partial.require_price_for_market);
         let json = serde_json::to_string(&RiskLimits::default()).unwrap();
         assert_eq!(
             serde_json::from_str::<RiskLimits>(&json).unwrap(),
