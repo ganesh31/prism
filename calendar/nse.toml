@@ -1,0 +1,128 @@
+# NSE trading calendar (docs/SPEC.md, Feed bus, candles and replay: Market calendar).
+#
+# Edited by hand. Each year's holidays are added from NSE's circulars when they
+# are published (usually mid-December) and checked at each release. A date in a
+# year not listed under `years` is unknown, never guessed.
+#
+# The 2026 data is ported from OpenAlgo (https://github.com/marketcalls/openalgo,
+# AGPL-3.0), database/market_calendar_db.py, shipped_holidays_2026, at commit
+# 701f303, and checked against the NSE circulars cited on each entry.
+#
+# Times are IST. `cash` is NSE equity (and its indices); `fno` is NSE equity
+# derivatives (NFO).
+
+years = [2026]
+
+# Normal weekday session times, each from its date until the next entry.
+[[regular]]
+from = 2026-01-01
+cash = ["09:15", "15:30"]
+fno = ["09:15", "15:30"]
+
+[[regular]]
+from = 2026-08-03
+cash = ["09:15", "15:30"]
+fno = ["09:15", "15:40"]
+source = "NSE/FAOP/74467 of 29 May 2026 (F&O to 15:40 from 3 August 2026), read from https://flattrade.in/kosh/wp-content/uploads/2026/05/FAOP74467.pdf"
+
+[[regular]]
+from = 2026-12-07
+cash = ["09:15", "15:30"]
+fno = ["09:15", "15:45"]
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP77356.zip (F&O to 15:45 from 7 December 2026)"
+
+# Weekdays the market is closed. Cash and F&O close together on every 2026 holiday.
+[[holiday]]
+date = 2026-01-15
+name = "Municipal Corporation Election - Maharashtra"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP72262.pdf"
+
+[[holiday]]
+date = 2026-01-26
+name = "Republic Day"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-03-03
+name = "Holi"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-03-26
+name = "Shri Ram Navami"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-03-31
+name = "Shri Mahavir Jayanti"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-04-03
+name = "Good Friday"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-04-14
+name = "Dr. Baba Saheb Ambedkar Jayanti"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-05-01
+name = "Maharashtra Day"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-05-28
+name = "Bakri Id"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-06-26
+name = "Muharram"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-09-14
+name = "Ganesh Chaturthi"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-10-02
+name = "Mahatma Gandhi Jayanti"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-10-20
+name = "Dussehra"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-11-10
+name = "Diwali Balipratipada"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-11-24
+name = "Prakash Gurpurb Sri Guru Nanak Dev"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+[[holiday]]
+date = 2026-12-25
+name = "Christmas"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
+
+# Sessions on days that are otherwise closed, or at other times.
+[[special]]
+date = 2026-02-01
+name = "Union Budget 2026"
+cash = ["09:15", "15:30"]
+fno = ["09:15", "15:30"]
+source = "https://nsearchives.nseindia.com/content/circulars/CMTR72349.pdf and https://nsearchives.nseindia.com/content/circulars/FAOP72352.pdf"
+
+[[special]]
+date = 2026-11-08
+name = "Diwali Laxmi Pujan (Muhurat Trading)"
+cash = ["14:20", "15:30"]
+fno = ["14:20", "15:40"]
+source = "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf and https://nsearchives.nseindia.com/content/circulars/FAOP76940.pdf"
