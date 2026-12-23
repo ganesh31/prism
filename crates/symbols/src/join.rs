@@ -2,7 +2,7 @@
 
 use crate::{SymbolError, UNDERLYINGS};
 use prism_core::{Exchange, Instrument, InstrumentKey, InstrumentKind};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A field the two files disagree on for one contract. Dhan's value is
 /// kept for lot and tick size (Dhan takes the orders). A disagreement on
@@ -76,50 +76,95 @@ pub fn complete(nuvama: &[Instrument], dhan: &[Instrument]) -> Result<(), Symbol
     Ok(())
 }
 
-/// Each symbol the two files, taken together, list under more than one
-/// exchange token, by its `EXCHANGE:SYMBOL` name.
-fn token_conflicts(nuvama: &[Instrument], dhan: &[Instrument]) -> BTreeMap<String, Mismatch> {
-    let mut tokens: HashMap<&InstrumentKey, [BTreeSet<&str>; 2]> = HashMap::new();
-    for (side, rows) in [nuvama, dhan].into_iter().enumerate() {
-        for i in rows.iter().filter(|i| i.kind != InstrumentKind::Index) {
-            tokens.entry(&i.key).or_default()[side].insert(&i.exchange_token);
+/// What each side lists under one key: Nuvama's names, then Dhan's.
+type Sides<'a> = [BTreeSet<&'a str>; 2];
+
+/// The contracts whose identity the two files, taken together, leave
+/// unclear: one symbol under several tokens, or one token under several
+/// symbols. Found on the full lists, before any row is matched or dropped.
+#[derive(Default)]
+struct Conflicts {
+    symbols: HashSet<InstrumentKey>,
+    tokens: HashSet<(Exchange, String)>,
+    mismatches: Vec<Mismatch>,
+}
+
+impl Conflicts {
+    fn find(nuvama: &[Instrument], dhan: &[Instrument]) -> Self {
+        let mut by_symbol: HashMap<(Exchange, &str), Sides> = HashMap::new();
+        let mut by_token: HashMap<(Exchange, &str), Sides> = HashMap::new();
+        for (side, rows) in [nuvama, dhan].into_iter().enumerate() {
+            for i in rows.iter().filter(|i| i.kind != InstrumentKind::Index) {
+                let exchange = i.key.exchange;
+                let (symbol, token) = (i.key.symbol.as_str(), i.exchange_token.as_str());
+                by_symbol.entry((exchange, symbol)).or_default()[side].insert(token);
+                by_token.entry((exchange, token)).or_default()[side].insert(symbol);
+            }
         }
+        let unclear = |[n, d]: &Sides| n.union(d).count() > 1;
+        let list = |names: &BTreeSet<&str>| names.iter().copied().collect::<Vec<_>>().join(", ");
+        let mut found = Self::default();
+        for ((exchange, symbol), sides) in by_symbol {
+            if unclear(&sides) {
+                let key = InstrumentKey::new(exchange, symbol);
+                found.symbols.insert(key.clone());
+                found.mismatches.push(Mismatch {
+                    key,
+                    field: "exchange token",
+                    nuvama: list(&sides[0]),
+                    dhan: list(&sides[1]),
+                });
+            }
+        }
+        for ((exchange, token), sides) in by_token {
+            if unclear(&sides)
+                && let Some(symbol) = sides.iter().flatten().next()
+            {
+                found.tokens.insert((exchange, token.to_owned()));
+                found.mismatches.push(Mismatch {
+                    key: InstrumentKey::new(exchange, *symbol),
+                    field: "symbol",
+                    nuvama: list(&sides[0]),
+                    dhan: list(&sides[1]),
+                });
+            }
+        }
+        // Sorted so the log does not depend on hash order.
+        found
+            .mismatches
+            .sort_by_key(|m| (m.key.to_string(), m.field));
+        found
     }
-    let list = |t: &BTreeSet<&str>| t.iter().copied().collect::<Vec<_>>().join(", ");
-    tokens
-        .into_iter()
-        .filter(|(_, [n, d])| n.union(d).count() > 1)
-        .map(|(key, [n, d])| {
-            let mismatch = Mismatch {
-                key: key.clone(),
-                field: "exchange token",
-                nuvama: list(&n),
-                dhan: list(&d),
-            };
-            (key.to_string(), mismatch)
-        })
-        .collect()
+
+    fn involve(&self, i: &Instrument) -> bool {
+        self.symbols.contains(&i.key)
+            || self
+                .tokens
+                .contains(&(i.key.exchange, i.exchange_token.clone()))
+    }
 }
 
 /// One row per contract: rows on both sides merged, the rest kept and
 /// flagged by which id is missing (see [`Instrument::availability`]).
 /// Indices are never joined: Nuvama's index tokens are its own.
 ///
-/// Symbols listed under more than one token are found first, across both
-/// files, so a row that does match on token is quarantined too: no Dhan id
-/// is attached, and Dhan's own rows for the symbol are left out.
+/// Rows in an identity conflict are found first, across both files, so a
+/// row that does match on token is quarantined too: no Dhan id is
+/// attached, and Dhan's own rows in the conflict are left out.
 pub fn join(nuvama: Vec<Instrument>, dhan: Vec<Instrument>) -> (Vec<Instrument>, Vec<Mismatch>) {
-    let conflicts = token_conflicts(&nuvama, &dhan);
+    let conflicts = Conflicts::find(&nuvama, &dhan);
     let mut by_token: HashMap<(Exchange, String), Instrument> = dhan
         .into_iter()
-        .filter(|d| !conflicts.contains_key(&d.key.to_string()))
+        .filter(|d| !conflicts.involve(d))
         .map(|d| ((d.key.exchange, d.exchange_token.clone()), d))
         .collect();
     let mut out = Vec::with_capacity(nuvama.len() + by_token.len());
-    let mut mismatches: Vec<Mismatch> = conflicts.values().cloned().collect();
+    let mut mismatches = conflicts.mismatches.clone();
     for mut n in nuvama {
+        // A match here names the same contract: had the symbols differed,
+        // the token would be in conflict.
         if n.kind != InstrumentKind::Index
-            && !conflicts.contains_key(&n.key.to_string())
+            && !conflicts.involve(&n)
             && let Some(d) = by_token.remove(&(n.key.exchange, n.exchange_token.clone()))
         {
             let mut differ = |field, a: String, b: String| {
@@ -132,13 +177,6 @@ pub fn join(nuvama: Vec<Instrument>, dhan: Vec<Instrument>) -> (Vec<Instrument>,
                     });
                 }
             };
-            if n.key.symbol != d.key.symbol {
-                // One token, two names: which contract Dhan would trade is
-                // unclear, so Dhan's id is not attached.
-                differ("symbol", n.key.symbol.clone(), d.key.symbol.clone());
-                out.push(n);
-                continue;
-            }
             differ("lot size", n.lot_size.to_string(), d.lot_size.to_string());
             differ(
                 "tick size",
@@ -158,8 +196,7 @@ pub fn join(nuvama: Vec<Instrument>, dhan: Vec<Instrument>) -> (Vec<Instrument>,
     let mut rest: Vec<Instrument> = by_token.into_values().collect();
     rest.sort_by_key(|a| a.key.to_string());
     out.extend(rest);
-    // Exact repeats of a row that is not in conflict: keep the first, as
-    // OpenAlgo.
+    // Repeats of one symbol: keep the first, as OpenAlgo.
     let mut seen: HashSet<InstrumentKey> = HashSet::with_capacity(out.len());
     out.retain(|i| seen.insert(i.key.clone()));
     (out, mismatches)
@@ -317,6 +354,44 @@ pub(crate) mod tests {
             assert_eq!(mismatches[0].dhan, "1594, 99999");
         }
         // Dhan alone listing it twice: neither id can be trusted.
+        let (rows, mismatches) = join(vec![], vec![same, other]);
+        assert!(rows.is_empty());
+        assert_eq!(mismatches.len(), 1);
+    }
+
+    #[test]
+    fn a_matching_row_is_quarantined_when_its_token_has_another_name() {
+        let (rows, _) = joined();
+        let infy = get(&rows, Exchange::Nse, "INFY").clone();
+        let mut nuv = infy.clone();
+        nuv.dhan_security_id = None;
+        let mut same = infy;
+        same.nuvama_token = None;
+        let mut other = same.clone();
+        other.key.symbol = "OTHER".into();
+        // Dhan names the token twice: the same answer in either order.
+        for dhan in [
+            vec![same.clone(), other.clone()],
+            vec![other.clone(), same.clone()],
+        ] {
+            let (rows, mismatches) = join(vec![nuv.clone()], dhan);
+            assert_eq!(rows, [nuv.clone()]);
+            assert_eq!(rows[0].availability(), Availability::DataOnly);
+            assert_eq!(mismatches.len(), 1);
+            assert_eq!(mismatches[0].field, "symbol");
+            assert_eq!(mismatches[0].dhan, "INFY, OTHER");
+        }
+        // Nuvama names it twice: both rows stay, neither can be ordered.
+        let mut nuv_other = nuv.clone();
+        nuv_other.key.symbol = "OTHER".into();
+        let (rows, mismatches) = join(vec![nuv_other, nuv], vec![same.clone()]);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|i| i.availability() == Availability::DataOnly)
+        );
+        assert_eq!(mismatches.len(), 1);
+        // Only Dhan lists it: neither name can be trusted.
         let (rows, mismatches) = join(vec![], vec![same, other]);
         assert!(rows.is_empty());
         assert_eq!(mismatches.len(), 1);

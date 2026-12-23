@@ -100,9 +100,10 @@ pub fn parse(csv: impl Read) -> Result<Vec<Instrument>, SymbolError> {
         match instrument(&row) {
             // NSE rows can appear twice, identical. Index tokens are bare
             // (`-29`), so the exchange is part of the key, and only rows in
-            // scope are counted.
+            // scope are counted. A token repeated under another symbol is
+            // not a repeat: both rows are kept for `join` to quarantine.
             Some(Ok(i)) => {
-                if seen.insert((i.key.exchange, i.nuvama_token.clone())) {
+                if seen.insert((i.key.clone(), i.nuvama_token.clone())) {
                     out.push(i);
                 }
             }
@@ -305,6 +306,19 @@ mod tests {
                 .iter()
                 .any(|i| i.key.symbol == "NIFTY" && i.kind == InstrumentKind::Index)
         );
+    }
+
+    #[test]
+    fn a_token_under_two_symbols_keeps_both_rows() {
+        let file = include_str!("../../../testdata/symbols/nuvama_instruments.csv");
+        let infy = file.lines().find(|l| l.starts_with("1594_NSE,")).unwrap();
+        // One exact repeat, dropped, and one row with another symbol, kept.
+        let other = infy.replace(",INFY,", ",OTHER,");
+        assert_ne!(infy, other);
+        let csv = format!("{}\n{infy}\n{other}\n", file.trim_end());
+        let parsed = parse(csv.as_bytes()).unwrap();
+        assert_eq!(parsed.len(), sample().len() + 1);
+        assert_eq!(get(&parsed, Exchange::Nse, "OTHER").exchange_token, "1594");
     }
 
     #[test]
