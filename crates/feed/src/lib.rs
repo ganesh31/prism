@@ -10,10 +10,12 @@
 //! its [`Subscriber`] logs how many and carries on from the oldest tick
 //! still held.
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveTime, Utc, Weekday};
-use prism_core::{InstrumentKey, Tick};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, Utc};
+use prism_calendar::{Calendar, Day, Segment};
+use prism_core::{Exchange, InstrumentKey, Tick};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use tokio::sync::broadcast::{self, error::RecvError};
 
@@ -155,22 +157,30 @@ impl LastPrice for NoPrices {
     }
 }
 
+type InSession = dyn Fn(&InstrumentKey, DateTime<Utc>) -> bool + Send + Sync;
+
 /// The bus's prices for orders, judged by the wall clock and `in_session`.
 pub struct OrderPrices {
     bus: Arc<FeedBus>,
-    in_session: fn(DateTime<Utc>) -> bool,
+    in_session: Box<InSession>,
 }
 
 impl OrderPrices {
-    pub fn new(bus: Arc<FeedBus>, in_session: fn(DateTime<Utc>) -> bool) -> Self {
-        Self { bus, in_session }
+    pub fn new(
+        bus: Arc<FeedBus>,
+        in_session: impl Fn(&InstrumentKey, DateTime<Utc>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            bus,
+            in_session: Box::new(in_session),
+        }
     }
 }
 
 impl LastPrice for OrderPrices {
     fn last_price(&self, key: &InstrumentKey) -> Option<Decimal> {
         let now = Utc::now();
-        self.bus.price_at(key, now, (self.in_session)(now))
+        self.bus.price_at(key, now, (self.in_session)(key, now))
     }
 }
 
@@ -178,21 +188,49 @@ fn ist() -> FixedOffset {
     FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("+05:30 is a valid offset")
 }
 
-/// Regular NSE hours: Monday to Friday, 09:15 to 15:30 IST. Holidays and
-/// special sessions are not known here; the market calendar (P-38)
-/// replaces this once it is merged.
-pub fn regular_hours(now: DateTime<Utc>) -> bool {
-    let local = now.with_timezone(&ist());
-    let open = NaiveTime::from_hms_opt(9, 15, 0).expect("valid time");
-    let close = NaiveTime::from_hms_opt(15, 30, 0).expect("valid time");
-    let weekday = !matches!(local.weekday(), Weekday::Sat | Weekday::Sun);
-    weekday && (open..close).contains(&local.time())
+/// Whether an instrument's segment is trading, from the market calendar.
+pub struct MarketHours {
+    calendar: Calendar,
+    warned: AtomicBool,
+}
+
+impl MarketHours {
+    pub fn new(calendar: Calendar) -> Self {
+        Self {
+            calendar,
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    /// In a year the calendar does not cover, normal weekday hours are
+    /// assumed, with one warning per run. On a holiday it does not know,
+    /// that refuses an order for want of a fresh price rather than valuing
+    /// it at an old one.
+    pub fn in_session(&self, key: &InstrumentKey, now: DateTime<Utc>) -> bool {
+        let segment = match key.exchange {
+            Exchange::Nfo => Segment::Fno,
+            Exchange::Nse | Exchange::NseIndex => Segment::Cash,
+            // Not in the calendar (nor in the MVP): always ask for a fresh
+            // price.
+            Exchange::Bse | Exchange::Bfo | Exchange::Cds | Exchange::Bcd | Exchange::Mcx => {
+                return true;
+            }
+        };
+        let local = now.with_timezone(&ist());
+        let (day, assumed) = self.calendar.day_or_regular(local.date_naive(), segment);
+        if assumed && !self.warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                year = local.year(),
+                "the market calendar does not cover this year: holidays are not known, assuming normal weekday hours"
+            );
+        }
+        matches!(day, Day::Open { session, .. } if session.contains(local.time()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_core::Exchange;
     use rust_decimal_macros::dec;
 
     fn at(s: &str) -> DateTime<Utc> {
@@ -319,13 +357,32 @@ mod tests {
     }
 
     #[test]
-    fn regular_hours_are_weekdays_09_15_to_15_30_ist() {
-        // Monday 21 Dec 2026.
-        assert!(!regular_hours(at("2026-12-21T03:44:59Z"))); // 09:14:59 IST
-        assert!(regular_hours(at("2026-12-21T03:45:00Z"))); // 09:15
-        assert!(regular_hours(at("2026-12-21T09:59:59Z"))); // 15:29:59
-        assert!(!regular_hours(at("2026-12-21T10:00:00Z"))); // 15:30
-        // Saturday 26 Dec 2026, 10:00 IST.
-        assert!(!regular_hours(at("2026-12-26T04:30:00Z")));
+    fn market_hours_follow_the_calendar_per_segment() {
+        let hours = MarketHours::new(Calendar::nse());
+        let fut = InstrumentKey::new(Exchange::Nfo, "NIFTY29DEC26FUT");
+        let nifty = InstrumentKey::new(Exchange::NseIndex, "NIFTY");
+        let cash = |t: &str| hours.in_session(&infy(), at(t));
+        let fno = |t: &str| hours.in_session(&fut, at(t));
+        // Monday 21 December 2026.
+        assert!(!cash("2026-12-21T03:44:59Z")); // 09:14:59 IST
+        assert!(cash("2026-12-21T03:45:00Z")); // 09:15
+        assert!(cash("2026-12-21T09:59:59Z")); // 15:29:59
+        assert!(!cash("2026-12-21T10:00:00Z")); // 15:30
+        assert!(!hours.in_session(&nifty, at("2026-12-21T10:00:00Z")));
+        // F&O runs to 15:45.
+        assert!(fno("2026-12-21T10:14:59Z"));
+        assert!(!fno("2026-12-21T10:15:00Z"));
+        // A Saturday, Christmas, and Budget day on a Sunday.
+        assert!(!cash("2026-12-26T04:30:00Z"));
+        assert!(!cash("2026-12-25T04:30:00Z"));
+        assert!(cash("2026-02-01T04:30:00Z"));
+        // Not an NSE segment: a fresh price is needed at any hour.
+        let mcx = InstrumentKey::new(Exchange::Mcx, "GOLD");
+        assert!(hours.in_session(&mcx, at("2026-12-26T04:30:00Z")));
+        // 2027 is not covered: normal weekdays, with the warning given.
+        assert!(!hours.warned.load(Ordering::Relaxed));
+        assert!(fno("2027-01-04T10:14:59Z"));
+        assert!(!cash("2027-01-02T04:30:00Z"));
+        assert!(hours.warned.load(Ordering::Relaxed));
     }
 }

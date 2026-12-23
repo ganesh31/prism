@@ -35,6 +35,11 @@ cd bruno && bru run --env local
 | `02-orders` | A paper order fills; a retry with the same tag returns the same order; the order book holds it once; the position book shows it. |
 | `03-errors` | A wrong API key gets `401 invalid_api_key`; quantity and order value over the risk limits get `422 risk_limit`; with no live feed, MARKET and SL-M orders get `422 risk_limit` for want of a last price (an SL-M's trigger price does not count). |
 | `04-kill-switch` | Halting refuses orders with `503 kill_switch`; resuming lifts it. The run always ends resumed. |
+| `05-symbols` | Search finds INFY joined to both brokers and lists the NIFTY index (data only) before its contracts; an empty query gets `400 invalid_request`; an order on an index gets `422 not_tradable`, and one on an unlisted symbol `400 unknown_symbol`. |
+
+On a fresh data directory the engine first downloads the symbol master
+(both brokers' contract files, about 30 MB) before it serves requests;
+orders are checked against it, so `02-orders` needs it loaded.
 
 The order run places real paper orders and leaves an INFY MIS long position
 in the engine's paper broker, which lasts until the engine restarts.

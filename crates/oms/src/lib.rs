@@ -15,10 +15,10 @@ pub use active::{ActiveBroker, ActiveError, BrokerSettings, Switch};
 pub use paper::{PAPER_ID, PaperBroker, PaperPlugin};
 pub use risk::{RiskError, RiskLimits};
 
-use prism_broker::{BrokerError, ExecutionBroker};
+use prism_broker::{BrokerError, ExecutionBroker, Tradability};
 use prism_core::{
-    BrokerOrder, BrokerOrderId, OrderModify, OrderRequest, OrderStatus, OrderTag, OrderType,
-    OrderUpdate, Position,
+    BrokerOrder, BrokerOrderId, InstrumentKey, NotTradable, OrderModify, OrderRequest, OrderStatus,
+    OrderTag, OrderType, OrderUpdate, Position,
 };
 use prism_feed::{LastPrice, NoPrices};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +43,11 @@ pub enum OmsError {
     NotFound(BrokerOrderId),
     #[error("order is {0:?}, not open")]
     NotOpen(OrderStatus),
+    #[error("{instrument} {reason}")]
+    NotTradable {
+        instrument: InstrumentKey,
+        reason: NotTradable,
+    },
 }
 
 /// What became of a new order.
@@ -91,6 +96,9 @@ pub struct Oms {
     prices: Arc<dyn LastPrice>,
     halted: AtomicBool,
     read_deadline: Duration,
+    /// The symbol master's check; without one every instrument may be
+    /// ordered (unit tests of other rules).
+    tradability: Option<Arc<dyn Tradability>>,
 }
 
 impl Oms {
@@ -101,6 +109,7 @@ impl Oms {
             prices: Arc::new(NoPrices),
             halted: AtomicBool::new(false),
             read_deadline: READ_DEADLINE,
+            tradability: None,
         }
     }
 
@@ -120,6 +129,13 @@ impl Oms {
             OrderType::Limit | OrderType::StopLoss => None,
         };
         self.limits.check(req, last_price)
+    }
+
+    /// Refuses new orders for instruments the symbol master does not list,
+    /// lists as data only, or has past expiry.
+    pub fn with_tradability(mut self, check: Arc<dyn Tradability>) -> Self {
+        self.tradability = Some(check);
+        self
     }
 
     /// Bounds a broker read, so a broker that accepts a request and never
@@ -180,6 +196,14 @@ impl Oms {
     ) -> Result<Placed, OmsError> {
         if self.is_halted() {
             return Err(OmsError::Halted);
+        }
+        if let Some(check) = &self.tradability {
+            check
+                .tradable(&req.instrument)
+                .map_err(|reason| OmsError::NotTradable {
+                    instrument: req.instrument.clone(),
+                    reason,
+                })?;
         }
         self.check(req)?;
         // Taken once, so a switch mid-call cannot split the order.
@@ -510,6 +534,38 @@ mod tests {
         ));
     }
 
+    /// Knows INFY only, and treats NIFTY's index as data only.
+    struct Master;
+    impl Tradability for Master {
+        fn tradable(&self, key: &InstrumentKey) -> Result<(), NotTradable> {
+            match key.symbol.as_str() {
+                "INFY" => Ok(()),
+                "NIFTY" => Err(NotTradable::DataOnly),
+                _ => Err(NotTradable::Unknown),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn orders_need_a_tradable_instrument() {
+        let paper = Arc::new(PaperBroker::default());
+        let oms = Oms::new(paper.clone(), RiskLimits::default()).with_tradability(Arc::new(Master));
+        assert!(oms.submit(&limit_buy(1, dec!(100)), None).await.is_ok());
+        for (symbol, reason) in [
+            ("NIFTY", NotTradable::DataOnly),
+            ("TCS", NotTradable::Unknown),
+        ] {
+            let mut req = limit_buy(1, dec!(100));
+            req.instrument.symbol = symbol.into();
+            match oms.submit(&req, None).await {
+                Err(OmsError::NotTradable { reason: r, .. }) => assert_eq!(r, reason),
+                other => panic!("{symbol}: {other:?}"),
+            }
+        }
+        // Refused before paper saw them.
+        assert_eq!(oms.orders().await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn the_order_book_is_the_brokers() {
         let broker = Resting::new("sandbox");
@@ -604,7 +660,7 @@ mod tests {
 
     fn priced(
         broker: Arc<dyn ExecutionBroker>,
-        in_session: fn(chrono::DateTime<chrono::Utc>) -> bool,
+        in_session: fn(&InstrumentKey, chrono::DateTime<chrono::Utc>) -> bool,
     ) -> (Oms, Arc<prism_feed::FeedBus>) {
         let bus = Arc::new(prism_feed::FeedBus::new(16));
         let prices = prism_feed::OrderPrices::new(bus.clone(), in_session);
@@ -614,7 +670,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_market_order_is_valued_at_a_recent_price_and_refused_with_a_stale_one() {
-        let (oms, bus) = priced(Resting::new("sandbox"), |_| true);
+        let (oms, bus) = priced(Resting::new("sandbox"), |_, _| true);
         assert!(matches!(
             oms.submit(&market_buy(10), None).await,
             Err(OmsError::Risk(RiskError::NoPrice))
@@ -635,7 +691,7 @@ mod tests {
 
     #[tokio::test]
     async fn outside_a_session_the_last_price_counts_at_any_age() {
-        let (oms, bus) = priced(Resting::new("sandbox"), |_| false);
+        let (oms, bus) = priced(Resting::new("sandbox"), |_, _| false);
         tick_infy(&bus, dec!(1500), 6 * 3600);
         assert!(oms.submit(&market_buy(10), None).await.is_ok());
     }
@@ -648,7 +704,7 @@ mod tests {
             oms.submit(&slm_buy(10, dec!(1500)), None).await,
             Err(OmsError::Risk(RiskError::NoPrice))
         ));
-        let (oms, bus) = priced(Resting::new("sandbox"), |_| true);
+        let (oms, bus) = priced(Resting::new("sandbox"), |_, _| true);
         tick_infy(&bus, dec!(1500), 1);
         assert!(oms.submit(&slm_buy(10, dec!(1490)), None).await.is_ok());
         // Valued at the last price (200 x 1500), not the trigger (200 x 900).
@@ -661,7 +717,7 @@ mod tests {
     #[tokio::test]
     async fn a_modified_slm_order_is_valued_at_the_last_price_too() {
         let broker = Resting::new("sandbox");
-        let (oms, bus) = priced(broker.clone(), |_| true);
+        let (oms, bus) = priced(broker.clone(), |_, _| true);
         tick_infy(&bus, dec!(1500), 1);
         let (_, id) = accepted(oms.submit(&slm_buy(10, dec!(1490)), None).await.unwrap());
         let more = OrderModify {

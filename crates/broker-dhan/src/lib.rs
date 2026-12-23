@@ -138,6 +138,7 @@ pub fn exchange_segment(ex: Exchange) -> &'static str {
         Exchange::Cds => "NSE_CURRENCY",
         Exchange::Bcd => "BSE_CURRENCY",
         Exchange::Mcx => "MCX_COMM",
+        Exchange::NseIndex => "IDX_I",
     }
 }
 
