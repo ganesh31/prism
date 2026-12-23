@@ -23,13 +23,13 @@ fno = ["09:15", "15:30"]
 from = 2026-08-03
 cash = ["09:15", "15:30"]
 fno = ["09:15", "15:40"]
-source = "F&O to 15:40 with the closing auction session of 3 August 2026 (OpenAlgo database/market_calendar_db.py, SHIPPED_FO_CLOSES)"
+source = "NSE/FAOP/74467 of 29 May 2026 (F&O to 15:40 from 3 August 2026), read from https://flattrade.in/kosh/wp-content/uploads/2026/05/FAOP74467.pdf"
 
 [[regular]]
 from = 2026-12-07
 cash = ["09:15", "15:30"]
 fno = ["09:15", "15:45"]
-source = "https://nsearchives.nseindia.com/content/circulars/FAOP77356.pdf (F&O to 15:45 from 7 December 2026)"
+source = "https://nsearchives.nseindia.com/content/circulars/FAOP77356.zip (F&O to 15:45 from 7 December 2026)"
 
 # Weekdays the market is closed. Cash and F&O close together on every 2026 holiday.
 [[holiday]]
