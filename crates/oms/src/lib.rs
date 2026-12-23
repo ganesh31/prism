@@ -18,9 +18,9 @@ pub use risk::{RiskError, RiskLimits};
 use prism_broker::{BrokerError, ExecutionBroker, Tradability};
 use prism_core::{
     BrokerOrder, BrokerOrderId, InstrumentKey, NotTradable, OrderModify, OrderRequest, OrderStatus,
-    OrderTag, OrderUpdate, Position,
+    OrderTag, OrderType, OrderUpdate, Position,
 };
-use rust_decimal::Decimal;
+use prism_feed::{LastPrice, NoPrices};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -92,6 +92,8 @@ pub struct Oms {
     /// Swapped by [`ActiveBroker`].
     route: RwLock<Arc<dyn ExecutionBroker>>,
     limits: RiskLimits,
+    /// Values MARKET and SL-M orders for the order-value limit.
+    prices: Arc<dyn LastPrice>,
     halted: AtomicBool,
     read_deadline: Duration,
     /// The symbol master's check; without one every instrument may be
@@ -104,10 +106,29 @@ impl Oms {
         Self {
             route: RwLock::new(route),
             limits,
+            prices: Arc::new(NoPrices),
             halted: AtomicBool::new(false),
             read_deadline: READ_DEADLINE,
             tradability: None,
         }
+    }
+
+    /// Values MARKET and SL-M orders at `prices` (the feed bus). Without
+    /// it every such order is refused.
+    pub fn with_prices(mut self, prices: Arc<dyn LastPrice>) -> Self {
+        self.prices = prices;
+        self
+    }
+
+    /// The risk limits, with the last price for orders that need one.
+    fn check(&self, req: &OrderRequest) -> Result<(), RiskError> {
+        let last_price = match req.order_type {
+            OrderType::Market | OrderType::StopLossMarket => {
+                self.prices.last_price(&req.instrument)
+            }
+            OrderType::Limit | OrderType::StopLoss => None,
+        };
+        self.limits.check(req, last_price)
     }
 
     /// Refuses new orders for instruments the symbol master does not list,
@@ -166,13 +187,12 @@ impl Oms {
 
     /// Places an order at the route. Sending the same `tag` again never
     /// places a second order: the broker dedupes on it. With no tag the OMS
-    /// makes one. `last_price` values MARKET orders for the order-value
-    /// limit.
+    /// makes one. MARKET and SL-M orders are valued at the feed's last
+    /// price (see [`Oms::with_prices`]).
     pub async fn submit(
         &self,
         req: &OrderRequest,
         tag: Option<OrderTag>,
-        last_price: Option<Decimal>,
     ) -> Result<Placed, OmsError> {
         if self.is_halted() {
             return Err(OmsError::Halted);
@@ -185,7 +205,7 @@ impl Oms {
                     reason,
                 })?;
         }
-        self.limits.check(req, last_price)?;
+        self.check(req)?;
         // Taken once, so a switch mid-call cannot split the order.
         let broker = self.broker();
         let tag = tag.unwrap_or_default();
@@ -226,7 +246,7 @@ impl Oms {
         let route = self.route_for(broker)?;
         let mut order = self.open_order(route.as_ref(), orderid).await?;
         let updated = change.apply_to(&order.request);
-        self.limits.check(&updated, None)?;
+        self.check(&updated)?;
         route.modify_order(orderid, &updated).await?;
         order.request = updated;
         Ok(order)
@@ -333,6 +353,7 @@ pub(crate) mod testing {
     use async_trait::async_trait;
     use prism_broker::BrokerResult;
     use prism_core::{Exchange, InstrumentKey, OrderType, Product, Side, Validity};
+    use rust_decimal::Decimal;
     use std::sync::Mutex;
 
     pub fn limit_buy(qty: u32, price: Decimal) -> OrderRequest {
@@ -478,6 +499,8 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{Reads, Resting, limit_buy};
     use super::*;
+    use prism_core::{Exchange, InstrumentKey};
+    use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
 
     fn paper_oms() -> Oms {
@@ -494,7 +517,7 @@ mod tests {
     #[tokio::test]
     async fn paper_fill_then_kill_switch() {
         let oms = paper_oms();
-        let placed = oms.submit(&limit_buy(10, dec!(100)), None, None).await;
+        let placed = oms.submit(&limit_buy(10, dec!(100)), None).await;
         let (broker, id) = accepted(placed.unwrap());
         assert_eq!(broker, "paper");
         let rows = oms.orders().await.unwrap();
@@ -506,7 +529,7 @@ mod tests {
 
         oms.halt();
         assert!(matches!(
-            oms.submit(&limit_buy(1, dec!(100)), None, None).await,
+            oms.submit(&limit_buy(1, dec!(100)), None).await,
             Err(OmsError::Halted)
         ));
     }
@@ -527,18 +550,14 @@ mod tests {
     async fn orders_need_a_tradable_instrument() {
         let paper = Arc::new(PaperBroker::default());
         let oms = Oms::new(paper.clone(), RiskLimits::default()).with_tradability(Arc::new(Master));
-        assert!(
-            oms.submit(&limit_buy(1, dec!(100)), None, None)
-                .await
-                .is_ok()
-        );
+        assert!(oms.submit(&limit_buy(1, dec!(100)), None).await.is_ok());
         for (symbol, reason) in [
             ("NIFTY", NotTradable::DataOnly),
             ("TCS", NotTradable::Unknown),
         ] {
             let mut req = limit_buy(1, dec!(100));
             req.instrument.symbol = symbol.into();
-            match oms.submit(&req, None, None).await {
+            match oms.submit(&req, None).await {
                 Err(OmsError::NotTradable { reason: r, .. }) => assert_eq!(r, reason),
                 other => panic!("{symbol}: {other:?}"),
             }
@@ -552,7 +571,7 @@ mod tests {
         let broker = Resting::new("sandbox");
         let oms = Oms::new(broker.clone(), RiskLimits::default());
         let theirs = broker.add_outside_order(limit_buy(3, dec!(50)));
-        let placed = oms.submit(&limit_buy(1, dec!(10)), None, None).await;
+        let placed = oms.submit(&limit_buy(1, dec!(10)), None).await;
         let (_, ours) = accepted(placed.unwrap());
         let rows = oms.orders().await.unwrap();
         let ids: Vec<_> = rows.iter().map(|r| &r.order.broker_order_id).collect();
@@ -570,8 +589,8 @@ mod tests {
         let oms = paper_oms();
         let tag = OrderTag::new();
         let req = limit_buy(10, dec!(100));
-        let a = oms.submit(&req, Some(tag), None).await.unwrap();
-        let b = oms.submit(&req, Some(tag), None).await.unwrap();
+        let a = oms.submit(&req, Some(tag)).await.unwrap();
+        let b = oms.submit(&req, Some(tag)).await.unwrap();
         assert_eq!(a, b);
         assert_eq!(oms.orders().await.unwrap().len(), 1);
         assert_eq!(oms.positions().await.unwrap()[0].position.net_quantity, 10);
@@ -583,7 +602,7 @@ mod tests {
         let oms = Oms::new(broker.clone(), RiskLimits::default());
         *broker.fail_next.lock().unwrap() = Some(BrokerError::Network("timed out".into()));
         let tag = OrderTag::new();
-        let placed = oms.submit(&limit_buy(1, dec!(10)), Some(tag), None).await;
+        let placed = oms.submit(&limit_buy(1, dec!(10)), Some(tag)).await;
         assert!(matches!(
             placed.unwrap(),
             Placed::Unknown { broker: "sandbox", tag: t, .. } if t == tag
@@ -596,7 +615,7 @@ mod tests {
         // A rejection is an error, not unknown.
         *broker.fail_next.lock().unwrap() = Some(BrokerError::Rejected("no margin".into()));
         assert!(matches!(
-            oms.submit(&limit_buy(1, dec!(10)), None, None).await,
+            oms.submit(&limit_buy(1, dec!(10)), None).await,
             Err(OmsError::Broker(BrokerError::Rejected(_)))
         ));
     }
@@ -605,18 +624,119 @@ mod tests {
     async fn order_value_limit_blocks_fat_finger() {
         let oms = paper_oms();
         let err = oms
-            .submit(&limit_buy(5_000, dec!(1500)), None, None)
+            .submit(&limit_buy(5_000, dec!(1500)), None)
             .await
             .unwrap_err();
         assert!(matches!(err, OmsError::Risk(RiskError::OrderValue { .. })));
         assert!(oms.orders().await.unwrap().is_empty());
     }
 
+    fn market_buy(qty: u32) -> OrderRequest {
+        OrderRequest {
+            order_type: OrderType::Market,
+            price: None,
+            ..limit_buy(qty, dec!(1))
+        }
+    }
+
+    fn slm_buy(qty: u32, trigger: Decimal) -> OrderRequest {
+        OrderRequest {
+            order_type: OrderType::StopLossMarket,
+            price: None,
+            trigger_price: Some(trigger),
+            ..limit_buy(qty, dec!(1))
+        }
+    }
+
+    /// INFY at `ltp`, ticked `age_secs` ago.
+    fn tick_infy(bus: &prism_feed::FeedBus, ltp: Decimal, age_secs: i64) {
+        bus.publish(prism_core::Tick {
+            instrument: InstrumentKey::new(Exchange::Nse, "INFY"),
+            ltp,
+            volume: None,
+            time: chrono::Utc::now() - chrono::Duration::seconds(age_secs),
+        });
+    }
+
+    fn priced(
+        broker: Arc<dyn ExecutionBroker>,
+        in_session: fn(&InstrumentKey, chrono::DateTime<chrono::Utc>) -> bool,
+    ) -> (Oms, Arc<prism_feed::FeedBus>) {
+        let bus = Arc::new(prism_feed::FeedBus::new(16));
+        let prices = prism_feed::OrderPrices::new(bus.clone(), in_session);
+        let oms = Oms::new(broker, RiskLimits::default()).with_prices(Arc::new(prices));
+        (oms, bus)
+    }
+
+    #[tokio::test]
+    async fn a_market_order_is_valued_at_a_recent_price_and_refused_with_a_stale_one() {
+        let (oms, bus) = priced(Resting::new("sandbox"), |_, _| true);
+        assert!(matches!(
+            oms.submit(&market_buy(10), None).await,
+            Err(OmsError::Risk(RiskError::NoPrice))
+        ));
+        tick_infy(&bus, dec!(1500), 5);
+        // 10 x 1500 is under the ₹2,00,000 limit; 200 x 1500 is over it.
+        assert!(oms.submit(&market_buy(10), None).await.is_ok());
+        assert!(matches!(
+            oms.submit(&market_buy(200), None).await,
+            Err(OmsError::Risk(RiskError::OrderValue { .. }))
+        ));
+        tick_infy(&bus, dec!(1500), 61);
+        assert!(matches!(
+            oms.submit(&market_buy(10), None).await,
+            Err(OmsError::Risk(RiskError::NoPrice))
+        ));
+    }
+
+    #[tokio::test]
+    async fn outside_a_session_the_last_price_counts_at_any_age() {
+        let (oms, bus) = priced(Resting::new("sandbox"), |_, _| false);
+        tick_infy(&bus, dec!(1500), 6 * 3600);
+        assert!(oms.submit(&market_buy(10), None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_slm_order_needs_a_last_price_not_its_trigger() {
+        // No feed at all: refused even with a trigger price.
+        let oms = Oms::new(Resting::new("sandbox"), RiskLimits::default());
+        assert!(matches!(
+            oms.submit(&slm_buy(10, dec!(1500)), None).await,
+            Err(OmsError::Risk(RiskError::NoPrice))
+        ));
+        let (oms, bus) = priced(Resting::new("sandbox"), |_, _| true);
+        tick_infy(&bus, dec!(1500), 1);
+        assert!(oms.submit(&slm_buy(10, dec!(1490)), None).await.is_ok());
+        // Valued at the last price (200 x 1500), not the trigger (200 x 900).
+        assert!(matches!(
+            oms.submit(&slm_buy(200, dec!(900)), None).await,
+            Err(OmsError::Risk(RiskError::OrderValue { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_modified_slm_order_is_valued_at_the_last_price_too() {
+        let broker = Resting::new("sandbox");
+        let (oms, bus) = priced(broker.clone(), |_, _| true);
+        tick_infy(&bus, dec!(1500), 1);
+        let (_, id) = accepted(oms.submit(&slm_buy(10, dec!(1490)), None).await.unwrap());
+        let more = OrderModify {
+            quantity: Some(20),
+            ..OrderModify::default()
+        };
+        assert!(oms.modify("sandbox", &id, &more).await.is_ok());
+        tick_infy(&bus, dec!(1500), 61);
+        assert!(matches!(
+            oms.modify("sandbox", &id, &more).await,
+            Err(OmsError::Risk(RiskError::NoPrice))
+        ));
+    }
+
     #[tokio::test]
     async fn modify_keeps_the_id_and_rechecks_limits() {
         let broker = Resting::new("sandbox");
         let oms = Oms::new(broker.clone(), RiskLimits::default());
-        let placed = oms.submit(&limit_buy(10, dec!(100)), None, None).await;
+        let placed = oms.submit(&limit_buy(10, dec!(100)), None).await;
         let (_, id) = accepted(placed.unwrap());
 
         let change = OrderModify {
@@ -673,7 +793,7 @@ mod tests {
     async fn requests_for_another_broker_never_reach_it() {
         let old = Resting::new("sandbox");
         let oms = Oms::new(old.clone(), RiskLimits::default());
-        let placed = oms.submit(&limit_buy(1, dec!(10)), None, None).await;
+        let placed = oms.submit(&limit_buy(1, dec!(10)), None).await;
         let (_, id) = accepted(placed.unwrap());
         oms.set_route(Arc::new(PaperBroker::default()));
 
@@ -720,7 +840,7 @@ mod tests {
             rx.try_recv().is_err(),
             "the old broker's update never arrives"
         );
-        let placed = oms.submit(&limit_buy(1, dec!(10)), None, None).await;
+        let placed = oms.submit(&limit_buy(1, dec!(10)), None).await;
         accepted(placed.unwrap());
         assert!(
             rx.try_recv()

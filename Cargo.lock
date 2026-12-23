@@ -1595,7 +1595,9 @@ dependencies = [
  "clap",
  "prism-broker",
  "prism-broker-dhan",
+ "prism-calendar",
  "prism-core",
+ "prism-feed",
  "prism-oms",
  "prism-secrets",
  "prism-store",
@@ -1612,6 +1614,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-feed"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "prism-calendar",
+ "prism-core",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "prism-oms"
 version = "0.1.0"
 dependencies = [
@@ -1619,6 +1634,7 @@ dependencies = [
  "chrono",
  "prism-broker",
  "prism-core",
+ "prism-feed",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

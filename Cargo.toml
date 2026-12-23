@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/broker",
     "crates/broker-dhan",
+    "crates/feed",
     "crates/oms",
     "crates/store",
     "crates/secrets",
@@ -28,6 +29,8 @@ prism-oms = { path = "crates/oms" }
 prism-store = { path = "crates/store" }
 prism-secrets = { path = "crates/secrets" }
 prism-broker-dhan = { path = "crates/broker-dhan" }
+prism-calendar = { path = "crates/calendar" }
+prism-feed = { path = "crates/feed" }
 prism-symbols = { path = "crates/symbols" }
 
 anyhow = "1"

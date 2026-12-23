@@ -163,15 +163,25 @@ async fn main() -> anyhow::Result<()> {
     // own credentials (docs/adr/0005).
     let dhan = DhanPlugin::new(dhan_config(secrets.as_ref())?, Arc::new(symbols.clone()));
     tracing::info!(session = ?dhan.session_status(), "dhan sandbox");
+    // One feed bus for every tick, live or replayed. Nuvama's live ticks
+    // (P-08) and replay (P-12) publish into it; until then it is empty, so
+    // MARKET and SL-M orders are refused for want of a last price.
+    let feed = Arc::new(prism_feed::FeedBus::default());
+    let hours = prism_feed::MarketHours::new(prism_calendar::Calendar::nse());
+    let prices = Arc::new(prism_feed::OrderPrices::new(feed, move |key, now| {
+        hours.in_session(key, now)
+    }));
     let registry = Registry::new(vec![
-        Arc::new(PaperPlugin::new(Arc::new(PaperBroker::default()))),
+        Arc::new(PaperPlugin::new(Arc::new(PaperBroker::new(prices.clone())))),
         Arc::new(dhan),
     ]);
     let paper = registry
         .get(prism_oms::PAPER_ID)
         .and_then(|p| p.execution())
         .expect("paper always has an execution broker");
-    let oms = Oms::new(paper, limits).with_tradability(Arc::new(symbols.clone()));
+    let oms = Oms::new(paper, limits)
+        .with_prices(prices)
+        .with_tradability(Arc::new(symbols.clone()));
     // A saved broker that is only logged out runs as paper mode; the saved
     // row keeps your choice until you change it.
     let saved: BrokerSettings = store.load_settings()?;
@@ -313,7 +323,7 @@ async fn place_order(
         validity: Validity::Day,
         strategy: b.strategy,
     };
-    match st.oms.submit(&req, b.tag, None).await {
+    match st.oms.submit(&req, b.tag).await {
         Ok(Placed::Accepted { broker, orderid }) => (
             StatusCode::OK,
             Json(json!({ "status": "success", "broker": broker, "orderid": orderid })),
