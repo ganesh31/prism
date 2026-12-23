@@ -8,8 +8,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use prism_core::{
-    BrokerOrder, BrokerOrderId, Candle, InstrumentKey, OrderRequest, OrderTag, OrderUpdate,
-    Position, Tick, Timeframe,
+    BrokerOrder, BrokerOrderId, Candle, InstrumentKey, NotTradable, OrderRequest, OrderTag,
+    OrderUpdate, Position, Tick, Timeframe,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -96,6 +96,12 @@ impl SymbolMap for std::collections::HashMap<InstrumentKey, String> {
     fn broker_symbol(&self, key: &InstrumentKey) -> Option<String> {
         self.get(key).cloned()
     }
+}
+
+/// Whether an instrument may be ordered now: known to the symbol master,
+/// not data only, not past expiry. Checked before any broker sees the order.
+pub trait Tradability: Send + Sync {
+    fn tradable(&self, key: &InstrumentKey) -> Result<(), NotTradable>;
 }
 
 /// What a broker plugin can do. Only a broker with `orders` can be the

@@ -1,0 +1,42 @@
+info:
+  name: Search for NIFTY lists the index first, then its contracts
+  type: http
+  seq: 2
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/search?query=NIFTY&limit=5"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("the index is data only, the future carries its lot size", () => {
+          const [index, ...rest] = res.body.data;
+          expect(index.symbol).to.equal("NIFTY");
+          expect(index.exchange).to.equal("NSE_INDEX");
+          expect(index.availability).to.equal("data_only");
+          const fut = rest.find((r) => r.instrumenttype === "FUT");
+          expect(fut.exchange).to.equal("NFO");
+          expect(fut.symbol).to.match(/^NIFTY\d{2}[A-Z]{3}\d{2}FUT$/);
+          expect(fut.expiry).to.match(/^\d{2}-[A-Z]{3}-\d{2}$/);
+          expect(fut.lotsize).to.be.above(0);
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.data
+      operator: length
+      value: "5"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

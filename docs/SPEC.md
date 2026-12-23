@@ -136,14 +136,15 @@ One instruments table maps every NSE equity, the NIFTY and BANKNIFTY indices and
 
 - **Sources:** Nuvama's `instruments.zip` (public, no session needed) and Dhan's `api-scrip-master.csv`.
 - **Refresh:** as OpenAlgo does, with an 08:00 IST cutoff, since the exchanges publish the day's list before then: at startup, download if the last download was before the most recent 08:00 IST; while running, download again at 08:00 IST each day.
-- **Join:** on exchange plus exchange token. A row found on one side only is kept and flagged `data_only` or `orders_only`; a `data_only` instrument can be charted but not traded. When both files list a contract but disagree on lot size or tick size, Dhan's values win (Dhan takes the orders) and a warning names the contract.
+- **Join:** on exchange plus exchange token. A row found on one side only is kept and flagged `data_only` or `orders_only`; a `data_only` instrument can be charted but not traded. When both files list a contract but disagree on lot size or tick size, Dhan's values win (Dhan takes the orders) and a warning names the contract. When they disagree on which contract it is (one token under two symbols, or one symbol under two tokens), Nuvama's row is kept `data_only`, without Dhan's id, even when one of the rows matches (a contract in such a conflict that only Dhan lists is left out), and a warning names it, so an order can never reach a contract other than the one named. (The December 2026 files have no such conflict.)
 - **Symbols:** OpenAlgo's common format: `INFY` on `NSE`, `NIFTY30DEC26FUT` and `NIFTY30DEC2624000CE` on `NFO`, and the indices `NIFTY` and `BANKNIFTY` on `NSE_INDEX` (display names "Nifty 50" and "Nifty Bank"). `NSE_INDEX` instruments are always `data_only`.
 - **Fields:** symbol, exchange (`NSE`, `NFO` or `NSE_INDEX`), exchange token, ISIN for equity, display name, instrument type, expiry, strike, option type, lot size, tick size, Nuvama token, Dhan security id, and the `data_only`/`orders_only` flag.
 - **Scope:** NSE EQ series; NFO contracts whose underlying is NIFTY or BANKNIFTY; the NIFTY and BANKNIFTY indices.
 - **Storage:** SQLite table `instruments`, swapped in one transaction; the old copy stays until the new one has loaded.
-- **Expired contracts:** a refresh drops contracts past expiry, so they can't be searched or ordered; their stored candles stay in `candles`.
-- **Search:** prefix and fuzzy match on symbol and display name, under 50 ms on the full table, served at `GET /api/v1/search` from P-06 with its Bruno requests.
-- **Failure:** if a download fails, keep the last table and warn in the app.
+- **Expired contracts:** a refresh drops contracts past expiry, so they can't be searched or ordered; their stored candles stay in `candles`. An order for one still gets `not_tradable`, not `unknown_symbol`, after the refresh and after a restart: an NFO symbol in OpenAlgo's format names its expiry, so the check reads it back from the symbol. How a paper position in an expired contract is closed is P-13's.
+- **Search:** prefix and fuzzy match on symbol and display name, under 50 ms on the full table, served at `GET /api/v1/search?query=…&exchange=…&limit=…` (limit 20 by default, 100 at most) from P-06 with its Bruno requests. Results come best first: exact symbol, then contracts on that underlying (so `NIFTY` lists the index and NIFTY contracts before NIFTYBEES), then other matches; rows use OpenAlgo's field names (`symbol`, `exchange`, `token`, `instrumenttype`, `expiry` as `29-DEC-26`, `lotsize`, `tick_size`) plus `availability`.
+- **Orders:** every new order is checked against the table before any broker sees it: a `data_only` or expired contract gets `not_tradable`, and any other unlisted symbol gets `unknown_symbol`. An unlisted NFO symbol whose own expiry has passed counts as expired, whether or not it was ever listed, since the table keeps no old rows. Paper is checked too.
+- **Failure:** if a download fails, keep the last table, try again every 15 minutes, and warn (in the log from P-06; in the app through the `status` message from P-20). On a first run with no table, the engine waits for the first download attempt before serving; if that fails it serves anyway (health, order book), returns empty searches, and refuses every new order with `unknown_symbol` until a retry succeeds. A refresh whose file lacks a whole segment (NSE equity, an index, or the unexpired futures or options of an underlying) counts as failed, so it never replaces the stored table. So does a download over 256 MiB, or a Nuvama CSV that unpacks to more (both files are under 30 MB today): the read stops at that file's limit. The limits are per file: both downloads and the unpacked CSV can be held at once.
 
 **Acceptance:** unit tests join sample files from both brokers; lot size and tick size are correct for five known contracts; a lot-size mismatch takes Dhan's value; an expired contract is rejected; the indices load as `data_only`.
 
@@ -182,7 +183,8 @@ Every tick, live or replayed, flows through one feed bus, so the chart, the pape
 - A tokio broadcast channel of ticks, plus a latest-price map per instrument.
 - Consumers: candle builder, paper broker, risk checks, the app's WebSocket.
 - A slow consumer drops old ticks rather than blocking the feed, and logs how many it dropped.
-- The latest price values MARKET and SL-M orders for the order-value limit; it counts only if under 60 s old during a session. Without one, such orders are still refused.
+- The latest price values MARKET and SL-M orders for the order-value limit, on new orders and modifies; it counts only if under 60 s old during a session, and at any age outside one (no ticks are expected then). Without one, such orders are still refused; an SL-M's trigger price never stands in for it. The market calendar says when the order's segment is in session, so an F&O price goes stale until 15:45, not 15:30.
+- The bus lives in `prism-feed`; the OMS asks it for prices through a `LastPrice` trait, so the OMS needs no feed of its own.
 
 **Market calendar**
 
@@ -441,7 +443,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 
 **WebSocket** at `/ws`: the client subscribes to instruments and receives `tick`, `candle` (each finished 1m), `order` (every order update), `position`, `risk` (limit breach or kill switch change) and `status` (feed and broker health) messages, all JSON with a `type` field.
 
-**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`.
+**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`, `not_tradable`.
 
 **Acceptance:** unit tests cover request parsing, the API key check and the error codes for each endpoint.
 

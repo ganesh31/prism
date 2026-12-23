@@ -379,10 +379,7 @@ mod tests {
             paper_mode: false,
         };
         let mut active = ActiveBroker::restore(w.registry, saved, &w.oms);
-        w.oms
-            .submit(&limit_buy(1, dec!(10)), None, None)
-            .await
-            .unwrap();
+        w.oms.submit(&limit_buy(1, dec!(10)), None).await.unwrap();
         w.sandbox.add_outside_order(limit_buy(2, dec!(10)));
 
         // The warning comes before the switch, and changes nothing.
@@ -425,10 +422,7 @@ mod tests {
                 current: "paper"
             }
         );
-        w.oms
-            .submit(&limit_buy(1, dec!(10)), None, None)
-            .await
-            .unwrap();
+        w.oms.submit(&limit_buy(1, dec!(10)), None).await.unwrap();
         assert!(w.sandbox.orders.lock().unwrap().is_empty());
         assert_eq!(w.oms.orders().await.unwrap()[0].broker, "paper");
 

@@ -1,0 +1,44 @@
+info:
+  name: An SL-M order is not valued at its trigger
+  type: http
+  seq: 5
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/placeorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "symbol": "INFY",
+        "exchange": "NSE",
+        "action": "BUY",
+        "pricetype": "SL-M",
+        "product": "MIS",
+        "quantity": "1",
+        "trigger_price": "1500"
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "422"
+    - expression: res.body.code
+      operator: eq
+      value: risk_limit
+    - expression: res.body.message
+      operator: contains
+      value: no recent last price
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

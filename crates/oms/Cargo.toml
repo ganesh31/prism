@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 prism-core.workspace = true
 prism-broker.workspace = true
+prism-feed.workspace = true
 async-trait.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true

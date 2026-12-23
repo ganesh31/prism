@@ -27,20 +27,20 @@
 
 Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces both in M3: the order book comes from the broker and a retry is deduped by its order tag, and the slot picker becomes the active broker plus paper mode; P-37's acceptance tests are in its issue (#15).
 
-**Known gap:** the Dhan sandbox places no real orders in M1, because its security ids come from the symbol master (P-06); until then it is tested only against recorded JSON.
+**Known gap:** the Dhan sandbox placed no real orders in M1, because its security ids come from the symbol master. P-06 supplies the ids; orders still go to paper on a fresh engine until the active broker can be chosen through the settings API (P-19).
 
 ## M2 · Data
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-06 | Symbol master: Nuvama and Dhan loaders in OpenAlgo's symbol format, join on exchange token (Dhan wins on lot and tick size), NIFTY and BANKNIFTY indices as data only, 08:00 IST refresh, search and `GET /api/v1/search` | Symbol master | P-03 | To do |
+| P-06 | Symbol master: Nuvama and Dhan loaders in OpenAlgo's symbol format, join on exchange token (Dhan wins on lot and tick size), NIFTY and BANKNIFTY indices as data only, 08:00 IST refresh, search and `GET /api/v1/search` | Symbol master | P-03 | Done |
 | P-38 | Market calendar: `calendar/nse.toml` of holidays and special sessions, seeded from OpenAlgo's 2026 data; trading day and session times | Feed bus, candles and replay | P-03 | Done |
 | P-07 | Nuvama guided login: `nuvama.api_key` and `nuvama.api_secret`, vendor session, request id, session in keychain, `prism-engine login nuvama`, `/nuvama/callback` bound to a one-time pending login (10 min) | Broker login and secrets | P-04 | Done |
 | P-08 | Nuvama live ticks: TCP feed, whole symbol set in one batched request, 30 s heartbeat, reconnect after 180 s of silence with backoff | Nuvama data | P-02, P-07, P-38 | To do |
 | P-09 | Nuvama history: up to 60 days 1m and 5 years daily, newest first, bar-close to bar-start, gap fill, fallback warning, `GET /api/v1/history` | Nuvama data | P-03, P-06, P-07 | To do |
-| P-10 | Feed bus and latest-price map; latest price values MARKET and SL-M orders in the risk checks | Feed bus, candles and replay | P-02 | To do |
+| P-10 | Feed bus and latest-price map; latest price values MARKET and SL-M orders in the risk checks | Feed bus, candles and replay | P-02 | Done |
 | P-11 | Candle builder: 1m from ticks (history wins for finished minutes), N from 1 minute to a full session (375 cash, 390 F&O) from 1m, daily | Feed bus, candles and replay | P-10, P-03, P-38 | To do |
-| P-12 | Replay: the chart's symbol, a stored session, 1× to 60×, pause, step, four ticks per candle, its own paper broker, forced paper mode | Feed bus, candles and replay | P-11 | To do |
+| P-12 | Replay: the chart's symbol, a stored session, 1× to 60×, pause, step, four ticks per candle, its own paper broker, forced paper mode; replayed prices never value an ordinary order after replay ends | Feed bus, candles and replay | P-11 | To do |
 
 **Build order:** P-06, P-07, P-10 and P-38 in any order; then P-08 and P-09; then P-11; then P-12. P-07, P-08 and P-09 each wait on answers recorded once from a real Nuvama account (an API Connect app with its redirect URL set to `http://127.0.0.1:5005/nuvama/callback`), redacted into `testdata/nuvama/`.
 
@@ -59,7 +59,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | P-37 | Broker's order book is the record (ADR-0004, ADR-0005): remove the OMS order book; orders named `(broker, orderid)`; order tag sent as `correlationId` and looked up before a retry; `unknown` answer; the slot picker becomes the active broker plus paper mode, saved as the `broker` row; an update applies only to its own broker's orders | Orders; Broker plugins and active broker | P-05 | Done |
-| P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery of paper's own book with each order's tag, so dedupe survives a restart; day reset | Orders | P-10, P-03, P-37 | To do |
+| P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery of paper's own book with each order's tag, so dedupe survives a restart; day reset; MARKET and SL-M fill at the feed price the risk check used, not at a price in the request; how a paper position in an expired or delisted contract is closed, since new orders for it are refused | Orders | P-10, P-03, P-37 | To do |
 | P-14 | Dhan sandbox adapter: modify, order-book polling for updates (in-memory last poll only), lookup by order tag, orders placed outside Prism shown, security id from the symbol master | Orders | P-06, P-37 | To do |
 | P-15 | Risk limits: order value, quantity in shares or lots, daily loss per broker from its own positions | Risk limits and kill switch | P-13 | To do |
 | P-16 | Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset | Risk limits and kill switch | P-15 | To do |

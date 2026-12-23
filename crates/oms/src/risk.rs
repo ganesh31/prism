@@ -11,6 +11,7 @@ pub struct RiskLimits {
     /// Largest value (quantity x price) of one order, in rupees.
     pub max_order_value: Decimal,
     /// Reject MARKET orders when no last price is known to value them.
+    /// SL-M orders are rejected without one whatever this says.
     pub require_price_for_market: bool,
 }
 
@@ -36,7 +37,7 @@ pub enum RiskError {
     Quantity { qty: u32, max: u32 },
     #[error("order value ₹{value} is above the limit of ₹{max}")]
     OrderValue { value: Decimal, max: Decimal },
-    #[error("no last price to value a MARKET order")]
+    #[error("no recent last price to value a MARKET or SL-M order")]
     NoPrice,
 }
 
@@ -51,7 +52,9 @@ impl RiskLimits {
         }
         let price = match req.order_type {
             OrderType::Limit | OrderType::StopLoss => req.price,
-            OrderType::Market | OrderType::StopLossMarket => last_price.or(req.trigger_price),
+            // Valued at the last price only: an SL-M fills at market, so
+            // its trigger price says nothing about the fill.
+            OrderType::Market | OrderType::StopLossMarket => last_price,
         };
         match price {
             Some(p) => {
@@ -63,7 +66,11 @@ impl RiskLimits {
                     });
                 }
             }
-            None if self.require_price_for_market => return Err(RiskError::NoPrice),
+            None if self.require_price_for_market
+                || req.order_type == OrderType::StopLossMarket =>
+            {
+                return Err(RiskError::NoPrice);
+            }
             None => {}
         }
         Ok(())
@@ -73,7 +80,27 @@ impl RiskLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::limit_buy;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn the_market_opt_out_does_not_cover_slm() {
+        let limits = RiskLimits {
+            require_price_for_market: false,
+            ..RiskLimits::default()
+        };
+        let mut order = limit_buy(10, dec!(1));
+        order.price = None;
+        order.order_type = OrderType::Market;
+        assert!(limits.check(&order, None).is_ok());
+        order.order_type = OrderType::StopLossMarket;
+        order.trigger_price = Some(dec!(1500));
+        assert!(matches!(
+            limits.check(&order, None),
+            Err(RiskError::NoPrice)
+        ));
+        assert!(limits.check(&order, Some(dec!(1500))).is_ok());
+    }
 
     #[test]
     fn stored_row_with_missing_fields_takes_defaults() {
