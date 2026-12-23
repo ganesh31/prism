@@ -44,6 +44,10 @@ impl Default for FeedBus {
 
 impl FeedBus {
     /// A bus holding up to `capacity` ticks for consumers that are behind.
+    ///
+    /// # Panics
+    ///
+    /// If `capacity` is zero.
     pub fn new(capacity: usize) -> Self {
         Self {
             tx: broadcast::channel(capacity).0,
@@ -52,18 +56,18 @@ impl FeedBus {
     }
 
     /// Records `tick` as its instrument's latest price and sends it to
-    /// every consumer. Never waits; returns how many consumers it reached.
+    /// every consumer. Never waits for one; returns how many it reached.
     pub fn publish(&self, tick: Tick) -> usize {
-        self.latest
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                tick.instrument.clone(),
-                LatestPrice {
-                    price: tick.ltp,
-                    time: tick.time,
-                },
-            );
+        // Held through the send, so with several publishers the last tick
+        // consumers see is also the latest price.
+        let mut latest = self.latest.write().unwrap_or_else(PoisonError::into_inner);
+        latest.insert(
+            tick.instrument.clone(),
+            LatestPrice {
+                price: tick.ltp,
+                time: tick.time,
+            },
+        );
         // No consumers is not an error: the latest price is still kept.
         self.tx.send(tick).unwrap_or(0)
     }
@@ -246,6 +250,28 @@ mod tests {
             assert_eq!(slow.recv().await.unwrap().ltp, want);
         }
         assert_eq!(fast.dropped(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_publishers_leave_consumers_at_the_latest_price() {
+        let bus = FeedBus::new(4096);
+        let mut sub = bus.subscribe("chart");
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let bus = &bus;
+                s.spawn(move || {
+                    for i in 0..500 {
+                        let p = Decimal::from(t * 1000 + i);
+                        bus.publish(tick(p, "2026-12-21T04:00:00Z"));
+                    }
+                });
+            }
+        });
+        let mut last = None;
+        for _ in 0..2000 {
+            last = sub.recv().await.map(|t| t.ltp);
+        }
+        assert_eq!(last, bus.latest(&infy()).map(|l| l.price));
     }
 
     #[tokio::test]
