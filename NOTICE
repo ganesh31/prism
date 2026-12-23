@@ -9,11 +9,13 @@ This project adapts broker field mappings and API conventions from:
   Licensed under the GNU Affero General Public License v3.0
 
   Used in: crates/broker-dhan (prism-broker-dhan, from broker/dhan and
-  broker/dhan_sandbox), and the /api/v1 request shapes in crates/engine
-  (prism-engine).
+  broker/dhan_sandbox), the /api/v1 request shapes in crates/engine
+  (prism-engine), and calendar/nse.toml with crates/calendar
+  (prism-calendar: the 2026 holidays, the Muhurat session and the F&O
+  close dates from database/market_calendar_db.py).
   Reference commits: 166c16a (order, segment and product mappings) and
   701f303 (modify-order payload, from
-  broker/dhan_sandbox/mapping/transform_data.py).
+  broker/dhan_sandbox/mapping/transform_data.py; the market calendar).
 
 Third-party libraries keep their own licenses, including GPUI and GPUI Kit
 (Apache-2.0).
