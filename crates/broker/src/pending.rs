@@ -8,6 +8,11 @@
 //! place, so a junk request from another page cannot spoil your login. A
 //! callback counts only for the login it was checked against: starting
 //! another one in the meantime refuses it.
+//!
+//! Each method takes the clock and reads it once it holds the lock. A time
+//! read before waiting for the lock could be older than a login started in
+//! the meantime, which would then be taken for stale and removed.
+//!
 //! Nuvama echoes no `state` parameter, so the binding is held here, in the
 //! engine's memory, rather than in the redirect.
 
@@ -55,10 +60,15 @@ pub struct PendingLogins {
 }
 
 impl PendingLogins {
-    /// Records a login for `broker` started at `now`, replacing an earlier
-    /// one. Returns when it stops being accepted.
-    pub fn start(&self, broker: &'static str, now: DateTime<Utc>) -> DateTime<Utc> {
+    /// Records a login for `broker` started now, replacing an earlier one.
+    /// Returns when it stops being accepted.
+    pub fn start(
+        &self,
+        broker: &'static str,
+        clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> DateTime<Utc> {
         let mut inner = self.lock();
+        let now = clock();
         inner.last_attempt += 1;
         let attempt = LoginAttempt(inner.last_attempt);
         inner.by_broker.insert(
@@ -75,8 +85,13 @@ impl PendingLogins {
     /// login in place. Answers with the attempt to give to
     /// [`PendingLogins::commit`]. A stale one is removed, so it can never
     /// be accepted later.
-    pub fn check(&self, broker: &str, now: DateTime<Utc>) -> Result<LoginAttempt, CallbackRefused> {
-        current(&mut self.lock(), broker, now)
+    pub fn check(
+        &self,
+        broker: &str,
+        clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> Result<LoginAttempt, CallbackRefused> {
+        let mut inner = self.lock();
+        current(&mut inner, broker, clock())
     }
 
     /// Runs `publish` (store the session and start using it) if `attempt`
@@ -88,15 +103,15 @@ impl PendingLogins {
         &self,
         broker: &str,
         attempt: LoginAttempt,
-        now: DateTime<Utc>,
+        clock: impl FnOnce() -> DateTime<Utc>,
         publish: impl FnOnce() -> Result<T, E>,
     ) -> Result<Result<T, E>, CallbackRefused> {
         let mut inner = self.lock();
-        // Compared before the age check, which removes a stale entry: a
-        // newer login must survive even if it started after `now` was read.
+        // Compared before the age check, which removes a stale entry: this
+        // callback must never remove a newer login.
         match inner.by_broker.get(broker) {
             Some(p) if p.attempt != attempt => return Err(CallbackRefused::Replaced),
-            _ => current(&mut inner, broker, now)?,
+            _ => current(&mut inner, broker, clock())?,
         };
         let published = publish();
         if published.is_ok() {
@@ -144,8 +159,8 @@ mod tests {
 
     /// Check and commit in one go.
     fn take(p: &PendingLogins, broker: &str, now: DateTime<Utc>) -> Result<(), CallbackRefused> {
-        let attempt = p.check(broker, now)?;
-        p.commit(broker, attempt, now, || Ok::<_, ()>(()))
+        let attempt = p.check(broker, || now)?;
+        p.commit(broker, attempt, || now, || Ok::<_, ()>(()))
             .map(|r| r.unwrap())
     }
 
@@ -153,14 +168,19 @@ mod tests {
     fn an_earlier_callback_cannot_use_up_a_newer_login() {
         let p = PendingLogins::default();
         let now = at("2026-12-21T03:16:00Z");
-        p.start("nuvama", at("2026-12-21T03:15:00Z"));
-        let first = p.check("nuvama", now).unwrap();
-        p.start("nuvama", now);
+        p.start("nuvama", || at("2026-12-21T03:15:00Z"));
+        let first = p.check("nuvama", || now).unwrap();
+        p.start("nuvama", || now);
         let mut ran = false;
-        let refused = p.commit("nuvama", first, now, || {
-            ran = true;
-            Ok::<_, ()>(())
-        });
+        let refused = p.commit(
+            "nuvama",
+            first,
+            || now,
+            || {
+                ran = true;
+                Ok::<_, ()>(())
+            },
+        );
         assert_eq!(refused, Err(CallbackRefused::Replaced));
         assert!(!ran);
         assert_eq!(take(&p, "nuvama", now), Ok(()));
@@ -170,24 +190,43 @@ mod tests {
     fn a_login_started_after_the_commit_time_was_read_survives() {
         let p = PendingLogins::default();
         let read = at("2026-12-21T03:16:00Z");
-        p.start("nuvama", at("2026-12-21T03:15:00Z"));
-        let first = p.check("nuvama", read).unwrap();
+        p.start("nuvama", || at("2026-12-21T03:15:00Z"));
+        let first = p.check("nuvama", || read).unwrap();
         let newer = at("2026-12-21T03:16:01Z");
-        p.start("nuvama", newer);
-        let refused = p.commit("nuvama", first, read, || Ok::<_, ()>(()));
+        p.start("nuvama", || newer);
+        let refused = p.commit("nuvama", first, || read, || Ok::<_, ()>(()));
         assert_eq!(refused, Err(CallbackRefused::Replaced));
         assert_eq!(take(&p, "nuvama", newer), Ok(()));
+    }
+
+    #[test]
+    fn the_clock_is_read_under_the_lock() {
+        let p = PendingLogins::default();
+        // Nobody can start a newer login between the reading and its use.
+        let clock = || {
+            assert!(p.inner.try_lock().is_err(), "clock read without the lock");
+            at("2026-12-21T03:16:00Z")
+        };
+        p.start("nuvama", clock);
+        let attempt = p.check("nuvama", clock).unwrap();
+        let done = p.commit("nuvama", attempt, clock, || Ok::<_, ()>(()));
+        assert_eq!(done, Ok(Ok(())));
     }
 
     #[test]
     fn a_failed_publish_leaves_it_in_place() {
         let p = PendingLogins::default();
         let now = at("2026-12-21T03:16:00Z");
-        p.start("nuvama", now);
-        let attempt = p.check("nuvama", now).unwrap();
-        let failed = p.commit("nuvama", attempt, now, || Err::<(), _>("keychain locked"));
+        p.start("nuvama", || now);
+        let attempt = p.check("nuvama", || now).unwrap();
+        let failed = p.commit(
+            "nuvama",
+            attempt,
+            || now,
+            || Err::<(), _>("keychain locked"),
+        );
         assert_eq!(failed, Ok(Err("keychain locked")));
-        assert_eq!(p.check("nuvama", now), Ok(attempt));
+        assert_eq!(p.check("nuvama", || now), Ok(attempt));
     }
 
     #[test]
@@ -202,7 +241,7 @@ mod tests {
     #[test]
     fn the_first_callback_uses_it_up() {
         let p = PendingLogins::default();
-        let expires = p.start("nuvama", at("2026-12-21T03:15:00Z"));
+        let expires = p.start("nuvama", || at("2026-12-21T03:15:00Z"));
         assert_eq!(expires, at("2026-12-21T03:25:00Z"));
         assert_eq!(take(&p, "nuvama", at("2026-12-21T03:16:00Z")), Ok(()));
         assert_eq!(
@@ -214,9 +253,9 @@ mod tests {
     #[test]
     fn a_stale_one_is_refused_and_removed() {
         let p = PendingLogins::default();
-        p.start("nuvama", at("2026-12-21T03:15:00Z"));
+        p.start("nuvama", || at("2026-12-21T03:15:00Z"));
         assert_eq!(take(&p, "nuvama", at("2026-12-21T03:25:00Z")), Ok(()));
-        p.start("nuvama", at("2026-12-21T03:15:00Z"));
+        p.start("nuvama", || at("2026-12-21T03:15:00Z"));
         assert_eq!(
             take(&p, "nuvama", at("2026-12-21T03:25:01Z")),
             Err(CallbackRefused::Stale)
@@ -230,7 +269,7 @@ mod tests {
     #[test]
     fn a_clock_moved_back_is_not_trusted() {
         let p = PendingLogins::default();
-        p.start("nuvama", at("2026-12-21T03:15:00Z"));
+        p.start("nuvama", || at("2026-12-21T03:15:00Z"));
         assert_eq!(
             take(&p, "nuvama", at("2026-12-21T03:14:00Z")),
             Err(CallbackRefused::Stale)
@@ -240,18 +279,18 @@ mod tests {
     #[test]
     fn a_check_leaves_it_in_place_until_taken() {
         let p = PendingLogins::default();
-        p.start("nuvama", at("2026-12-21T03:15:00Z"));
+        p.start("nuvama", || at("2026-12-21T03:15:00Z"));
         assert_eq!(
-            p.check("nuvama", at("2026-12-21T03:16:00Z")).map(drop),
+            p.check("nuvama", || at("2026-12-21T03:16:00Z")).map(drop),
             Ok(())
         );
         assert_eq!(
-            p.check("nuvama", at("2026-12-21T03:17:00Z")).map(drop),
+            p.check("nuvama", || at("2026-12-21T03:17:00Z")).map(drop),
             Ok(())
         );
         assert_eq!(take(&p, "nuvama", at("2026-12-21T03:18:00Z")), Ok(()));
         assert_eq!(
-            p.check("nuvama", at("2026-12-21T03:18:01Z")),
+            p.check("nuvama", || at("2026-12-21T03:18:01Z")),
             Err(CallbackRefused::NoPendingLogin)
         );
     }
@@ -259,13 +298,13 @@ mod tests {
     #[test]
     fn a_stale_check_removes_it() {
         let p = PendingLogins::default();
-        p.start("nuvama", at("2026-12-21T03:15:00Z"));
+        p.start("nuvama", || at("2026-12-21T03:15:00Z"));
         assert_eq!(
-            p.check("nuvama", at("2026-12-21T03:25:01Z")),
+            p.check("nuvama", || at("2026-12-21T03:25:01Z")),
             Err(CallbackRefused::Stale)
         );
         assert_eq!(
-            p.check("nuvama", at("2026-12-21T03:16:00Z")),
+            p.check("nuvama", || at("2026-12-21T03:16:00Z")),
             Err(CallbackRefused::NoPendingLogin)
         );
     }
@@ -273,7 +312,7 @@ mod tests {
     #[test]
     fn brokers_are_kept_apart() {
         let p = PendingLogins::default();
-        p.start("nuvama", at("2026-12-21T03:15:00Z"));
+        p.start("nuvama", || at("2026-12-21T03:15:00Z"));
         assert_eq!(
             take(&p, "dhan", at("2026-12-21T03:16:00Z")),
             Err(CallbackRefused::NoPendingLogin)

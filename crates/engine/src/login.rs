@@ -52,7 +52,7 @@ pub async fn start(
             "Nuvama is not set up: store nuvama.api_key and nuvama.api_secret with `prism-engine secrets set`",
         );
     };
-    let expires_at = st.pending.start(NUVAMA_ID, Utc::now());
+    let expires_at = st.pending.start(NUVAMA_ID, Utc::now);
     tracing::info!(%expires_at, "Nuvama login started; waiting for the callback");
     (
         StatusCode::OK,
@@ -110,7 +110,7 @@ fn is_page_load(headers: &HeaderMap) -> bool {
 async fn finish(st: &crate::AppState, query: &HashMap<String, String>) -> (StatusCode, String) {
     // Checked, not used up: a callback that fails below leaves the pending
     // login in place, so a junk request cannot spoil your login.
-    let attempt = match st.pending.check(NUVAMA_ID, Utc::now()) {
+    let attempt = match st.pending.check(NUVAMA_ID, Utc::now) {
         Ok(attempt) => attempt,
         Err(refused) => {
             tracing::warn!(%refused, "refused a Nuvama callback");
@@ -141,7 +141,7 @@ async fn finish(st: &crate::AppState, query: &HashMap<String, String>) -> (Statu
     // Stored and installed in one step, and only for the login this
     // callback was checked against. A failure to store leaves the pending
     // login in place.
-    let published = st.pending.commit(NUVAMA_ID, attempt, Utc::now(), || {
+    let published = st.pending.commit(NUVAMA_ID, attempt, Utc::now, || {
         store_session(st.secrets.as_ref(), &session.to_json())?;
         let changed = account_changed(st.nuvama.account_id().as_deref(), &session.account_id);
         st.nuvama.install(session);
@@ -283,7 +283,7 @@ mod tests {
     async fn a_stale_pending_login_is_refused() {
         let st = crate::tests::state("k");
         st.pending
-            .start(NUVAMA_ID, Utc::now() - chrono::Duration::minutes(11));
+            .start(NUVAMA_ID, || Utc::now() - chrono::Duration::minutes(11));
         let (status, msg) = finish(&st, &query(&[("request_id", "r1")])).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(msg.contains("more than 10 minutes"), "{msg}");
@@ -292,13 +292,13 @@ mod tests {
     #[tokio::test]
     async fn a_failed_callback_leaves_the_pending_login() {
         let st = crate::tests::state("k");
-        st.pending.start(NUVAMA_ID, Utc::now());
+        st.pending.start(NUVAMA_ID, Utc::now);
         // No request id: refused, but the pending login is still there.
         let (status, _) = finish(&st, &query(&[])).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = finish(&st, &query(&[])).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(st.pending.check(NUVAMA_ID, Utc::now()).is_ok());
+        assert!(st.pending.check(NUVAMA_ID, Utc::now).is_ok());
     }
 
     #[test]
