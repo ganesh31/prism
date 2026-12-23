@@ -8,6 +8,7 @@ members = [
     "crates/store",
     "crates/secrets",
     "crates/symbols",
+    "crates/calendar",
     "crates/engine",
 ]
 # The GPUI desktop app has its own Cargo.toml so the engine can be built
@@ -55,3 +56,4 @@ rusqlite_migration = "2.9"
 tempfile = "3"
 csv = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+toml = "1"

@@ -34,12 +34,12 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | P-06 | Symbol master: Nuvama and Dhan loaders in OpenAlgo's symbol format, join on exchange token (Dhan wins on lot and tick size), NIFTY and BANKNIFTY indices as data only, 08:00 IST refresh, search and `GET /api/v1/search` | Symbol master | P-03 | Done |
-| P-38 | Market calendar: `calendar/nse.toml` of holidays and special sessions, seeded from OpenAlgo's 2026 data; trading day and session times | Feed bus, candles and replay | P-03 | To do |
+| P-38 | Market calendar: `calendar/nse.toml` of holidays and special sessions, seeded from OpenAlgo's 2026 data; trading day and session times | Feed bus, candles and replay | P-03 | Done |
 | P-07 | Nuvama guided login: `nuvama.api_key` and `nuvama.api_secret`, vendor session, request id, session in keychain, `prism-engine login nuvama`, `/nuvama/callback` bound to a one-time pending login (10 min) | Broker login and secrets | P-04 | To do |
 | P-08 | Nuvama live ticks: TCP feed, whole symbol set in one batched request, 30 s heartbeat, reconnect after 180 s of silence with backoff | Nuvama data | P-02, P-07, P-38 | To do |
 | P-09 | Nuvama history: up to 60 days 1m and 5 years daily, newest first, bar-close to bar-start, gap fill, fallback warning, `GET /api/v1/history` | Nuvama data | P-03, P-06, P-07 | To do |
 | P-10 | Feed bus and latest-price map; latest price values MARKET and SL-M orders in the risk checks | Feed bus, candles and replay | P-02 | To do |
-| P-11 | Candle builder: 1m from ticks (history wins for finished minutes), N from 1 to 375 minutes from 1m, daily | Feed bus, candles and replay | P-10, P-03, P-38 | To do |
+| P-11 | Candle builder: 1m from ticks (history wins for finished minutes), N from 1 minute to a full session (375 cash, 390 F&O) from 1m, daily | Feed bus, candles and replay | P-10, P-03, P-38 | To do |
 | P-12 | Replay: the chart's symbol, a stored session, 1× to 60×, pause, step, four ticks per candle, its own paper broker, forced paper mode | Feed bus, candles and replay | P-11 | To do |
 
 **Build order:** P-06, P-07, P-10 and P-38 in any order; then P-08 and P-09; then P-11; then P-12. P-07, P-08 and P-09 each wait on answers recorded once from a real Nuvama account (an API Connect app with its redirect URL set to `http://127.0.0.1:5005/nuvama/callback`), redacted into `testdata/nuvama/`.
