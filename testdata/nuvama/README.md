@@ -29,3 +29,18 @@ recording replaces them like every other value.
 Start the engine with `--record-dir testdata/nuvama` and log in with
 `prism-engine login nuvama`. The engine writes `loginvendor.json` and
 `logindata.json`, already redacted. Read both before committing them.
+
+### Live ticks
+
+No live quote is recorded yet: the feed's unit tests use lines shaped by hand
+from the field names in OpenAlgo's `broker/nuvama/streaming`. To record, while
+the market is open and with a Nuvama session from today:
+
+```sh
+cargo run -p prism-engine -- --record-dir testdata/nuvama \
+  --watch NSE_INDEX:NIFTY --watch NSE:INFY
+```
+
+Every quote line is added to `ticks.jsonl`: only `streaming_type` and `data`,
+never the request or its app id key. A few minutes is enough. Read the file
+before committing it.

@@ -1,0 +1,875 @@
+//! Nuvama's live feed: one TCP socket, one JSON message per line both ways
+//! (docs/SPEC.md, Nuvama data and history store, Live ticks).
+//!
+//! Ported from OpenAlgo (https://github.com/marketcalls/openalgo, AGPL-3.0),
+//! broker/nuvama/streaming (nuvama_socket.py, _adapter.py, _mapping.py) at commit
+//! 701f303, which follow Nuvama's official Python SDK. What OpenAlgo learned
+//! from the live feed:
+//!
+//! - A subscribe replaces the whole symbol set, so the full set always goes
+//!   in one request.
+//! - Requests sent back to back can be dropped, so changes are gathered
+//!   until they have been quiet for [`QUIET`] (or [`MAX_WAIT`] after the
+//!   first), and requests are at least [`SEND_GAP`] apart.
+//! - An empty message every 30 s keeps the socket open.
+//!
+//! Two differences: silence counts as a stall only while a market is open,
+//! and the backoff starts over only once data arrives, so a server that
+//! accepts and at once drops connections is not retried every second.
+//!
+//! The socket is not encrypted and a subscribe carries the session's app id
+//! key: that is Nuvama's protocol. Requests are never logged.
+
+use crate::session::NuvamaSession;
+use async_trait::async_trait;
+use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use prism_broker::{BrokerResult, MarketData, SymbolMap};
+use prism_core::{InstrumentKey, Tick};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, watch};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+
+pub const STREAM_ADDR: (&str, u16) = ("ncst.nuvamawealth.com", 9443);
+
+const HEARTBEAT: Duration = Duration::from_secs(30);
+/// With symbols subscribed, a market open and nothing at all received for
+/// this long, reconnect.
+const STALL: Duration = Duration::from_secs(180);
+const QUIET: Duration = Duration::from_millis(500);
+const MAX_WAIT: Duration = Duration::from_secs(2);
+const SEND_GAP: Duration = Duration::from_millis(500);
+/// For a connect, and for one write.
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A partial line longer than this means the stream is broken: reconnect.
+const MAX_PENDING: usize = 1 << 20;
+/// Ticks held for a reader that is behind.
+const TICKS_HELD: usize = 4096;
+
+/// The feed's state, for the app's "Feed reconnecting".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedStatus {
+    /// No current session, or nothing to subscribe to.
+    Idle,
+    Connected,
+    Reconnecting,
+}
+
+/// What a subscribe says about the session. No `Debug`: the key is secret.
+#[derive(Clone, PartialEq, Eq)]
+struct StreamLogin {
+    app_id: String,
+    account_type: String,
+    expires_at: DateTime<Utc>,
+}
+
+impl StreamLogin {
+    fn of(s: &NuvamaSession) -> Self {
+        let account_type = match s.account_type.trim() {
+            "" => "EQ",
+            t => t,
+        };
+        Self {
+            app_id: s.app_id_key.clone(),
+            account_type: account_type.to_owned(),
+            expires_at: s.expires_at(),
+        }
+    }
+
+    /// One line asking for exactly `symbols`; none ends the subscription.
+    fn request(&self, symbols: &BTreeSet<String>) -> String {
+        let list: Vec<Value> = symbols.iter().map(|s| json!({ "symbol": s })).collect();
+        let kind = if symbols.is_empty() {
+            "unsubscribe"
+        } else {
+            "subscribe"
+        };
+        let body = json!({
+            "request": {
+                "streaming_type": "quote",
+                "data": { "accType": self.account_type, "symbols": list },
+                "formFactor": "P",
+                "appID": self.app_id,
+                "response_format": "json",
+                "request_type": kind,
+            },
+            "echo": {},
+        });
+        format!("{body}\n")
+    }
+}
+
+/// One quote message, by Nuvama's streaming symbol (`1594_NSE`, `-29`).
+#[derive(Debug, Clone, PartialEq)]
+struct Quote {
+    symbol: String,
+    ltp: Decimal,
+    volume: Option<u64>,
+    /// When the exchange says it traded; `None` if missing or unreadable.
+    time: Option<DateTime<Utc>>,
+}
+
+/// A number sent as a JSON number or as text, with or without commas.
+fn number(v: Option<&Value>) -> Option<Decimal> {
+    let text = match v? {
+        Value::String(s) => s.replace(',', ""),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let text = text.trim();
+    text.parse()
+        .ok()
+        .or_else(|| Decimal::from_scientific(text).ok())
+}
+
+/// `21 Jul 2023, 12:44:55 PM` or `21/07/2023 12:35:39`, in IST.
+fn ist_time(text: &str) -> Option<DateTime<Utc>> {
+    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60)?;
+    ["%d %b %Y, %I:%M:%S %p", "%d/%m/%Y %H:%M:%S"]
+        .iter()
+        .find_map(|f| NaiveDateTime::parse_from_str(text.trim(), f).ok())
+        .and_then(|t| t.and_local_timezone(ist).single())
+        .map(|t| t.to_utc())
+}
+
+/// Reads one line. `None` for a heartbeat, another kind of message, or a
+/// quote without a price.
+fn decode(line: &[u8]) -> Option<Quote> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let response = v.get("response")?;
+    if response.get("streaming_type")?.as_str()? != "quote" {
+        return None;
+    }
+    let data = response.get("data")?;
+    let symbol = data.get("sym").or_else(|| data.get("symbol"))?.as_str()?;
+    let ltp = number(data.get("ltp")).filter(|p| *p > Decimal::ZERO)?;
+    let time = ["altt", "ltt"]
+        .iter()
+        .find_map(|k| ist_time(data.get(*k)?.as_str()?));
+    Some(Quote {
+        symbol: symbol.to_owned(),
+        ltp,
+        volume: number(data.get("vol")).and_then(|v| v.trunc().try_into().ok()),
+        time,
+    })
+}
+
+/// Splits whole lines off the front of `pending`.
+fn take_lines(pending: &mut Vec<u8>, mut each: impl FnMut(&[u8])) {
+    let Some(end) = pending.iter().rposition(|b| *b == b'\n') else {
+        return;
+    };
+    for line in pending[..end].split(|b| *b == b'\n') {
+        let line = line.trim_ascii();
+        if !line.is_empty() && line != b"{}" {
+            each(line);
+        }
+    }
+    pending.drain(..=end);
+}
+
+/// Why a connection ended.
+enum Ended {
+    /// Another session is to be used.
+    NewLogin,
+    /// The plugin is gone.
+    Closed,
+}
+
+type OpenMarket = dyn Fn() -> bool + Send + Sync;
+
+/// Given each quote line, for test data (`--record-dir`).
+pub type QuoteRecorder = Box<dyn FnMut(&str) + Send>;
+
+/// The quote in `line` alone, or `None` for any other message. The rest of
+/// the line (Nuvama echoes parts of a request) is left out: a recording
+/// must not hold the app id key.
+fn recordable(line: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let r = v.get("response")?;
+    let (kind, data) = (r.get("streaming_type")?, r.get("data")?);
+    (kind == "quote")
+        .then(|| json!({ "response": { "streaming_type": kind, "data": data } }).to_string())
+}
+
+/// The names at the top of a message and in its response, to say in the log
+/// what an unexpected one looks like without its values.
+fn shape(line: &[u8]) -> String {
+    let names = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_object)
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    match serde_json::from_slice::<Value>(line) {
+        Ok(v) => format!(
+            "{:?}, response {:?}",
+            names(Some(&v)),
+            names(v.get("response"))
+        ),
+        Err(_) => format!("not JSON, {} bytes", line.len()),
+    }
+}
+
+/// Keeps the socket up and the symbol set sent.
+struct Client {
+    login: watch::Receiver<Option<StreamLogin>>,
+    symbols: watch::Receiver<BTreeSet<String>>,
+    status: watch::Sender<FeedStatus>,
+    market_open: Arc<OpenMarket>,
+}
+
+impl Client {
+    /// Connects with `connect` whenever there is a session and something to
+    /// subscribe to. Ends when the plugin is dropped.
+    async fn run<S, F>(mut self, mut connect: impl FnMut() -> F, mut on_line: impl FnMut(&[u8]))
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        F: Future<Output = io::Result<S>>,
+    {
+        let mut backoff = FIRST_BACKOFF;
+        loop {
+            let Some(login) = self.ready().await else {
+                return;
+            };
+            let mut heard = false;
+            let ended = match timeout(IO_TIMEOUT, connect()).await {
+                Ok(Ok(socket)) => {
+                    self.connection(socket, &login, &mut |line| {
+                        heard = true;
+                        on_line(line);
+                    })
+                    .await
+                }
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(io::Error::other("no answer to the connection")),
+            };
+            if heard {
+                backoff = FIRST_BACKOFF;
+            }
+            match ended {
+                Ok(Ended::Closed) => return,
+                Ok(Ended::NewLogin) => backoff = FIRST_BACKOFF,
+                Err(e) => {
+                    tracing::warn!(error = %e, retry_in = ?backoff, "Nuvama feed lost; reconnecting");
+                    self.status.send_replace(FeedStatus::Reconnecting);
+                    tokio::select! {
+                        () = sleep(backoff) => backoff = (backoff * 2).min(MAX_BACKOFF),
+                        changed = self.login.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            backoff = FIRST_BACKOFF;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits for a current session and a non-empty set. `None` once the
+    /// plugin is gone.
+    async fn ready(&mut self) -> Option<StreamLogin> {
+        loop {
+            let login = self.login.borrow_and_update().clone();
+            let wanted = !self.symbols.borrow_and_update().is_empty();
+            if let Some(l) = login.filter(|l| wanted && Utc::now() < l.expires_at) {
+                return Some(l);
+            }
+            self.status.send_replace(FeedStatus::Idle);
+            tokio::select! {
+                r = self.login.changed() => r.ok()?,
+                r = self.symbols.changed() => r.ok()?,
+            }
+        }
+    }
+
+    async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        mut socket: S,
+        login: &StreamLogin,
+        on_line: &mut impl FnMut(&[u8]),
+    ) -> io::Result<Ended> {
+        // A new socket has nothing subscribed: send the whole set at once.
+        let mut sent = self.symbols.borrow_and_update().clone();
+        write(&mut socket, &login.request(&sent)).await?;
+        self.status.send_replace(FeedStatus::Connected);
+        tracing::info!(symbols = sent.len(), "Nuvama feed connected");
+
+        let now = Instant::now();
+        let (mut last_sent, mut last_heard, mut next_beat) = (now, now, now + HEARTBEAT);
+        // The first and the latest change not sent yet.
+        let mut changed: Option<(Instant, Instant)> = None;
+        let mut pending = Vec::new();
+        loop {
+            let send_at = changed.map(|(first, last)| {
+                (last + QUIET)
+                    .min(first + MAX_WAIT)
+                    .max(last_sent + SEND_GAP)
+            });
+            tokio::select! {
+                read = socket.read_buf(&mut pending) => {
+                    if read? == 0 {
+                        return Err(io::Error::other("closed by Nuvama"));
+                    }
+                    last_heard = Instant::now();
+                    take_lines(&mut pending, &mut *on_line);
+                    if pending.len() > MAX_PENDING {
+                        return Err(io::Error::other("a line that never ends"));
+                    }
+                }
+                r = self.symbols.changed() => {
+                    if r.is_err() {
+                        return Ok(Ended::Closed);
+                    }
+                    self.symbols.borrow_and_update();
+                    let now = Instant::now();
+                    changed = Some((changed.map_or(now, |(first, _)| first), now));
+                }
+                r = self.login.changed() => {
+                    return Ok(if r.is_err() { Ended::Closed } else { Ended::NewLogin });
+                }
+                () = sleep_until(send_at.unwrap_or(now)), if send_at.is_some() => {
+                    changed = None;
+                    let wanted = self.symbols.borrow_and_update().clone();
+                    if wanted != sent {
+                        write(&mut socket, &login.request(&wanted)).await?;
+                        tracing::info!(symbols = wanted.len(), "Nuvama feed: symbol set sent");
+                        sent = wanted;
+                        last_sent = Instant::now();
+                        // The wait for data after a subscribe is not a stall.
+                        last_heard = last_sent;
+                    }
+                }
+                () = sleep_until(next_beat) => {
+                    write(&mut socket, "{}\n").await?;
+                    next_beat = Instant::now() + HEARTBEAT;
+                }
+                () = sleep_until(last_heard + STALL) => {
+                    if !sent.is_empty() && (self.market_open)() {
+                        return Err(io::Error::other("nothing received for 180 s"));
+                    }
+                    last_heard = Instant::now();
+                }
+            }
+        }
+    }
+}
+
+async fn write(socket: &mut (impl AsyncWrite + Unpin), line: &str) -> io::Result<()> {
+    timeout(IO_TIMEOUT, socket.write_all(line.as_bytes()))
+        .await
+        .map_err(|_| io::Error::other("a write did not finish"))?
+}
+
+/// Nuvama's [`MarketData`]: the wanted symbols in, ticks out.
+pub struct NuvamaFeed {
+    tokens: Arc<dyn SymbolMap>,
+    /// The instrument for each subscribed streaming symbol.
+    keys: Arc<RwLock<HashMap<String, InstrumentKey>>>,
+    /// Instruments already warned about, so each is named once.
+    unlisted: Mutex<HashSet<InstrumentKey>>,
+    symbols: watch::Sender<BTreeSet<String>>,
+    login: watch::Sender<Option<StreamLogin>>,
+    status: watch::Receiver<FeedStatus>,
+    ticks: broadcast::Sender<Tick>,
+}
+
+impl NuvamaFeed {
+    /// Starts the feed's task; it connects once there is a session and a
+    /// symbol (see `NuvamaPlugin::with_feed`).
+    pub(crate) fn start(
+        tokens: Arc<dyn SymbolMap>,
+        in_session: impl Fn(&InstrumentKey, DateTime<Utc>) -> bool + Send + Sync + 'static,
+        record: Option<QuoteRecorder>,
+    ) -> Self {
+        let (feed, client) = Self::build(tokens, in_session);
+        let on_line = feed.line_reader(record);
+        tokio::spawn(client.run(|| TcpStream::connect(STREAM_ADDR), on_line));
+        feed
+    }
+
+    fn build(
+        tokens: Arc<dyn SymbolMap>,
+        in_session: impl Fn(&InstrumentKey, DateTime<Utc>) -> bool + Send + Sync + 'static,
+    ) -> (Self, Client) {
+        let keys: Arc<RwLock<HashMap<String, InstrumentKey>>> = Arc::default();
+        let wanted = keys.clone();
+        // Silence is a fault if any wanted instrument should be trading.
+        let market_open = Arc::new(move || {
+            let now = Utc::now();
+            let keys = wanted.read().unwrap_or_else(PoisonError::into_inner);
+            keys.values().any(|k| in_session(k, now))
+        });
+        let (symbols, symbols_rx) = watch::channel(BTreeSet::new());
+        let (login, login_rx) = watch::channel(None);
+        let (status_tx, status) = watch::channel(FeedStatus::Idle);
+        let feed = Self {
+            tokens,
+            keys,
+            unlisted: Mutex::default(),
+            symbols,
+            login,
+            status,
+            ticks: broadcast::channel(TICKS_HELD).0,
+        };
+        let client = Client {
+            login: login_rx,
+            symbols: symbols_rx,
+            status: status_tx,
+            market_open,
+        };
+        (feed, client)
+    }
+
+    /// Turns lines into ticks for the instruments wanted now.
+    fn line_reader(&self, mut record: Option<QuoteRecorder>) -> impl FnMut(&[u8]) + Send + 'static {
+        let (keys, ticks) = (self.keys.clone(), self.ticks.clone());
+        // Each kind of surprise is logged once.
+        let (mut unread, mut untimed) = (false, false);
+        move |line| {
+            if let Some(record) = &mut record
+                && let Some(quote) = recordable(line)
+            {
+                record(&quote);
+            }
+            let Some(q) = decode(line) else {
+                if !std::mem::replace(&mut unread, true) {
+                    tracing::warn!(names = %shape(line), "a Nuvama feed message is not a quote with a price; skipping these");
+                }
+                return;
+            };
+            let keys = keys.read().unwrap_or_else(PoisonError::into_inner);
+            // A late quote for a symbol no longer wanted.
+            let Some(instrument) = keys.get(&q.symbol).cloned() else {
+                return;
+            };
+            if q.time.is_none() && !std::mem::replace(&mut untimed, true) {
+                tracing::warn!(%instrument, "a Nuvama quote has no readable time; using the time it arrived");
+            }
+            // No reader is not an error.
+            let _ = ticks.send(Tick {
+                instrument,
+                ltp: q.ltp,
+                volume: q.volume,
+                time: q.time.unwrap_or_else(Utc::now),
+            });
+        }
+    }
+
+    /// Connects again with a new session.
+    pub(crate) fn use_session(&self, session: &NuvamaSession) {
+        self.login.send_replace(Some(StreamLogin::of(session)));
+    }
+
+    pub fn status(&self) -> watch::Receiver<FeedStatus> {
+        self.status.clone()
+    }
+}
+
+#[async_trait]
+impl MarketData for NuvamaFeed {
+    fn id(&self) -> &'static str {
+        crate::NUVAMA_ID
+    }
+
+    /// Replaces the whole set. An instrument Nuvama does not list is left
+    /// out with a warning, so it cannot stop the others.
+    async fn subscribe(&self, instruments: &[InstrumentKey]) -> BrokerResult<()> {
+        let mut keys = HashMap::new();
+        for i in instruments {
+            match self.tokens.broker_symbol(i) {
+                Some(symbol) => {
+                    keys.insert(symbol, i.clone());
+                }
+                None => {
+                    let mut unlisted = self.unlisted.lock().unwrap_or_else(PoisonError::into_inner);
+                    if unlisted.insert(i.clone()) {
+                        tracing::warn!(instrument = %i, "Nuvama has no live data for this");
+                    }
+                }
+            }
+        }
+        let wanted: BTreeSet<String> = keys.keys().cloned().collect();
+        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = keys;
+        self.symbols.send_if_modified(|set| {
+            let new = *set != wanted;
+            *set = wanted;
+            new
+        });
+        Ok(())
+    }
+
+    fn ticks(&self) -> broadcast::Receiver<Tick> {
+        self.ticks.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::tests::session;
+    use prism_core::Exchange;
+    use rust_decimal_macros::dec;
+    use std::collections::VecDeque;
+    use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, duplex};
+    use tokio::sync::mpsc;
+
+    // Shaped by hand from OpenAlgo's field names until real lines are
+    // recorded (testdata/nuvama/README.md).
+    const INFY: &str = r#"{"response":{"streaming_type":"quote","data":{"sym":"1594_NSE","ltp":"1,512.35","vol":"12,34,567","altt":"21 Dec 2026, 10:15:30 AM","c":"1500"}}}"#;
+
+    fn set(symbols: &[&str]) -> BTreeSet<String> {
+        symbols.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn login() -> NuvamaSession {
+        let mut s = session("2026-12-21T03:45:00Z");
+        s.logged_in_at = Utc::now();
+        s
+    }
+
+    #[test]
+    fn a_quote_line_decodes() {
+        let q = decode(INFY.as_bytes()).unwrap();
+        assert_eq!(q.symbol, "1594_NSE");
+        assert_eq!((q.ltp, q.volume), (dec!(1512.35), Some(1_234_567)));
+        // 10:15:30 IST.
+        assert_eq!(q.time.unwrap().to_rfc3339(), "2026-12-21T04:45:30+00:00");
+        // Numbers, the other name and the other time format.
+        let index = r#"{"response":{"streaming_type":"quote","data":{"symbol":"-29","ltp":24000.05,"ltt":"21/12/2026 15:29:59"}}}"#;
+        let q = decode(index.as_bytes()).unwrap();
+        assert_eq!(
+            (q.symbol.as_str(), q.ltp, q.volume),
+            ("-29", dec!(24000.05), None)
+        );
+        assert_eq!(q.time.unwrap().to_rfc3339(), "2026-12-21T09:59:59+00:00");
+    }
+
+    #[test]
+    fn lines_without_a_price_are_skipped() {
+        for line in [
+            "{}",
+            "not json",
+            r#"{"response":{"streaming_type":"quote2","data":{"sym":"1594_NSE","ltp":"1"}}}"#,
+            r#"{"response":{"streaming_type":"quote","data":{"sym":"1594_NSE","ltp":"--"}}}"#,
+            r#"{"response":{"streaming_type":"quote","data":{"sym":"1594_NSE","ltp":0}}}"#,
+            r#"{"response":{"streaming_type":"quote","data":{"ltp":"1500"}}}"#,
+        ] {
+            assert_eq!(decode(line.as_bytes()), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_recording_keeps_the_quote_and_nothing_else() {
+        let line = r#"{"response":{"streaming_type":"quote","appID":"KEY-1","data":{"sym":"-29","ltp":"24000.05"}},"echo":{"appID":"KEY-1"}}"#;
+        let kept = recordable(line.as_bytes()).unwrap();
+        assert!(!kept.contains("KEY-1"), "{kept}");
+        assert_eq!(decode(kept.as_bytes()), decode(line.as_bytes()));
+        assert!(decode(kept.as_bytes()).is_some());
+        assert_eq!(recordable(br#"{"error":{"appID":"KEY-1"}}"#), None);
+        // Nor does the log line for an unexpected message.
+        let shown = shape(br#"{"error":{"appID":"KEY-1"}}"#);
+        assert!(shown.contains("error") && !shown.contains("KEY-1"));
+    }
+
+    #[test]
+    fn lines_split_across_reads_are_joined() {
+        let mut seen = Vec::new();
+        let mut pending = b"{\"a\":1}\r\n{}\n{\"b\"".to_vec();
+        take_lines(&mut pending, |l| seen.push(l.to_vec()));
+        assert_eq!(pending, b"{\"b\"");
+        pending.extend(b":2}\n");
+        take_lines(&mut pending, |l| seen.push(l.to_vec()));
+        assert_eq!(seen, [b"{\"a\":1}".to_vec(), b"{\"b\":2}".to_vec()]);
+        assert!(pending.is_empty());
+    }
+
+    /// The feed against pretend servers, on a paused clock.
+    struct Rig {
+        feed: NuvamaFeed,
+        servers: mpsc::UnboundedReceiver<(Instant, Server)>,
+        refuse: Arc<Mutex<VecDeque<()>>>,
+        attempts: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    type Server = BufReader<DuplexStream>;
+
+    struct Tokens;
+    impl SymbolMap for Tokens {
+        fn broker_symbol(&self, key: &InstrumentKey) -> Option<String> {
+            match key.symbol.as_str() {
+                "NIFTY" => Some("-29".into()),
+                "INFY" => Some("1594_NSE".into()),
+                "TCS" => Some("11536_NSE".into()),
+                _ => None,
+            }
+        }
+    }
+
+    fn key(symbol: &str) -> InstrumentKey {
+        let exchange = if symbol == "NIFTY" {
+            Exchange::NseIndex
+        } else {
+            Exchange::Nse
+        };
+        InstrumentKey::new(exchange, symbol)
+    }
+
+    fn rig(market_open: bool, refusals: usize) -> Rig {
+        let (feed, client) = NuvamaFeed::build(Arc::new(Tokens), move |_, _| market_open);
+        let (tx, servers) = mpsc::unbounded_channel();
+        let refuse = Arc::new(Mutex::new(VecDeque::from(vec![(); refusals])));
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let (r, a) = (refuse.clone(), attempts.clone());
+        let connect = move || {
+            a.lock().unwrap().push(Instant::now());
+            let refused = r.lock().unwrap().pop_front().is_some();
+            let tx = tx.clone();
+            async move {
+                if refused {
+                    return Err(io::Error::other("refused"));
+                }
+                let (ours, theirs) = duplex(1 << 16);
+                let _ = tx.send((Instant::now(), BufReader::new(theirs)));
+                Ok(ours)
+            }
+        };
+        tokio::spawn(client.run(connect, feed.line_reader(None)));
+        Rig {
+            feed,
+            servers,
+            refuse,
+            attempts,
+        }
+    }
+
+    impl Rig {
+        async fn want(&self, symbols: &[&str]) {
+            let keys: Vec<_> = symbols.iter().map(|s| key(s)).collect();
+            self.feed.subscribe(&keys).await.unwrap();
+        }
+
+        async fn server(&mut self) -> Server {
+            self.servers.recv().await.unwrap().1
+        }
+    }
+
+    /// The next request that is not a heartbeat: its type and symbols.
+    async fn request(server: &mut Server) -> (String, BTreeSet<String>) {
+        loop {
+            let mut line = String::new();
+            assert!(server.read_line(&mut line).await.unwrap() > 0, "closed");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let Some(r) = v.get("request") else { continue };
+            assert_eq!(r["streaming_type"], "quote");
+            assert_eq!(r["appID"], login().app_id_key);
+            let symbols = r["data"]["symbols"].as_array().unwrap();
+            return (
+                r["request_type"].as_str().unwrap().to_owned(),
+                symbols
+                    .iter()
+                    .map(|s| s["symbol"].as_str().unwrap().to_owned())
+                    .collect(),
+            );
+        }
+    }
+
+    fn subscribe(symbols: &[&str]) -> (String, BTreeSet<String>) {
+        ("subscribe".into(), set(symbols))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn it_connects_only_with_a_session_and_a_symbol() {
+        let mut rig = rig(true, 0);
+        rig.want(&["NIFTY"]).await;
+        sleep(Duration::from_secs(60)).await;
+        assert!(rig.servers.try_recv().is_err());
+        assert_eq!(*rig.feed.status().borrow(), FeedStatus::Idle);
+        // Yesterday's session is no use either.
+        rig.feed.use_session(&session("2026-01-05T04:00:00Z"));
+        sleep(Duration::from_secs(60)).await;
+        assert!(rig.servers.try_recv().is_err());
+        rig.feed.use_session(&login());
+        assert_eq!(request(&mut rig.server().await).await, subscribe(&["-29"]));
+        assert_eq!(*rig.feed.status().borrow(), FeedStatus::Connected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_changes_sends_one_request_with_the_whole_set() {
+        let mut rig = rig(true, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY"]).await;
+        let mut server = rig.server().await;
+        request(&mut server).await;
+        sleep(Duration::from_secs(5)).await;
+        let start = Instant::now();
+        rig.want(&["NIFTY", "INFY"]).await;
+        sleep(Duration::from_millis(100)).await;
+        // One with no Nuvama symbol does not stop the rest.
+        rig.want(&["NIFTY", "INFY", "TCS", "NOSUCH"]).await;
+        assert_eq!(
+            request(&mut server).await,
+            subscribe(&["-29", "1594_NSE", "11536_NSE"])
+        );
+        assert_eq!(start.elapsed().as_millis() / 100, 6);
+        // Emptying the set ends the subscription, on the same socket.
+        rig.want(&[]).await;
+        assert_eq!(
+            request(&mut server).await,
+            ("unsubscribe".into(), BTreeSet::new())
+        );
+        assert_eq!(rig.attempts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_that_never_settles_still_goes_out() {
+        let mut rig = rig(true, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY"]).await;
+        let mut server = rig.server().await;
+        request(&mut server).await;
+        sleep(Duration::from_secs(5)).await;
+        let start = Instant::now();
+        let feed = &rig.feed;
+        let flip = async {
+            loop {
+                feed.subscribe(&[key("INFY")]).await.unwrap();
+                sleep(Duration::from_millis(200)).await;
+                feed.subscribe(&[key("TCS")]).await.unwrap();
+                sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::select! {
+            () = flip => unreachable!(),
+            _ = request(&mut server) => {}
+        }
+        assert!(start.elapsed() >= MAX_WAIT && start.elapsed() < MAX_WAIT * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_goes_out_every_30_seconds() {
+        let mut rig = rig(false, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY"]).await;
+        let mut server = rig.server().await;
+        request(&mut server).await;
+        let start = Instant::now();
+        for n in 1..=3 {
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "{}\n");
+            assert_eq!(start.elapsed().as_secs(), 30 * n);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_in_a_session_reconnects_and_resubscribes() {
+        let mut rig = rig(true, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY", "INFY"]).await;
+        let (first, mut server) = rig.servers.recv().await.unwrap();
+        request(&mut server).await;
+        // Anything received, even for nobody, puts the stall off.
+        sleep(Duration::from_secs(100)).await;
+        server.get_mut().write_all(b"{}\n").await.unwrap();
+        let (second, mut again) = rig.servers.recv().await.unwrap();
+        // 100 s, 180 s of silence, then the first backoff.
+        assert_eq!((second - first).as_secs(), 281);
+        assert_eq!(request(&mut again).await, subscribe(&["-29", "1594_NSE"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_while_the_market_is_closed_is_not_a_stall() {
+        let mut rig = rig(false, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY"]).await;
+        let mut server = rig.server().await;
+        request(&mut server).await;
+        sleep(Duration::from_secs(3600)).await;
+        assert_eq!(rig.attempts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_backoff_doubles_to_30_seconds_until_data_arrives() {
+        let mut rig = rig(true, 7);
+        rig.feed.use_session(&login());
+        rig.want(&["INFY"]).await;
+        let mut status = rig.feed.status();
+        let mut server = rig.server().await;
+        let gaps = |rig: &Rig| -> Vec<u64> {
+            let at = rig.attempts.lock().unwrap();
+            at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect()
+        };
+        assert_eq!(gaps(&rig), [1, 2, 4, 8, 16, 30, 30]);
+        // Accepted but dropped without data: still 30 s.
+        request(&mut server).await;
+        drop(server);
+        let mut server = rig.server().await;
+        assert_eq!(gaps(&rig).last(), Some(&30));
+        // Data arrived: the next loss starts over at 1 s.
+        request(&mut server).await;
+        server
+            .get_mut()
+            .write_all(format!("{INFY}\n").as_bytes())
+            .await
+            .unwrap();
+        sleep(Duration::from_secs(1)).await;
+        drop(server);
+        status
+            .wait_for(|s| *s == FeedStatus::Reconnecting)
+            .await
+            .unwrap();
+        rig.server().await;
+        assert_eq!(gaps(&rig).last(), Some(&2));
+        assert!(rig.refuse.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_login_reconnects_at_once() {
+        let mut rig = rig(true, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY"]).await;
+        let _old = rig.server().await;
+        sleep(Duration::from_secs(5)).await;
+        let start = Instant::now();
+        rig.feed.use_session(&login());
+        assert_eq!(request(&mut rig.server().await).await, subscribe(&["-29"]));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quotes_become_ticks_for_wanted_instruments_only() {
+        let mut rig = rig(true, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["INFY"]).await;
+        let mut ticks = rig.feed.ticks();
+        let mut server = rig.server().await;
+        request(&mut server).await;
+        let other = INFY.replace("1594_NSE", "11536_NSE");
+        server
+            .get_mut()
+            .write_all(format!("{other}\n{INFY}\n").as_bytes())
+            .await
+            .unwrap();
+        let tick = ticks.recv().await.unwrap();
+        assert_eq!((tick.instrument, tick.ltp), (key("INFY"), dec!(1512.35)));
+        assert_eq!(tick.time.to_rfc3339(), "2026-12-21T04:45:30+00:00");
+        assert!(ticks.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_empty_account_type_means_equity() {
+        let mut s = login();
+        s.account_type = " ".into();
+        assert_eq!(StreamLogin::of(&s).account_type, "EQ");
+    }
+}

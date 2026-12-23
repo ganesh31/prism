@@ -1,0 +1,298 @@
+//! Feeds the bus: Nuvama's ticks in, and the symbol set Nuvama is asked for
+//! (docs/SPEC.md, Nuvama data and history store, Live ticks).
+
+use prism_broker::{BrokerResult, ExecutionBroker, MarketData, SessionStatus};
+use prism_core::{Exchange, InstrumentKey};
+use prism_feed::FeedBus;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast::{self, error::RecvError};
+
+/// How often open orders and positions are read for the symbol set. A chart
+/// or watchlist change will not wait for it (P-19, P-20).
+const REFRESH: Duration = Duration::from_secs(15);
+
+/// Publishes every tick to the bus. Ends when the source is gone.
+pub async fn publish(mut ticks: broadcast::Receiver<prism_core::Tick>, bus: Arc<FeedBus>) {
+    loop {
+        match ticks.recv().await {
+            Ok(tick) => {
+                bus.publish(tick);
+            }
+            Err(RecvError::Lagged(n)) => {
+                tracing::warn!(dropped = n, "the feed bus fell behind: dropped old ticks");
+            }
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// The symbols with an open order or position at each broker. A broker that
+/// cannot be read keeps the symbols it last had, so a network error does not
+/// stop the prices of an open position.
+#[derive(Default)]
+struct Held(BTreeMap<&'static str, HashSet<InstrumentKey>>);
+
+impl Held {
+    async fn refresh(&mut self, brokers: &[Arc<dyn ExecutionBroker>]) {
+        // A broker no longer in use is dropped.
+        self.0.retain(|id, _| brokers.iter().any(|b| b.id() == *id));
+        for b in brokers {
+            match open_symbols(b.as_ref()).await {
+                Ok(symbols) => {
+                    self.0.insert(b.id(), symbols);
+                }
+                Err(e) => {
+                    tracing::debug!(broker = b.id(), error = %e, "orders and positions not read for the feed");
+                }
+            }
+        }
+    }
+
+    /// Everything held, plus `watch`, each once.
+    fn with(&self, watch: &[InstrumentKey]) -> Vec<InstrumentKey> {
+        let all: HashSet<_> = self.0.values().flatten().chain(watch).cloned().collect();
+        all.into_iter().collect()
+    }
+}
+
+async fn open_symbols(broker: &dyn ExecutionBroker) -> BrokerResult<HashSet<InstrumentKey>> {
+    let (orders, positions) = tokio::try_join!(broker.orders(), broker.positions())?;
+    let orders = orders
+        .into_iter()
+        .filter(|o| !o.status.is_final())
+        .map(|o| o.request.instrument);
+    let positions = positions
+        .into_iter()
+        .filter(|p| p.net_quantity != 0)
+        .map(|p| p.instrument);
+    Ok(orders.chain(positions).collect())
+}
+
+/// Keeps the subscription to `watch` plus every symbol with an open order or
+/// position at the active broker or paper. `state` is read each round, since
+/// the active broker can change; while logged out of Nuvama nothing is read.
+pub async fn keep_subscribed(
+    data: Arc<dyn MarketData>,
+    watch: Vec<InstrumentKey>,
+    state: impl Fn() -> (SessionStatus, Vec<Arc<dyn ExecutionBroker>>),
+) {
+    let mut held = Held::default();
+    let mut every = tokio::time::interval(REFRESH);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let (session, brokers) = state();
+        if session != SessionStatus::LoggedIn {
+            continue;
+        }
+        held.refresh(&brokers).await;
+        if let Err(e) = data.subscribe(&held.with(&watch)).await {
+            tracing::warn!(error = %e, "could not change the live data symbols");
+        }
+    }
+}
+
+/// `active` and `paper`, once each when paper is the active one.
+pub fn order_brokers(
+    active: Arc<dyn ExecutionBroker>,
+    paper: Arc<dyn ExecutionBroker>,
+) -> Vec<Arc<dyn ExecutionBroker>> {
+    if active.id() == paper.id() {
+        vec![paper]
+    } else {
+        vec![active, paper]
+    }
+}
+
+/// `NSE:INFY` or `NSE_INDEX:NIFTY`, for `--watch`.
+pub fn parse_instrument(text: &str) -> Result<InstrumentKey, String> {
+    let (exchange, symbol) = text
+        .split_once(':')
+        .ok_or("write it as EXCHANGE:SYMBOL, e.g. NSE:INFY")?;
+    let exchange: Exchange = serde_json::from_value(exchange.trim().to_uppercase().into())
+        .map_err(|_| format!("unknown exchange {exchange:?}"))?;
+    let symbol = symbol.trim().to_uppercase();
+    if symbol.is_empty() {
+        return Err("the symbol is missing".into());
+    }
+    Ok(InstrumentKey::new(exchange, symbol))
+}
+
+/// Appends recorded quote lines to `ticks.jsonl` in `dir`.
+pub fn recorder(dir: &Path) -> anyhow::Result<impl FnMut(&str) + Send + 'static> {
+    let path = dir.join("ticks.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| anyhow::anyhow!("cannot record ticks to {}: {e}", path.display()))?;
+    tracing::info!(path = %path.display(), "recording Nuvama's live quotes");
+    let mut failed = false;
+    Ok(move |line: &str| {
+        if let Err(e) = writeln!(file, "{line}")
+            && !std::mem::replace(&mut failed, true)
+        {
+            tracing::warn!(%e, "could not record a quote");
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use prism_broker::BrokerError;
+    use prism_core::*;
+    use rust_decimal_macros::dec;
+    use std::sync::Mutex;
+
+    fn nse(symbol: &str) -> InstrumentKey {
+        InstrumentKey::new(Exchange::Nse, symbol)
+    }
+
+    struct Fake {
+        id: &'static str,
+        /// `None`: cannot be read.
+        book: Mutex<Option<(Vec<BrokerOrder>, Vec<Position>)>>,
+        updates: broadcast::Sender<OrderUpdate>,
+    }
+
+    impl Fake {
+        fn new(id: &'static str, orders: Vec<BrokerOrder>, positions: Vec<Position>) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                book: Mutex::new(Some((orders, positions))),
+                updates: broadcast::channel(1).0,
+            })
+        }
+
+        fn read(&self) -> BrokerResult<(Vec<BrokerOrder>, Vec<Position>)> {
+            let book = self.book.lock().unwrap().clone();
+            book.ok_or(BrokerError::Network("down".into()))
+        }
+    }
+
+    #[async_trait]
+    impl ExecutionBroker for Fake {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        async fn place_order(&self, _: &OrderTag, _: &OrderRequest) -> BrokerResult<BrokerOrderId> {
+            unreachable!()
+        }
+        async fn modify_order(&self, _: &BrokerOrderId, _: &OrderRequest) -> BrokerResult<()> {
+            unreachable!()
+        }
+        async fn cancel_order(&self, _: &BrokerOrderId) -> BrokerResult<()> {
+            unreachable!()
+        }
+        async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
+            Ok(self.read()?.0)
+        }
+        async fn positions(&self) -> BrokerResult<Vec<Position>> {
+            Ok(self.read()?.1)
+        }
+        fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
+            self.updates.subscribe()
+        }
+    }
+
+    fn order(symbol: &str, status: OrderStatus) -> BrokerOrder {
+        BrokerOrder {
+            broker_order_id: BrokerOrderId(symbol.into()),
+            tag: None,
+            request: OrderRequest {
+                instrument: nse(symbol),
+                side: Side::Buy,
+                quantity: 1,
+                order_type: OrderType::Limit,
+                product: Product::Mis,
+                price: Some(dec!(100)),
+                trigger_price: None,
+                validity: Validity::Day,
+                strategy: None,
+            },
+            status,
+            filled_quantity: 0,
+            average_price: None,
+            reason: None,
+        }
+    }
+
+    fn position(symbol: &str, net_quantity: i64) -> Position {
+        Position {
+            instrument: nse(symbol),
+            product: Product::Mis,
+            net_quantity,
+            average_price: dec!(100),
+            realized_pnl: dec!(0),
+        }
+    }
+
+    fn sorted(mut keys: Vec<InstrumentKey>) -> Vec<String> {
+        keys.sort_by_key(|k| k.to_string());
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_set_is_open_orders_open_positions_and_the_watch_each_once() {
+        let dhan = Fake::new(
+            "dhan",
+            vec![
+                order("INFY", OrderStatus::Open),
+                order("DONE", OrderStatus::Complete),
+            ],
+            vec![position("TCS", -5), position("FLAT", 0)],
+        );
+        let paper = Fake::new("paper", vec![order("INFY", OrderStatus::Pending)], vec![]);
+        let brokers = order_brokers(dhan.clone(), paper.clone());
+        let mut held = Held::default();
+        held.refresh(&brokers).await;
+        let watch = [nse("INFY"), nse("SBIN")];
+        assert_eq!(
+            sorted(held.with(&watch)),
+            ["NSE:INFY", "NSE:SBIN", "NSE:TCS"]
+        );
+
+        // A broker that cannot be read keeps its symbols.
+        *dhan.book.lock().unwrap() = None;
+        held.refresh(&brokers).await;
+        assert_eq!(sorted(held.with(&[])), ["NSE:INFY", "NSE:TCS"]);
+
+        // One no longer in use does not.
+        held.refresh(&order_brokers(paper.clone(), paper)).await;
+        assert_eq!(sorted(held.with(&[])), ["NSE:INFY"]);
+    }
+
+    #[tokio::test]
+    async fn ticks_reach_the_bus() {
+        let bus = Arc::new(FeedBus::default());
+        let (tx, rx) = broadcast::channel(4);
+        tx.send(Tick {
+            instrument: nse("INFY"),
+            ltp: dec!(1512.35),
+            volume: None,
+            time: chrono::Utc::now(),
+        })
+        .unwrap();
+        drop(tx);
+        publish(rx, bus.clone()).await;
+        assert_eq!(bus.latest(&nse("INFY")).unwrap().price, dec!(1512.35));
+    }
+
+    #[test]
+    fn watch_takes_exchange_and_symbol() {
+        assert_eq!(parse_instrument("nse:infy").unwrap(), nse("INFY"));
+        assert_eq!(
+            parse_instrument("NSE_INDEX:NIFTY").unwrap(),
+            InstrumentKey::new(Exchange::NseIndex, "NIFTY")
+        );
+        for bad in ["INFY", "NYSE:IBM", "NSE:"] {
+            assert!(parse_instrument(bad).is_err(), "{bad}");
+        }
+    }
+}

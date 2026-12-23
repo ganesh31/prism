@@ -1,16 +1,20 @@
 //! The Nuvama plugin: whether you are logged in, the stored session, and
-//! the 401 that ends it. Live ticks (P-08) and history (P-09) build on it.
+//! the 401 that ends it. Live ticks use the session; history (P-09) will.
 
 use crate::NUVAMA_ID;
 use crate::api::{self, Headers};
 use crate::login::{self, Credentials, LoginError, Recorder, RequestId};
 use crate::session::NuvamaSession;
+use crate::stream::{NuvamaFeed, QuoteRecorder};
 use chrono::{DateTime, Utc};
-use prism_broker::{BrokerError, BrokerPlugin, BrokerResult, Capabilities, SessionStatus};
+use prism_broker::{
+    BrokerError, BrokerPlugin, BrokerResult, Capabilities, MarketData, SessionStatus, SymbolMap,
+};
+use prism_core::InstrumentKey;
 use reqwest::header::HeaderMap;
 use secrecy::ExposeSecret;
 use serde_json::Value;
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The session in use. One lock holds all of it, so a 401 and a new login
 /// cannot mix.
@@ -31,6 +35,7 @@ pub struct NuvamaPlugin {
     /// Nuvama's own HTTP client: no state shared with another broker
     /// (docs/adr/0005).
     http: reqwest::Client,
+    feed: Option<Arc<NuvamaFeed>>,
 }
 
 impl NuvamaPlugin {
@@ -47,7 +52,26 @@ impl NuvamaPlugin {
                 id: SessionId(0),
             }),
             http: reqwest::Client::new(),
+            feed: None,
         }
+    }
+
+    /// Adds live ticks, connected while there is a current session and a
+    /// symbol to subscribe to. `tokens` gives Nuvama's streaming symbols;
+    /// `in_session` says whether an instrument's market is open, when
+    /// silence means a broken feed. Needs a tokio runtime.
+    pub fn with_feed(
+        mut self,
+        tokens: Arc<dyn SymbolMap>,
+        in_session: impl Fn(&InstrumentKey, DateTime<Utc>) -> bool + Send + Sync + 'static,
+        record: Option<QuoteRecorder>,
+    ) -> Self {
+        let feed = NuvamaFeed::start(tokens, in_session, record);
+        if let (Some(_), Some(s)) = (&self.creds, &self.read().session) {
+            feed.use_session(s);
+        }
+        self.feed = Some(Arc::new(feed));
+        self
     }
 
     /// The status at `now`: Not set up without an API key and secret,
@@ -91,6 +115,10 @@ impl NuvamaPlugin {
     /// Starts using a new session.
     pub fn install(&self, session: NuvamaSession) {
         let mut current = self.write();
+        // Under the lock, so two logins reach the feed in the same order.
+        if let Some(feed) = &self.feed {
+            feed.use_session(&session);
+        }
         *current = Current {
             session: Some(session),
             expired: false,
@@ -192,10 +220,17 @@ impl BrokerPlugin for NuvamaPlugin {
         "Nuvama"
     }
 
-    /// Data only in the MVP (no Nuvama orders). Live data and history are
-    /// turned on as P-08 and P-09 add their adapters.
+    /// Data only in the MVP (no Nuvama orders). History is turned on when
+    /// P-09 adds it.
     fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+        Capabilities {
+            live_data: self.feed.is_some(),
+            ..Capabilities::default()
+        }
+    }
+
+    fn market_data(&self) -> Option<Arc<dyn MarketData>> {
+        self.feed.clone().map(|f| f as _)
     }
 
     fn session_status(&self) -> SessionStatus {
@@ -268,6 +303,16 @@ mod tests {
 
         p.install(session("2026-12-21T03:20:00Z"));
         assert_eq!(p.status_at(now), SessionStatus::LoggedIn);
+    }
+
+    #[tokio::test]
+    async fn live_data_comes_with_the_feed() {
+        let p = NuvamaPlugin::new(Some(creds()), None);
+        assert!(!p.capabilities().live_data && p.market_data().is_none());
+        let tokens = Arc::new(std::collections::HashMap::<InstrumentKey, String>::new());
+        let p = p.with_feed(tokens, |_, _| false, None);
+        assert!(p.capabilities().live_data && !p.capabilities().orders);
+        assert_eq!(p.market_data().unwrap().id(), NUVAMA_ID);
     }
 
     #[test]

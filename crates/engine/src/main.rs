@@ -7,6 +7,7 @@
 //! Risk limits come from the `risk` settings row in SQLite; the API key and
 //! broker credentials come from the OS keychain.
 
+mod feed;
 mod login;
 mod secrets_cmd;
 mod symbol_master;
@@ -63,10 +64,14 @@ struct Args {
     /// Where prism.db lives. Defaults to the OS data directory.
     #[arg(long)]
     data_dir: Option<std::path::PathBuf>,
-    /// Write each Nuvama login answer, redacted, to this directory (to
-    /// record `testdata/nuvama/`).
+    /// Write each Nuvama login answer, redacted, and every live quote to
+    /// this directory (to record `testdata/nuvama/`).
     #[arg(long, hide = true)]
     record_dir: Option<std::path::PathBuf>,
+    /// Get live ticks for this instrument too, e.g. `NSE_INDEX:NIFTY`; give
+    /// it once per instrument. For recording and trying out the feed.
+    #[arg(long, hide = true, value_parser = feed::parse_instrument)]
+    watch: Vec<InstrumentKey>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -216,14 +221,26 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(session = ?dhan.session_status(), "dhan sandbox");
     // Nuvama gets only its own entries too.
     let (nuvama_creds, nuvama_session) = nuvama_config(secrets.as_ref())?;
-    let nuvama = Arc::new(NuvamaPlugin::new(nuvama_creds, nuvama_session.as_deref()));
+    let hours = Arc::new(prism_feed::MarketHours::new(prism_calendar::Calendar::nse()));
+    let feed_hours = hours.clone();
+    let recorder = match &args.record_dir {
+        Some(dir) => Some(Box::new(feed::recorder(dir)?) as prism_broker_nuvama::QuoteRecorder),
+        None => None,
+    };
+    let nuvama = Arc::new(
+        NuvamaPlugin::new(nuvama_creds, nuvama_session.as_deref()).with_feed(
+            Arc::new(symbols.nuvama_tokens()),
+            move |key, now| feed_hours.in_session(key, now),
+            recorder,
+        ),
+    );
     tracing::info!(session = ?nuvama.session_status(), "nuvama");
-    // One feed bus for every tick, live or replayed. Nuvama's live ticks
-    // (P-08) and replay (P-12) publish into it; until then it is empty, so
-    // MARKET and SL-M orders are refused for want of a last price.
-    let feed = Arc::new(prism_feed::FeedBus::default());
-    let hours = prism_feed::MarketHours::new(prism_calendar::Calendar::nse());
-    let prices = Arc::new(prism_feed::OrderPrices::new(feed, move |key, now| {
+    // One feed bus for every tick, live or replayed: Nuvama's live ticks,
+    // and replay from P-12.
+    let bus = Arc::new(prism_feed::FeedBus::default());
+    let live = nuvama.market_data().expect("Nuvama was given a feed");
+    tokio::spawn(feed::publish(live.ticks(), bus.clone()));
+    let prices = Arc::new(prism_feed::OrderPrices::new(bus, move |key, now| {
         hours.in_session(key, now)
     }));
     let registry = Registry::new(vec![
@@ -235,7 +252,7 @@ async fn main() -> anyhow::Result<()> {
         .get(prism_oms::PAPER_ID)
         .and_then(|p| p.execution())
         .expect("paper always has an execution broker");
-    let oms = Oms::new(paper, limits)
+    let oms = Oms::new(paper.clone(), limits)
         .with_prices(prices)
         .with_tradability(Arc::new(symbols.clone()));
     // A saved broker that is only logged out runs as paper mode; the saved
@@ -261,6 +278,13 @@ async fn main() -> anyhow::Result<()> {
         pending: PendingLogins::default(),
         record_dir: args.record_dir,
     });
+    let st = state.clone();
+    tokio::spawn(feed::keep_subscribed(live, args.watch, move || {
+        (
+            st.nuvama.session_status(),
+            feed::order_brokers(st.oms.broker(), paper.clone()),
+        )
+    }));
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
