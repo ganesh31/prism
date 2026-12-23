@@ -1,6 +1,8 @@
-//! A paper broker: fills every order immediately at its limit or trigger
-//! price. Good enough until resting orders and trade-through fills arrive
-//! with paper broker v2 (P-13).
+//! A paper broker: fills every order immediately. LIMIT and SL fill at
+//! their limit price; MARKET and SL-M at the feed's last price, the one the
+//! risk checks value them at, never at a price in the request. Good enough
+//! until resting orders and trade-through fills arrive with paper broker v2
+//! (P-13).
 //!
 //! Paper is a broker, so it keeps its own order book, the record for paper
 //! orders (docs/adr/0004), and the tag of each order so a retry fills once.
@@ -11,6 +13,7 @@ use prism_broker::{
     BrokerError, BrokerPlugin, BrokerResult, Capabilities, ExecutionBroker, SessionStatus,
 };
 use prism_core::*;
+use prism_feed::{LastPrice, NoPrices};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,13 +22,24 @@ use tokio::sync::{Mutex, broadcast};
 pub struct PaperBroker {
     state: Mutex<State>,
     updates: broadcast::Sender<OrderUpdate>,
+    /// Fills MARKET and SL-M orders.
+    prices: Arc<dyn LastPrice>,
 }
 
+/// Without prices: every MARKET and SL-M order is rejected.
 impl Default for PaperBroker {
     fn default() -> Self {
+        Self::new(Arc::new(NoPrices))
+    }
+}
+
+impl PaperBroker {
+    /// Fills MARKET and SL-M orders at `prices` (the feed bus).
+    pub fn new(prices: Arc<dyn LastPrice>) -> Self {
         Self {
             state: Mutex::default(),
             updates: broadcast::channel(1024).0,
+            prices,
         }
     }
 }
@@ -50,9 +64,13 @@ impl ExecutionBroker for PaperBroker {
         if let Some(existing) = st.by_tag.get(tag) {
             return Ok(existing.clone());
         }
-        let price = req.price.or(req.trigger_price).ok_or_else(|| {
-            BrokerError::Rejected("paper broker needs a price until live ticks are wired in".into())
-        })?;
+        let price = match req.order_type {
+            OrderType::Limit | OrderType::StopLoss => req.price,
+            OrderType::Market | OrderType::StopLossMarket => {
+                self.prices.last_price(&req.instrument)
+            }
+        }
+        .ok_or_else(|| BrokerError::Rejected("no recent last price to fill at".into()))?;
         let id = BrokerOrderId(format!("paper-{}", uuid::Uuid::new_v4().simple()));
 
         let signed = match req.side {
@@ -230,6 +248,32 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(paper.orders().await.unwrap().len(), 1);
         assert_eq!(paper.positions().await.unwrap()[0].net_quantity, 10);
+    }
+
+    #[tokio::test]
+    async fn market_and_slm_fill_at_the_last_price_never_the_requests() {
+        struct At(Decimal);
+        impl LastPrice for At {
+            fn last_price(&self, _: &InstrumentKey) -> Option<Decimal> {
+                Some(self.0)
+            }
+        }
+        for order_type in [OrderType::Market, OrderType::StopLossMarket] {
+            let req = OrderRequest {
+                order_type,
+                trigger_price: Some(dec!(90000)),
+                ..buy(5, dec!(90000))
+            };
+            let paper = PaperBroker::new(Arc::new(At(dec!(200))));
+            paper.place_order(&OrderTag::new(), &req).await.unwrap();
+            let book = paper.orders().await.unwrap();
+            assert_eq!(book[0].average_price, Some(dec!(200)));
+            // No last price: rejected, not filled at the request's.
+            let paper = PaperBroker::default();
+            let refused = paper.place_order(&OrderTag::new(), &req).await;
+            assert!(matches!(refused, Err(BrokerError::Rejected(_))));
+            assert!(paper.orders().await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
