@@ -1659,6 +1659,7 @@ dependencies = [
  "rust_decimal_macros",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",

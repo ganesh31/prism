@@ -49,3 +49,25 @@ Every quote line is added to `ticks.jsonl`: only `streaming_type` and `data`,
 never the request or its app id key. New lines go after the ones already there,
 and the index alone sends about 500 a minute, so record to another directory
 and copy a short stretch. Read it before committing it.
+
+### History
+
+Recorded from a real session on 23 Dec 2026, after the close:
+
+| File | What |
+|---|---|
+| `history_INFY_M1_2026-11-02.json` | 1m, 28 to 30 Oct; some minutes missing, some sent as two bars |
+| `history_NIFTY29DEC26FUT_M1_2026-10-30.json` | 1m, 27 to 29 Oct; the last minute sent as two bars |
+| `history_INFY_D1_latest.json` | daily, 2021 to 23 Dec 2026; two days sent twice |
+| `history_NIFTY29DEC26FUT_D1_2026-01-01.json` | "No data available", HTTP 222 |
+
+To record more, at any time of day, start the engine with `--record-dir` and
+an empty `--data-dir`, with a Nuvama session from today, then open an
+instrument in both timeframes (Bruno's `07-history`, or
+`GET /api/v1/history?symbol=INFY&exchange=NSE&interval=1m`, then
+`interval=D`).
+
+Each page becomes `history_{symbol}_{M1|D1}_{latest|date}.json`, holding the
+HTTP status, the candles and any error text, nothing else of the answer. The
+log says how far back the 1m candles go ("the broker has no older candles").
+Keep one or two pages of each timeframe, and read them before committing.

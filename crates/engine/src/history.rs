@@ -1,0 +1,940 @@
+//! The history service and `GET /api/v1/history` (docs/SPEC.md, Nuvama data
+//! and history store, History).
+//!
+//! Opening a symbol starts one background job per instrument and timeframe.
+//! It first fetches what is newer than the stored history, then fills in
+//! backwards to 60 days of 1m or 5 years of daily candles, newest page
+//! first, writing each page as it arrives. The endpoint answers from the
+//! store once the job's first request is back, so the chart shows today
+//! without waiting for the rest.
+//!
+//! Paging, pacing and back-off after a 429 are here, once, for whichever
+//! broker is the data source.
+
+use crate::{Shared, authorized, error, unauthorized};
+use axum::Json;
+use axum::extract::{Query, State, rejection::QueryRejection};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use chrono::{DateTime, Days, Duration, DurationRound, Months, NaiveDate, NaiveTime, Utc};
+use prism_broker::{BrokerError, CandlePage, HistorySource};
+use prism_core::{Candle, Exchange, InstrumentKey, Timeframe, ist, ist_date};
+use prism_feed::MarketHours;
+use prism_store::{CandleStore, Coverage, StoreError, StoreResult};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration as Wait;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+const MINUTE_DAYS: u64 = 60;
+const DAILY_YEARS: u32 = 5;
+/// Between requests: 8 a second, as OpenAlgo paces them under Nuvama's
+/// published 10 a second.
+const PACE: Wait = Wait::from_millis(125);
+/// After a 429, doubling each time.
+const FIRST_BACKOFF: Wait = Wait::from_secs(1);
+const RATE_LIMIT_TRIES: u32 = 5;
+/// More pages than any fill needs: a guard against paging forever.
+const MAX_PAGES: usize = 200;
+/// How long an answer waits for the first page before it is sent from the
+/// store alone.
+const FIRST_PAGE_WAIT: Wait = Wait::from_secs(5);
+/// How long after the close the last bars are taken to be final.
+const SETTLE: Duration = Duration::minutes(5);
+
+pub const UNAVAILABLE: &str = "History unavailable, showing stored data";
+
+#[derive(Debug, thiserror::Error)]
+enum FillError {
+    #[error("{0}")]
+    Broker(#[from] BrokerError),
+    #[error("{0}")]
+    Store(#[from] StoreError),
+    #[error("the broker returned no candles")]
+    NoData,
+}
+
+type Key = (InstrumentKey, Timeframe);
+
+/// How far a job has come.
+#[derive(Debug, Clone, Copy, Default)]
+struct Progress {
+    /// Whether the first request worked; `None` until it is back.
+    first: Option<bool>,
+    done: bool,
+}
+
+/// What is known of one instrument and timeframe since the engine started.
+#[derive(Clone, Default)]
+struct Known {
+    job: Option<watch::Receiver<Progress>>,
+    /// When the newest candles were last fetched.
+    checked: Option<DateTime<Utc>>,
+    /// The broker has nothing older than what is covered.
+    exhausted: bool,
+}
+
+/// What to say about the stored candles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opened {
+    /// The broker could not be read: stored candles only.
+    pub unavailable: bool,
+    /// Older candles, or a slow first page, are still arriving.
+    pub filling: bool,
+}
+
+#[derive(Clone)]
+pub struct History {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    source: Arc<dyn HistorySource>,
+    store: Arc<dyn CandleStore>,
+    hours: Arc<MarketHours>,
+    known: Mutex<HashMap<Key, Known>>,
+    /// When the next request may go out, over every job.
+    next_slot: Mutex<Option<Instant>>,
+    pace: Wait,
+    backoff: Wait,
+}
+
+impl History {
+    pub fn new(
+        source: Arc<dyn HistorySource>,
+        store: Arc<dyn CandleStore>,
+        hours: Arc<MarketHours>,
+    ) -> Self {
+        Self::paced(source, store, hours, PACE, FIRST_BACKOFF)
+    }
+
+    fn paced(
+        source: Arc<dyn HistorySource>,
+        store: Arc<dyn CandleStore>,
+        hours: Arc<MarketHours>,
+        pace: Wait,
+        backoff: Wait,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                source,
+                store,
+                hours,
+                known: Mutex::default(),
+                next_slot: Mutex::default(),
+                pace,
+                backoff,
+            }),
+        }
+    }
+
+    /// Brings the stored candles up to date, and waits for the newest page
+    /// only. A second open joins the job already running.
+    pub async fn open(&self, key: &InstrumentKey, tf: Timeframe, now: DateTime<Utc>) -> Opened {
+        let mut job = self.job(key, tf, now);
+        let first = tokio::time::timeout(
+            FIRST_PAGE_WAIT,
+            job.wait_for(|p| p.first.is_some() || p.done),
+        )
+        .await;
+        match first {
+            Ok(Ok(p)) => Opened {
+                unavailable: p.first != Some(true),
+                filling: !p.done,
+            },
+            // The job ended without a word: it panicked.
+            Ok(Err(_)) => Opened {
+                unavailable: true,
+                filling: false,
+            },
+            Err(_) => Opened {
+                unavailable: false,
+                filling: true,
+            },
+        }
+    }
+
+    /// The running job for `key`, or a new one.
+    fn job(
+        &self,
+        key: &InstrumentKey,
+        tf: Timeframe,
+        now: DateTime<Utc>,
+    ) -> watch::Receiver<Progress> {
+        let id = (key.clone(), tf);
+        let mut known = self.inner.known();
+        let entry = known.entry(id.clone()).or_default();
+        if let Some(job) = &entry.job {
+            // An error here means the job is gone.
+            if !job.borrow().done && job.has_changed().is_ok() {
+                return job.clone();
+            }
+        }
+        let (tx, rx) = watch::channel(Progress::default());
+        entry.job = Some(rx.clone());
+        drop(known);
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            let result = inner.fill(&id, now, &tx).await;
+            if let Err(e) = &result {
+                tracing::warn!(instrument = %id.0, timeframe = ?id.1, error = %e, "history fetch stopped");
+            }
+            tx.send_modify(|p| {
+                p.first.get_or_insert(result.is_ok());
+                p.done = true;
+            });
+        });
+        rx
+    }
+
+    /// Stored candles with bar starts in `[from, to)`, oldest first.
+    async fn stored(
+        &self,
+        key: &InstrumentKey,
+        tf: Timeframe,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> StoreResult<Vec<Candle>> {
+        self.inner.store.candles(key, tf, from, to).await
+    }
+
+    async fn is_stored(&self, key: &InstrumentKey, tf: Timeframe) -> StoreResult<bool> {
+        Ok(self.inner.store.last_candle_time(key, tf).await?.is_some())
+    }
+}
+
+impl Inner {
+    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Known>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn remember(&self, id: &Key, change: impl FnOnce(&mut Known)) {
+        change(self.known().entry(id.clone()).or_default());
+    }
+
+    async fn fill(
+        &self,
+        id: &Key,
+        now: DateTime<Utc>,
+        progress: &watch::Sender<Progress>,
+    ) -> Result<(), FillError> {
+        let (key, tf) = id;
+        let start = window_start(*tf, now);
+        let end = fetch_end(*tf, now);
+        let Known {
+            checked, exhausted, ..
+        } = self.known().get(id).cloned().unwrap_or_default();
+        let first_back = || {
+            progress.send_modify(|p| {
+                p.first.get_or_insert(true);
+            })
+        };
+
+        // Coverage that ended before the window is of no use: start again.
+        let covered = self.store.coverage(key, *tf).await?;
+        let mut covered = match covered.filter(|c| c.last >= start) {
+            Some(c) if self.is_current(id, now, c.last, checked) => c,
+            Some(c) => {
+                // The gap, newest page first. It counts as covered only once
+                // it joins what is stored: a fetch cut short would otherwise
+                // leave a hole no later open would see.
+                let mut newest = None;
+                let mut to = end;
+                for _ in 0..MAX_PAGES {
+                    let page = self.page(id, c.last, to).await?;
+                    newest = newest.or(page.candles.last().map(|k| k.time));
+                    match page.older {
+                        Some(older) if older > c.last => to = older,
+                        // The bar at `c.last` exists, so an empty answer is
+                        // a failure, not the end.
+                        None if page.candles.is_empty() => return Err(FillError::NoData),
+                        _ => break,
+                    }
+                    if newest.is_some() {
+                        first_back();
+                    }
+                }
+                let joined = Coverage {
+                    from: c.from,
+                    last: newest.ok_or(FillError::NoData)?,
+                };
+                self.store.save_coverage(key, *tf, joined).await?;
+                self.remember(id, |k| k.checked = Some(now));
+                first_back();
+                joined
+            }
+            None => {
+                let page = self.page(id, start, end).await?;
+                let Some(newest) = page.candles.last() else {
+                    // Older pages only means it has not traded since `start`.
+                    return page.older.map(|_| ()).ok_or(FillError::NoData);
+                };
+                let c = Coverage {
+                    from: page.older.unwrap_or(page.candles[0].time),
+                    last: newest.time,
+                };
+                self.store.save_coverage(key, *tf, c).await?;
+                self.remember(id, |k| {
+                    k.checked = Some(now);
+                    k.exhausted = page.older.is_none();
+                });
+                first_back();
+                if page.older.is_none() {
+                    return Ok(());
+                }
+                c
+            }
+        };
+
+        if exhausted {
+            return Ok(());
+        }
+        for _ in 0..MAX_PAGES {
+            if covered.from <= start {
+                break;
+            }
+            let page = self.page(id, start, covered.from).await?;
+            first_back();
+            let Some(older) = page.older else {
+                // Also how the real 1m depth is measured.
+                tracing::info!(
+                    instrument = %key,
+                    timeframe = ?tf,
+                    oldest = %covered.from.with_timezone(&ist()),
+                    "the broker has no older candles"
+                );
+                self.remember(id, |k| k.exhausted = true);
+                break;
+            };
+            covered.from = older;
+            self.store.save_coverage(key, *tf, covered).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether nothing new can have finished since `last`, the newest bar
+    /// covered, or since the last fetch.
+    fn is_current(
+        &self,
+        (key, tf): &Key,
+        now: DateTime<Utc>,
+        last: DateTime<Utc>,
+        checked: Option<DateTime<Utc>>,
+    ) -> bool {
+        let minute = to_minute(now);
+        if checked.is_some_and(|c| to_minute(c) == minute) {
+            return true;
+        }
+        let today = ist_date(now);
+        // No market break is close to two weeks long.
+        let session = (0..15)
+            .filter_map(|back| self.hours.session_on(key, today - Days::new(back)))
+            .find(|(open, _)| *open < minute);
+        let Some((_, close)) = session else {
+            return false;
+        };
+        checked.is_some_and(|c| c >= close + SETTLE)
+            // Today's daily candle changes all day, so only a fetch after
+            // the close settles it.
+            || (*tf == Timeframe::Minute1 && last + Duration::minutes(1) >= minute.min(close))
+    }
+
+    /// One request, paced, tried again after a 429, and written to the
+    /// store.
+    async fn page(
+        &self,
+        id: &Key,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<CandlePage, FillError> {
+        let (key, tf) = id;
+        let mut backoff = self.backoff;
+        let mut tries = 1;
+        let mut page = loop {
+            self.wait_for_slot().await;
+            match self.source.fetch_candles(key, *tf, from, to).await {
+                Err(BrokerError::RateLimited) if tries < RATE_LIMIT_TRIES => {
+                    tracing::warn!(instrument = %key, retry_in = ?backoff, "history is rate limited");
+                    tokio::time::sleep(backoff).await;
+                    backoff *= 2;
+                    tries += 1;
+                }
+                other => break other?,
+            }
+        };
+        if *tf == Timeframe::Minute1 {
+            self.drop_pre_open(key, &mut page.candles);
+        }
+        self.store.upsert_candles(key, *tf, &page.candles).await?;
+        Ok(page)
+    }
+
+    async fn wait_for_slot(&self) {
+        let slot = {
+            let mut next = self
+                .next_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let slot = next.map_or(Instant::now(), |n| n.max(Instant::now()));
+            *next = Some(slot + self.pace);
+            slot
+        };
+        tokio::time::sleep_until(slot).await;
+    }
+
+    /// Drops bars before the session open. Nuvama reports the pre-open
+    /// match on special sessions; its prices fall outside the daily
+    /// candle's range, so folding them into the first bar (as OpenAlgo
+    /// does) would give the day a false open, high and low.
+    fn drop_pre_open(&self, key: &InstrumentKey, candles: &mut Vec<Candle>) {
+        let mut session: Option<(NaiveDate, Option<DateTime<Utc>>)> = None;
+        candles.retain(|c| {
+            let date = ist_date(c.time);
+            let open = match session {
+                Some((d, open)) if d == date => open,
+                _ => self.hours.session_on(key, date).map(|(open, _)| open),
+            };
+            session = Some((date, open));
+            open.is_none_or(|open| c.time >= open)
+        });
+    }
+}
+
+fn to_minute(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.duration_trunc(Duration::minutes(1))
+        .expect("a minute fits any time")
+}
+
+/// Where a bar of `tf` on `date` can first start: IST midnight, or for a
+/// daily bar its stamp, 00:00 UTC of the date.
+fn day_start(tf: Timeframe, date: NaiveDate) -> DateTime<Utc> {
+    let midnight = date.and_time(NaiveTime::MIN);
+    match tf {
+        Timeframe::Minute1 => midnight
+            .and_local_timezone(ist())
+            .single()
+            .expect("IST has no gaps")
+            .to_utc(),
+        Timeframe::Day1 => midnight.and_utc(),
+    }
+}
+
+/// How far back an open fills in.
+fn window_start(tf: Timeframe, now: DateTime<Utc>) -> DateTime<Utc> {
+    let today = ist_date(now);
+    let date = match tf {
+        Timeframe::Minute1 => today - Days::new(MINUTE_DAYS),
+        Timeframe::Day1 => today - Months::new(12 * DAILY_YEARS),
+    };
+    day_start(tf, date)
+}
+
+/// Finished minutes only (the candle builder makes the current one), and
+/// today's daily candle as it stands.
+fn fetch_end(tf: Timeframe, now: DateTime<Utc>) -> DateTime<Utc> {
+    match tf {
+        Timeframe::Minute1 => to_minute(now),
+        Timeframe::Day1 => day_start(tf, ist_date(now) + Days::new(1)),
+    }
+}
+
+/// Writes each charts answer to `dir` for test data.
+pub fn recorder(dir: PathBuf) -> prism_broker_nuvama::HistoryRecorder {
+    Box::new(move |name, answer| {
+        let path = dir.join(format!("{name}.json"));
+        match std::fs::write(&path, format!("{answer}\n")) {
+            Ok(()) => tracing::info!(path = %path.display(), "recorded a page of history"),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), %e, "could not record a page of history")
+            }
+        }
+    })
+}
+
+/// `GET /api/v1/history?symbol=…&exchange=…&interval=…&start_date=…&end_date=…`,
+/// in OpenAlgo's names. The dates are IST and both included; without them
+/// the answer holds everything an open fills in.
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    symbol: String,
+    exchange: Exchange,
+    interval: Interval,
+    start_date: Option<NaiveDate>,
+    end_date: Option<NaiveDate>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+enum Interval {
+    #[serde(rename = "1m")]
+    Minute1,
+    /// `D` is OpenAlgo's name for it.
+    #[serde(rename = "D", alias = "1D")]
+    Day1,
+}
+
+/// One candle, in OpenAlgo's field names; `timestamp` is the bar's start in
+/// Unix seconds, prices are text like everywhere in this API.
+fn row(c: &Candle) -> serde_json::Value {
+    json!({
+        "timestamp": c.time.timestamp(),
+        "open": c.open,
+        "high": c.high,
+        "low": c.low,
+        "close": c.close,
+        "volume": c.volume,
+    })
+}
+
+pub async fn get_history(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    q: Result<Query<HistoryQuery>, QueryRejection>,
+) -> impl IntoResponse {
+    if !authorized(&st, &headers, None) {
+        return unauthorized();
+    }
+    let invalid = |msg: String| error(StatusCode::BAD_REQUEST, "invalid_request", msg);
+    let q = match q {
+        Ok(Query(q)) => q,
+        Err(e) => return invalid(e.body_text()),
+    };
+    let tf = match q.interval {
+        Interval::Minute1 => Timeframe::Minute1,
+        Interval::Day1 => Timeframe::Day1,
+    };
+    let key = InstrumentKey::new(q.exchange, q.symbol.trim().to_uppercase());
+    let now = Utc::now();
+    let from = q
+        .start_date
+        .map_or_else(|| window_start(tf, now), |d| day_start(tf, d));
+    let Some(after) = q.end_date.unwrap_or(ist_date(now)).succ_opt() else {
+        return invalid("end_date is out of range".into());
+    };
+    let to = day_start(tf, after);
+    if from >= to {
+        return invalid("start_date is after end_date".into());
+    }
+
+    let failed = |e: StoreError| {
+        tracing::error!(error = %e, "stored candles could not be read");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "stored candles could not be read",
+        )
+    };
+    // A contract that has expired is no longer listed, but its stored
+    // candles can still be read.
+    let listed = st.symbols.current().get(&key).is_some();
+    if !listed {
+        match st.history.is_stored(&key, tf).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "unknown_symbol",
+                    format!("{key} is not in the symbol master"),
+                );
+            }
+            Err(e) => return failed(e),
+        }
+    }
+    let opened = if listed {
+        st.history.open(&key, tf, now).await
+    } else {
+        Opened {
+            unavailable: true,
+            filling: false,
+        }
+    };
+    match st.history.stored(&key, tf, from, to).await {
+        Ok(candles) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "success",
+                "data": candles.iter().map(row).collect::<Vec<_>>(),
+                "filling": opened.filling,
+                "warning": opened.unavailable.then_some(UNAVAILABLE),
+            })),
+        ),
+        Err(e) => failed(e),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use prism_broker::BrokerResult;
+    use prism_calendar::Calendar;
+    use prism_store::Store;
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    fn infy() -> InstrumentKey {
+        InstrumentKey::new(Exchange::Nse, "INFY")
+    }
+
+    fn bar(time: DateTime<Utc>, close: Decimal) -> Candle {
+        Candle {
+            time,
+            open: dec!(100),
+            high: dec!(110),
+            low: dec!(90),
+            close,
+            volume: 10,
+        }
+    }
+
+    type Range = (DateTime<Utc>, DateTime<Utc>);
+
+    /// A broker holding `bars`, giving `per_page` a request.
+    #[derive(Default)]
+    struct Fake {
+        bars: Mutex<Vec<Candle>>,
+        per_page: usize,
+        asked: Mutex<Vec<Range>>,
+        /// Errors for the next requests; `None` lets one through.
+        errors: Mutex<Vec<Option<BrokerError>>>,
+    }
+
+    impl Fake {
+        fn new(bars: Vec<Candle>, per_page: usize) -> Arc<Self> {
+            Arc::new(Self {
+                bars: Mutex::new(bars),
+                per_page,
+                ..Self::default()
+            })
+        }
+
+        fn asked(&self) -> Vec<Range> {
+            std::mem::take(&mut self.asked.lock().unwrap())
+        }
+
+        fn fail(&self, errors: Vec<Option<BrokerError>>) {
+            *self.errors.lock().unwrap() = errors;
+        }
+    }
+
+    #[async_trait]
+    impl HistorySource for Fake {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+
+        async fn fetch_candles(
+            &self,
+            _: &InstrumentKey,
+            _: Timeframe,
+            from: DateTime<Utc>,
+            to: DateTime<Utc>,
+        ) -> BrokerResult<CandlePage> {
+            self.asked.lock().unwrap().push((from, to));
+            let mut errors = self.errors.lock().unwrap();
+            if !errors.is_empty()
+                && let Some(e) = errors.remove(0)
+            {
+                return Err(e);
+            }
+            let mut page = self.bars.lock().unwrap().clone();
+            page.retain(|c| c.time < to);
+            let page = page.split_off(page.len().saturating_sub(self.per_page));
+            Ok(CandlePage {
+                older: page.first().map(|c| c.time),
+                candles: page.into_iter().filter(|c| c.time >= from).collect(),
+            })
+        }
+    }
+
+    fn service(source: Arc<Fake>, store: &Store) -> History {
+        History::paced(
+            source,
+            Arc::new(store.clone()),
+            Arc::new(MarketHours::new(Calendar::nse())),
+            Wait::ZERO,
+            Wait::from_millis(1),
+        )
+    }
+
+    /// For tests that need no history.
+    pub(crate) fn nothing() -> History {
+        service(Fake::new(vec![], 1), &Store::open_in_memory().unwrap())
+    }
+
+    /// Opens and waits for the whole job.
+    async fn open_fully(h: &History, tf: Timeframe, now: DateTime<Utc>) -> Opened {
+        let opened = h.open(&infy(), tf, now).await;
+        let job = h.inner.known()[&(infy(), tf)].job.clone();
+        job.unwrap().wait_for(|p| p.done).await.unwrap();
+        opened
+    }
+
+    async fn closes(h: &History, tf: Timeframe) -> Vec<Decimal> {
+        let (from, to) = (utc("2000-01-01T00:00:00Z"), utc("2100-01-01T00:00:00Z"));
+        let all = h.stored(&infy(), tf, from, to).await.unwrap();
+        all.into_iter().map(|c| c.close).collect()
+    }
+
+    const M1: Timeframe = Timeframe::Minute1;
+
+    /// `n` one-minute bars from 09:15 IST on a December 2026 day.
+    fn minutes(day: u32, n: i64) -> Vec<Candle> {
+        let open = utc(&format!("2026-12-{day}T03:45:00Z"));
+        (0..n)
+            .map(|i| bar(open + Duration::minutes(i), Decimal::from(day)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_open_fills_backwards_and_the_second_fetches_only_the_gap() {
+        let store = Store::open_in_memory().unwrap();
+        let mut bars = minutes(17, 3);
+        bars.extend(minutes(18, 5));
+        let source = Fake::new(bars, 3);
+        let h = service(source.clone(), &store);
+
+        // 09:20:30 IST on Friday the 18th.
+        let opened = open_fully(&h, M1, utc("2026-12-18T03:50:30Z")).await;
+        assert!(!opened.unavailable);
+        assert_eq!(closes(&h, M1).await.len(), 8);
+        let asked = source.asked();
+        // Newest first, finished minutes only, then backwards.
+        assert_eq!(asked[0].1, utc("2026-12-18T03:50:00Z"));
+        assert!(asked.windows(2).all(|w| w[1].1 < w[0].1), "{asked:?}");
+
+        // The same minute asks nothing.
+        open_fully(&h, M1, utc("2026-12-18T03:50:50Z")).await;
+        assert_eq!(source.asked(), []);
+
+        // Two minutes on, one request from the last stored bar.
+        *source.bars.lock().unwrap() = {
+            let mut b = minutes(17, 3);
+            b.extend(minutes(18, 7));
+            b
+        };
+        open_fully(&h, M1, utc("2026-12-18T03:52:10Z")).await;
+        assert_eq!(
+            source.asked(),
+            [(utc("2026-12-18T03:49:00Z"), utc("2026-12-18T03:52:00Z"))]
+        );
+        assert_eq!(closes(&h, M1).await.len(), 10);
+
+        // The gap survives a restart, and what is covered is not refetched.
+        let h = service(source.clone(), &store);
+        open_fully(&h, M1, utc("2026-12-18T03:52:40Z")).await;
+        // Only the look for anything older, once per run.
+        assert!(
+            source
+                .asked()
+                .iter()
+                .all(|(_, to)| *to <= utc("2026-12-17T03:45:00Z"))
+        );
+    }
+
+    #[tokio::test]
+    async fn after_the_close_nothing_is_fetched_twice() {
+        let store = Store::open_in_memory().unwrap();
+        // An illiquid symbol: its last trade was long before the close.
+        let source = Fake::new(minutes(18, 5), 100);
+        let h = service(source.clone(), &store);
+        open_fully(&h, M1, utc("2026-12-18T11:00:00Z")).await;
+        source.asked();
+        // Later that evening, and on Sunday.
+        for now in ["2026-12-18T15:00:00Z", "2026-12-20T06:00:00Z"] {
+            open_fully(&h, M1, utc(now)).await;
+        }
+        assert_eq!(source.asked(), []);
+        // Monday, once a minute has finished.
+        open_fully(&h, M1, utc("2026-12-21T03:46:30Z")).await;
+        assert_eq!(source.asked().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gap_cut_short_is_fetched_whole_the_next_time() {
+        let store = Store::open_in_memory().unwrap();
+        let source = Fake::new(minutes(17, 4), 4);
+        let h = service(source.clone(), &store);
+        open_fully(&h, M1, utc("2026-12-17T03:49:30Z")).await;
+        source.asked();
+
+        source.bars.lock().unwrap().extend(minutes(18, 8));
+        source.fail(vec![None, Some(BrokerError::Network("down".into()))]);
+        let now = utc("2026-12-18T03:53:30Z");
+        open_fully(&h, M1, now).await;
+        // The newest page is in, with a hole below it.
+        assert_eq!(closes(&h, M1).await.len(), 8);
+        let c = store.coverage(&infy(), M1).await.unwrap().unwrap();
+        assert_eq!(c.last, utc("2026-12-17T03:48:00Z"));
+
+        let opened = open_fully(&h, M1, now).await;
+        assert!(!opened.unavailable);
+        assert_eq!(closes(&h, M1).await.len(), 12);
+    }
+
+    #[tokio::test]
+    async fn a_history_candle_replaces_one_built_from_ticks() {
+        let store = Store::open_in_memory().unwrap();
+        let from_ticks = bar(utc("2026-12-18T03:46:00Z"), dec!(999));
+        store
+            .upsert_candles(&infy(), M1, &[from_ticks])
+            .await
+            .unwrap();
+        let h = service(Fake::new(minutes(18, 3), 10), &store);
+        open_fully(&h, M1, utc("2026-12-18T03:50:00Z")).await;
+        assert_eq!(closes(&h, M1).await, [dec!(18); 3]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_leaves_stored_candles_readable() {
+        let store = Store::open_in_memory().unwrap();
+        let source = Fake::new(minutes(17, 3), 10);
+        let h = service(source.clone(), &store);
+        let failed = Opened {
+            unavailable: true,
+            filling: false,
+        };
+        open_fully(&h, M1, utc("2026-12-17T03:48:30Z")).await;
+        source.fail(vec![Some(BrokerError::Unauthorized)]);
+        let now = utc("2026-12-18T03:50:00Z");
+        assert_eq!(open_fully(&h, M1, now).await, failed);
+        assert_eq!(closes(&h, M1).await.len(), 3);
+        // An answer without candles counts as a failure too.
+        source.bars.lock().unwrap().clear();
+        assert_eq!(open_fully(&h, M1, now).await, failed);
+        assert_eq!(closes(&h, M1).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_429_is_tried_again_but_not_forever() {
+        let store = Store::open_in_memory().unwrap();
+        let source = Fake::new(minutes(18, 3), 10);
+        let h = service(source.clone(), &store);
+        let limited = |n| (0..n).map(|_| Some(BrokerError::RateLimited)).collect();
+        let now = utc("2026-12-18T03:50:00Z");
+        source.fail(limited(5));
+        assert!(open_fully(&h, M1, now).await.unavailable);
+        assert_eq!(source.asked().len(), 5);
+        source.fail(limited(4));
+        assert!(!open_fully(&h, M1, now).await.unavailable);
+        assert_eq!(closes(&h, M1).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn todays_daily_candle_is_fetched_again_until_the_close() {
+        let store = Store::open_in_memory().unwrap();
+        let d1 = Timeframe::Day1;
+        let day = |d: u32, close| bar(utc(&format!("2026-12-{d}T00:00:00Z")), close);
+        let source = Fake::new(vec![day(17, dec!(1)), day(18, dec!(2))], 10);
+        let h = service(source.clone(), &store);
+        open_fully(&h, d1, utc("2026-12-18T05:00:00Z")).await;
+        assert_eq!(source.asked()[0].1, utc("2026-12-19T00:00:00Z"));
+
+        source.bars.lock().unwrap()[1].close = dec!(3);
+        open_fully(&h, d1, utc("2026-12-18T11:00:00Z")).await;
+        assert_eq!(closes(&h, d1).await, [dec!(1), dec!(3)]);
+        source.asked();
+        open_fully(&h, d1, utc("2026-12-19T11:00:00Z")).await;
+        assert_eq!(source.asked(), []);
+    }
+
+    #[test]
+    fn bars_before_the_open_are_dropped() {
+        let h = nothing();
+        // Muhurat trading on 8 November 2026 opened at 14:20 IST.
+        let open = utc("2026-11-08T08:50:00Z");
+        let at = |m| bar(open + Duration::minutes(m), dec!(105));
+        let mut bars = vec![at(-15), at(-1), at(0), at(1)];
+        h.inner.drop_pre_open(&infy(), &mut bars);
+        assert_eq!(bars, [at(0), at(1)]);
+    }
+
+    #[test]
+    fn a_first_open_covers_60_days_or_5_years() {
+        // 01:00 IST on the 24th is still the 23rd in UTC.
+        let now = utc("2026-12-23T19:30:00Z");
+        assert_eq!(window_start(M1, now), utc("2026-10-24T18:30:00Z"));
+        assert_eq!(
+            window_start(Timeframe::Day1, now),
+            utc("2021-12-24T00:00:00Z")
+        );
+        assert_eq!(fetch_end(Timeframe::Day1, now), utc("2026-12-25T00:00:00Z"));
+    }
+
+    async fn get(st: Shared, key: &str, query: &str) -> (StatusCode, serde_json::Value) {
+        let uri = format!("/api/v1/history?{query}").parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", key.parse().unwrap());
+        let answer = get_history(State(st), headers, Query::try_from_uri(&uri))
+            .await
+            .into_response();
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_checks_its_request() {
+        let st = Arc::new(crate::tests::state("k"));
+        let code = |key: &'static str, q: &'static str| {
+            let st = st.clone();
+            async move {
+                let (status, body) = get(st, key, q).await;
+                (status.as_u16(), body["code"].as_str().unwrap().to_owned())
+            }
+        };
+        let infy = "symbol=INFY&exchange=NSE&interval=1m";
+        assert_eq!(code("bad", infy).await, (401, "invalid_api_key".into()));
+        assert_eq!(code("k", infy).await, (400, "unknown_symbol".into()));
+        for bad in [
+            "symbol=INFY&exchange=NSE",
+            "symbol=INFY&exchange=NSE&interval=7m",
+            "symbol=INFY&exchange=NOPE&interval=1m",
+            "symbol=INFY&exchange=NSE&interval=D&start_date=18-12-2026",
+            "symbol=INFY&exchange=NSE&interval=D&start_date=2026-12-18&end_date=2026-12-17",
+        ] {
+            assert_eq!(
+                code("k", bad).await,
+                (400, "invalid_request".into()),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_contracts_stored_candles_are_served_with_the_warning() {
+        let store = Store::open_in_memory().unwrap();
+        let key = InstrumentKey::new(Exchange::Nfo, "NIFTY24NOV26FUT");
+        let bars = [
+            bar(utc("2026-11-23T00:00:00Z"), dec!(24000.50)),
+            bar(utc("2026-11-24T00:00:00Z"), dec!(24100)),
+        ];
+        store
+            .upsert_candles(&key, Timeframe::Day1, &bars)
+            .await
+            .unwrap();
+        let mut st = crate::tests::state("k");
+        st.history = service(Fake::new(vec![], 1), &store);
+        let q = "symbol=nifty24nov26fut&exchange=NFO&interval=D&start_date=2026-11-01&end_date=2026-11-23";
+        let (status, body) = get(Arc::new(st), "k", q).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["warning"], UNAVAILABLE);
+        assert_eq!(body["filling"], false);
+        assert_eq!(
+            body["data"],
+            json!([{
+                "timestamp": 1795392000, "open": "100", "high": "110",
+                "low": "90", "close": "24000.50", "volume": 10,
+            }])
+        );
+    }
+}

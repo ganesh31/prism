@@ -1,0 +1,44 @@
+info:
+  name: INFY 1m candles
+  type: http
+  seq: 1
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/history?symbol=INFY&exchange=NSE&interval=1m"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("minutes in order, or the stored ones with a warning", () => {
+          const { data, warning } = res.body;
+          if (warning) {
+            expect(warning).to.equal("History unavailable, showing stored data");
+          } else {
+            expect(data).to.not.be.empty;
+          }
+          data.forEach((c, i) => {
+            expect(c.close).to.be.a("string");
+            expect(c.timestamp % 60).to.equal(0);
+            if (i > 0) expect(c.timestamp).to.be.above(data[i - 1].timestamp);
+          });
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.status
+      operator: eq
+      value: success
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

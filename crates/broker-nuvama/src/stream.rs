@@ -119,7 +119,7 @@ struct Quote {
 }
 
 /// A number sent as a JSON number or as text, with or without commas.
-fn number(v: Option<&Value>) -> Option<Decimal> {
+pub(crate) fn number(v: Option<&Value>) -> Option<Decimal> {
     let text = match v? {
         Value::String(s) => s.replace(',', ""),
         Value::Number(n) => n.to_string(),

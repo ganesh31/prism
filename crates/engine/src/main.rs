@@ -8,6 +8,7 @@
 //! broker credentials come from the OS keychain.
 
 mod feed;
+mod history;
 mod login;
 mod secrets_cmd;
 mod symbol_master;
@@ -48,6 +49,7 @@ struct AppState {
     pending: PendingLogins<prism_broker_nuvama::NuvamaSession>,
     /// Set by `--record-dir`: login answers are written there, redacted.
     record_dir: Option<std::path::PathBuf>,
+    history: history::History,
 }
 
 type Shared = Arc<AppState>;
@@ -64,8 +66,8 @@ struct Args {
     /// Where prism.db lives. Defaults to the OS data directory.
     #[arg(long)]
     data_dir: Option<std::path::PathBuf>,
-    /// Write each Nuvama login answer, redacted, and every live quote to
-    /// this directory (to record `testdata/nuvama/`).
+    /// Write each Nuvama login answer, redacted, every live quote and every
+    /// page of history to this directory (to record `testdata/nuvama/`).
     #[arg(long, hide = true)]
     record_dir: Option<std::path::PathBuf>,
     /// Get live ticks for this instrument too, e.g. `NSE_INDEX:NIFTY`; give
@@ -227,14 +229,25 @@ async fn main() -> anyhow::Result<()> {
         Some(dir) => Some(Box::new(feed::recorder(dir)?) as prism_broker_nuvama::QuoteRecorder),
         None => None,
     };
+    let listed = symbols.clone();
     let nuvama = Arc::new(
-        NuvamaPlugin::new(nuvama_creds, nuvama_session.as_deref()).with_feed(
-            Arc::new(symbols.nuvama_tokens()),
-            move |key, now| feed_hours.in_session(key, now),
-            recorder,
-        ),
+        NuvamaPlugin::new(nuvama_creds, nuvama_session.as_deref())
+            .with_feed(
+                Arc::new(symbols.nuvama_tokens()),
+                move |key, now| feed_hours.in_session(key, now),
+                recorder,
+            )
+            .with_history(
+                move |key| listed.current().get(key).cloned(),
+                args.record_dir.clone().map(history::recorder),
+            ),
     );
     tracing::info!(session = ?nuvama.session_status(), "nuvama");
+    let history = history::History::new(
+        nuvama.history().expect("Nuvama was given history"),
+        Arc::new(store.clone()),
+        hours.clone(),
+    );
     // One feed bus for every tick, live or replayed: Nuvama's live ticks,
     // and replay from P-12.
     let bus = Arc::new(prism_feed::FeedBus::default());
@@ -277,6 +290,7 @@ async fn main() -> anyhow::Result<()> {
         nuvama,
         pending: PendingLogins::default(),
         record_dir: args.record_dir,
+        history,
     });
     let st = state.clone();
     tokio::spawn(feed::keep_subscribed(live, args.watch, move || {
@@ -292,6 +306,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/orderbook", get(order_book))
         .route("/api/v1/positionbook", get(position_book))
         .route("/api/v1/search", get(search))
+        .route("/api/v1/history", get(history::get_history))
         .route("/api/v1/killswitch", post(kill_switch))
         .route(
             "/api/v1/login/{broker}",
@@ -626,6 +641,7 @@ mod tests {
             nuvama: Arc::new(NuvamaPlugin::new(None, None)),
             pending: PendingLogins::default(),
             record_dir: None,
+            history: history::tests::nothing(),
         }
     }
 

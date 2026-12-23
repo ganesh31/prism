@@ -48,6 +48,7 @@ fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(include_str!("../migrations/0001_candles_and_settings.sql")),
         M::up(include_str!("../migrations/0002_instruments.sql")),
+        M::up(include_str!("../migrations/0003_history_coverage.sql")),
     ])
 }
 
@@ -155,6 +156,16 @@ impl Store {
     }
 }
 
+/// The stretch of an instrument's candles that history has filled in
+/// without a hole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Coverage {
+    pub from: DateTime<Utc>,
+    /// The start of the newest bar history gave. It may have been fetched
+    /// before it was final, so the next fetch starts with it.
+    pub last: DateTime<Utc>,
+}
+
 /// Where candles are kept. SQLite now; a DuckDB store can replace it with
 /// backtesting in Phase 2.
 #[async_trait]
@@ -183,6 +194,22 @@ pub trait CandleStore: Send + Sync {
         instrument: &InstrumentKey,
         timeframe: Timeframe,
     ) -> StoreResult<Option<DateTime<Utc>>>;
+
+    /// What history has filled in, or `None` before its first page.
+    async fn coverage(
+        &self,
+        instrument: &InstrumentKey,
+        timeframe: Timeframe,
+    ) -> StoreResult<Option<Coverage>>;
+
+    /// Saves it, replacing the last one. Call it after the candles it
+    /// speaks for are written.
+    async fn save_coverage(
+        &self,
+        instrument: &InstrumentKey,
+        timeframe: Timeframe,
+        coverage: Coverage,
+    ) -> StoreResult<()>;
 }
 
 fn timeframe_code(tf: Timeframe) -> &'static str {
@@ -309,6 +336,53 @@ impl CandleStore for Store {
         })
         .await
     }
+
+    async fn coverage(
+        &self,
+        instrument: &InstrumentKey,
+        timeframe: Timeframe,
+    ) -> StoreResult<Option<Coverage>> {
+        let key = instrument.to_string();
+        let tf = timeframe_code(timeframe);
+        self.run(move |c| {
+            c.query_row(
+                "SELECT from_time, last_time FROM history_coverage
+                 WHERE instrument = ?1 AND timeframe = ?2",
+                params![key, tf],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .map(|(from, last)| {
+                Ok(Coverage {
+                    from: from_ms(from)?,
+                    last: from_ms(last)?,
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn save_coverage(
+        &self,
+        instrument: &InstrumentKey,
+        timeframe: Timeframe,
+        coverage: Coverage,
+    ) -> StoreResult<()> {
+        let key = instrument.to_string();
+        let tf = timeframe_code(timeframe);
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO history_coverage (instrument, timeframe, from_time, last_time)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (instrument, timeframe) DO UPDATE SET
+                   from_time = excluded.from_time, last_time = excluded.last_time",
+                params![key, tf, to_ms(coverage.from), to_ms(coverage.last)],
+            )?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -338,7 +412,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             tables,
-            ["candles", "instruments", "settings", "symbol_master"]
+            [
+                "candles",
+                "history_coverage",
+                "instruments",
+                "settings",
+                "symbol_master"
+            ]
         );
         drop(store);
         // Reopening runs no migration twice.
@@ -483,6 +563,23 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn coverage_is_kept_per_instrument_and_timeframe() {
+        let store = Store::open_in_memory().unwrap();
+        let infy = InstrumentKey::new(Exchange::Nse, "INFY");
+        let (m1, d1) = (Timeframe::Minute1, Timeframe::Day1);
+        assert_eq!(store.coverage(&infy, m1).await.unwrap(), None);
+        let mut c = Coverage {
+            from: t("2026-12-17T18:30:00Z"),
+            last: t("2026-12-18T09:59:00Z"),
+        };
+        store.save_coverage(&infy, m1, c).await.unwrap();
+        c.from = t("2026-12-10T18:30:00Z");
+        store.save_coverage(&infy, m1, c).await.unwrap();
+        assert_eq!(store.coverage(&infy, m1).await.unwrap(), Some(c));
+        assert_eq!(store.coverage(&infy, d1).await.unwrap(), None);
     }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
