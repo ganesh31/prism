@@ -423,6 +423,9 @@ impl ExecutionBroker for Dhan {
                 match self.order_by_correlation(&correlation).await {
                     Ok(Some(found)) => Ok(found.broker_order_id),
                     Ok(None) => {
+                        // Dhan does not have it, so this is a new placement:
+                        // the symbol master may have changed meanwhile.
+                        still_mapped(&*self.symbols, &req.instrument, &sec_id)?;
                         tracing::warn!(tag = %tag, error = %first, "retrying order after a network error");
                         self.post_order(&body).await
                     }
@@ -522,6 +525,16 @@ impl BrokerPlugin for DhanPlugin {
     }
     fn execution(&self) -> Option<Arc<dyn ExecutionBroker>> {
         self.broker.clone().map(|b| b as Arc<dyn ExecutionBroker>)
+    }
+}
+
+/// Refuses to send an order again once the symbol master no longer gives
+/// the contract the security id it was first sent with.
+fn still_mapped(symbols: &dyn SymbolMap, key: &InstrumentKey, sec_id: &str) -> BrokerResult<()> {
+    if symbols.broker_symbol(key).as_deref() == Some(sec_id) {
+        Ok(())
+    } else {
+        Err(BrokerError::UnknownInstrument(key.clone()))
     }
 }
 
@@ -786,6 +799,19 @@ mod tests {
         let caps = ready.capabilities();
         assert!(caps.orders && caps.sandbox && !caps.order_updates && !caps.live_data);
         assert_eq!(ready.execution().unwrap().id(), "dhan_sandbox");
+    }
+
+    #[test]
+    fn an_order_is_not_sent_again_once_its_security_id_changed() {
+        let infy = InstrumentKey::new(Exchange::Nse, "INFY");
+        let map = |id: &str| std::collections::HashMap::from([(infy.clone(), id.to_owned())]);
+        assert!(still_mapped(&map("1594"), &infy, "1594").is_ok());
+        for symbols in [map("99999"), Default::default()] {
+            assert!(matches!(
+                still_mapped(&symbols, &infy, "1594"),
+                Err(BrokerError::UnknownInstrument(_))
+            ));
+        }
     }
 
     #[test]

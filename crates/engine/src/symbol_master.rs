@@ -18,7 +18,7 @@ const RETRY: Duration = Duration::from_secs(15 * 60);
 /// sleep could wake hours after 08:00 IST; a short tick never does.
 const TICK: Duration = Duration::from_secs(60);
 
-/// Mismatches past this many are counted, not each logged.
+/// Mismatches past this many are named together in one warning.
 const LOGGED_MISMATCHES: usize = 50;
 
 /// The stored copy and when it was downloaded (`None` with no copy).
@@ -58,8 +58,13 @@ pub async fn download(
         );
     }
     if mismatches.len() > LOGGED_MISMATCHES {
+        let rest: Vec<String> = mismatches[LOGGED_MISMATCHES..]
+            .iter()
+            .map(|m| format!("{} ({})", m.key, m.field))
+            .collect();
         tracing::warn!(
-            more = mismatches.len() - LOGGED_MISMATCHES,
+            more = rest.len(),
+            instruments = %rest.join(", "),
             "more contracts where the brokers' files disagree"
         );
     }
