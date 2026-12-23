@@ -89,13 +89,22 @@ impl LoginError {
 
 /// One answer from Nuvama: the HTTP status, the `AppIdKey` response header
 /// and the body (`null` when it is not JSON). Recorded answers in
-/// `testdata/nuvama/` have this shape.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// `testdata/nuvama/` have this shape. `Debug` shows only the status: the
+/// rest holds tokens and account data.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     pub status: u16,
     #[serde(default)]
     pub app_id_key: Option<String>,
     pub body: Value,
+}
+
+impl fmt::Debug for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Answer")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the first call gives the second.
@@ -205,8 +214,8 @@ pub fn scrub(text: &str, secrets: &[&str]) -> String {
         .fold(text.to_owned(), |t, s| t.replace(s, "[redacted]"))
 }
 
-/// Called with each answer (`"loginvendor"`, `"logindata"`) before it is
-/// read, to record fixtures.
+/// Called with each answer (`"loginvendor"`, `"logindata"`), already
+/// redacted, to record fixtures.
 pub type Recorder<'a> = &'a (dyn Fn(&str, &Answer) + Send + Sync);
 
 async fn post(
@@ -237,7 +246,10 @@ async fn post(
         .get("appidkey")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let text = resp.text().await.unwrap_or_default();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| unreachable(e.without_url().to_string()))?;
     Ok(Answer {
         status,
         app_id_key,
@@ -245,12 +257,13 @@ async fn post(
     })
 }
 
-/// Runs both login calls for `request_id`.
+/// Runs both login calls for `request_id`. The session is dated when
+/// Nuvama's answer arrives, so a login that crosses 03:00 IST is not born
+/// expired.
 pub async fn complete(
     http: &reqwest::Client,
     creds: &Credentials,
     request_id: &RequestId,
-    now: DateTime<Utc>,
     record: Option<Recorder<'_>>,
 ) -> Result<NuvamaSession, LoginError> {
     let api_key = creds.api_key.expose_secret();
@@ -271,9 +284,11 @@ pub async fn complete(
     )
     .await?;
     if let Some(r) = record {
-        r("loginvendor", &vendor);
+        r("loginvendor", &redact_for_fixture(&vendor, &secrets));
     }
     let vs = read_vendor(&vendor).map_err(|e| scrubbed(e, &secrets))?;
+
+    let secrets = [api_key, secret, req_id, &vs.source_token];
 
     // The SDK sends this call without the Source header.
     let login = post(
@@ -285,14 +300,13 @@ pub async fn complete(
             ..Headers::default()
         },
         &json!({ "reqId": req_id }),
-        &[api_key, secret, req_id, &vs.source_token],
+        &secrets,
     )
     .await?;
     if let Some(r) = record {
-        r("logindata", &login);
+        r("logindata", &redact_for_fixture(&login, &secrets));
     }
-    read_logindata(&login, &vs, now)
-        .map_err(|e| scrubbed(e, &[api_key, secret, req_id, &vs.source_token]))
+    read_logindata(&login, &vs, Utc::now()).map_err(|e| scrubbed(e, &secrets))
 }
 
 fn scrubbed(e: LoginError, secrets: &[&str]) -> LoginError {
@@ -308,21 +322,28 @@ fn scrubbed(e: LoginError, secrets: &[&str]) -> LoginError {
 
 /// An answer made safe to commit as a fixture: every string and number is
 /// replaced, except the few fields the tests read for their meaning
-/// (account type, error codes and messages, `success`). Booleans and the
+/// (account type, error codes and messages, `success`). Those are scrubbed
+/// of `secrets`, in case Nuvama echoes one in a message. Booleans and the
 /// shape stay.
-pub fn redact_for_fixture(a: &Answer) -> Answer {
+pub fn redact_for_fixture(a: &Answer, secrets: &[&str]) -> Answer {
     const KEEP: &[&str] = &["accTyp", "errCd", "errMsg", "success"];
-    fn walk(key: Option<&str>, v: &Value) -> Value {
+    fn walk(key: Option<&str>, v: &Value, secrets: &[&str]) -> Value {
         if key.is_some_and(|k| KEEP.contains(&k)) {
-            return v.clone();
+            return match v {
+                Value::String(s) => Value::String(scrub(s, secrets)),
+                Value::Array(_) | Value::Object(_) => walk(None, v, secrets),
+                other => other.clone(),
+            };
         }
         match v {
             Value::String(_) => Value::String(format!("REDACTED-{}", key.unwrap_or("item"))),
             Value::Number(_) => json!(0),
-            Value::Array(items) => Value::Array(items.iter().map(|i| walk(key, i)).collect()),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|i| walk(key, i, secrets)).collect())
+            }
             Value::Object(m) => Value::Object(
                 m.iter()
-                    .map(|(k, v)| (k.clone(), walk(Some(k), v)))
+                    .map(|(k, v)| (k.clone(), walk(Some(k), v, secrets)))
                     .collect(),
             ),
             other => other.clone(),
@@ -331,7 +352,7 @@ pub fn redact_for_fixture(a: &Answer) -> Answer {
     Answer {
         status: a.status,
         app_id_key: a.app_id_key.as_ref().map(|_| "REDACTED-app-id-key".into()),
-        body: walk(None, &a.body),
+        body: walk(None, &a.body, secrets),
     }
 }
 
@@ -460,16 +481,24 @@ mod tests {
                     "list": ["x"],
                     "ok": true
                 },
-                "error": {"errCd": "E1", "errMsg": "fine"}
+                "error": {"errCd": "E1", "errMsg": "fine, KEY-1234"}
             }),
         };
-        let r = redact_for_fixture(&a);
+        let r = redact_for_fixture(&a, &["KEY-1234"]);
         let text = serde_json::to_string(&r).unwrap();
-        for leaked in ["eyJreal", "real-auth", "ACC123", "9876543210", "\"x\""] {
+        for leaked in [
+            "eyJreal",
+            "real-auth",
+            "ACC123",
+            "9876543210",
+            "\"x\"",
+            "KEY-1234",
+        ] {
             assert!(!text.contains(leaked), "{text}");
         }
         assert_eq!(r.body["data"]["lgnData"]["accTyp"], "EQ");
-        assert_eq!(r.body["error"]["errMsg"], "fine");
+        assert_eq!(r.body["error"]["errMsg"], "fine, [redacted]");
+        assert_eq!(format!("{a:?}"), "Answer { status: 200, .. }");
         assert_eq!(r.body["data"]["ok"], true);
         assert_eq!(r.body["data"]["auth"], "REDACTED-auth");
         assert_eq!(r.status, 200);

@@ -61,11 +61,12 @@ impl NuvamaPlugin {
     }
 
     /// Exchanges the callback's request id for a session. The caller stores
-    /// it and then calls [`NuvamaPlugin::install`].
+    /// it and then calls [`NuvamaPlugin::install`]. A refusal here, 401
+    /// included, leaves the current session as it is: neither call sends
+    /// it, and a junk callback must not end a working session.
     pub async fn complete_login(
         &self,
         request_id: &RequestId,
-        now: DateTime<Utc>,
         record: Option<Recorder<'_>>,
     ) -> Result<NuvamaSession, LoginError> {
         let Some(creds) = &self.creds else {
@@ -73,7 +74,7 @@ impl NuvamaPlugin {
                 detail: "nuvama.api_key or nuvama.api_secret is not set".into(),
             });
         };
-        login::complete(&self.http, creds, request_id, now, record).await
+        login::complete(&self.http, creds, request_id, record).await
     }
 
     /// Starts using a new session.

@@ -2,10 +2,12 @@
 //!
 //! Starting a broker's login records a pending login for that broker, valid
 //! for [`PENDING_LOGIN_TTL`]. The broker's callback is accepted only while
-//! one exists ([`PendingLogins::check`]), and the first login that
-//! succeeds uses it up ([`PendingLogins::take`]), so a stale or repeated
+//! one exists ([`PendingLogins::check`]), and the first login whose session
+//! is stored uses it up ([`PendingLogins::commit`]), so a stale or repeated
 //! redirect can never write a session. A callback that fails leaves it in
-//! place, so a junk request from another page cannot spoil your login.
+//! place, so a junk request from another page cannot spoil your login. A
+//! callback counts only for the login it was checked against: starting
+//! another one in the meantime refuses it.
 //! Nuvama echoes no `state` parameter, so the binding is held here, in the
 //! engine's memory, rather than in the redirect.
 
@@ -25,51 +27,101 @@ pub enum CallbackRefused {
     /// The login was started more than 10 minutes ago.
     #[error("the login was started more than 10 minutes ago; start it again")]
     Stale,
+    /// Another login was started while this one was completing.
+    #[error("another login was started after this one; finish that one instead")]
+    Replaced,
+}
+
+/// Which started login a callback was checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginAttempt(u64);
+
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    attempt: LoginAttempt,
+    started: DateTime<Utc>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    last_attempt: u64,
+    by_broker: HashMap<&'static str, Pending>,
 }
 
 /// Pending logins, at most one per broker.
 #[derive(Debug, Default)]
 pub struct PendingLogins {
-    started: Mutex<HashMap<&'static str, DateTime<Utc>>>,
+    inner: Mutex<Inner>,
 }
 
 impl PendingLogins {
     /// Records a login for `broker` started at `now`, replacing an earlier
     /// one. Returns when it stops being accepted.
     pub fn start(&self, broker: &'static str, now: DateTime<Utc>) -> DateTime<Utc> {
-        self.lock().insert(broker, now);
+        let mut inner = self.lock();
+        inner.last_attempt += 1;
+        let attempt = LoginAttempt(inner.last_attempt);
+        inner.by_broker.insert(
+            broker,
+            Pending {
+                attempt,
+                started: now,
+            },
+        );
         now + PENDING_LOGIN_TTL
     }
 
     /// Whether a callback for `broker` is accepted now, leaving the pending
-    /// login in place. A stale one is removed, so it can never be accepted
-    /// later.
-    pub fn check(&self, broker: &str, now: DateTime<Utc>) -> Result<(), CallbackRefused> {
-        let mut started = self.lock();
-        let at = *started.get(broker).ok_or(CallbackRefused::NoPendingLogin)?;
-        if fresh(at, now) {
-            Ok(())
-        } else {
-            started.remove(broker);
-            Err(CallbackRefused::Stale)
-        }
+    /// login in place. Answers with the attempt to give to
+    /// [`PendingLogins::commit`]. A stale one is removed, so it can never
+    /// be accepted later.
+    pub fn check(&self, broker: &str, now: DateTime<Utc>) -> Result<LoginAttempt, CallbackRefused> {
+        current(&mut self.lock(), broker, now)
     }
 
-    /// Uses up the pending login for `broker`, once its login succeeded. A
-    /// stale one is removed too, so it can never be accepted later.
-    pub fn take(&self, broker: &str, now: DateTime<Utc>) -> Result<(), CallbackRefused> {
-        let started = self
-            .lock()
-            .remove(broker)
-            .ok_or(CallbackRefused::NoPendingLogin)?;
-        if !fresh(started, now) {
-            return Err(CallbackRefused::Stale);
+    /// Runs `publish` (store the session and start using it) if `attempt`
+    /// is still the pending login, and uses it up only when `publish`
+    /// succeeds. The lock is held throughout, so two logins can never
+    /// interleave their storing and installing; `publish` must not call
+    /// back into this.
+    pub fn commit<T, E>(
+        &self,
+        broker: &str,
+        attempt: LoginAttempt,
+        now: DateTime<Utc>,
+        publish: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Result<T, E>, CallbackRefused> {
+        let mut inner = self.lock();
+        if current(&mut inner, broker, now)? != attempt {
+            return Err(CallbackRefused::Replaced);
         }
-        Ok(())
+        let published = publish();
+        if published.is_ok() {
+            inner.by_broker.remove(broker);
+        }
+        Ok(published)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, DateTime<Utc>>> {
-        self.started.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The broker's pending login if it is still fresh; a stale one is removed.
+fn current(
+    inner: &mut Inner,
+    broker: &str,
+    now: DateTime<Utc>,
+) -> Result<LoginAttempt, CallbackRefused> {
+    let p = *inner
+        .by_broker
+        .get(broker)
+        .ok_or(CallbackRefused::NoPendingLogin)?;
+    if fresh(p.started, now) {
+        Ok(p.attempt)
+    } else {
+        inner.by_broker.remove(broker);
+        Err(CallbackRefused::Stale)
     }
 }
 
@@ -87,11 +139,46 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap().into()
     }
 
+    /// Check and commit in one go.
+    fn take(p: &PendingLogins, broker: &str, now: DateTime<Utc>) -> Result<(), CallbackRefused> {
+        let attempt = p.check(broker, now)?;
+        p.commit(broker, attempt, now, || Ok::<_, ()>(()))
+            .map(|r| r.unwrap())
+    }
+
+    #[test]
+    fn an_earlier_callback_cannot_use_up_a_newer_login() {
+        let p = PendingLogins::default();
+        let now = at("2026-12-21T03:16:00Z");
+        p.start("nuvama", at("2026-12-21T03:15:00Z"));
+        let first = p.check("nuvama", now).unwrap();
+        p.start("nuvama", now);
+        let mut ran = false;
+        let refused = p.commit("nuvama", first, now, || {
+            ran = true;
+            Ok::<_, ()>(())
+        });
+        assert_eq!(refused, Err(CallbackRefused::Replaced));
+        assert!(!ran);
+        assert_eq!(take(&p, "nuvama", now), Ok(()));
+    }
+
+    #[test]
+    fn a_failed_publish_leaves_it_in_place() {
+        let p = PendingLogins::default();
+        let now = at("2026-12-21T03:16:00Z");
+        p.start("nuvama", now);
+        let attempt = p.check("nuvama", now).unwrap();
+        let failed = p.commit("nuvama", attempt, now, || Err::<(), _>("keychain locked"));
+        assert_eq!(failed, Ok(Err("keychain locked")));
+        assert_eq!(p.check("nuvama", now), Ok(attempt));
+    }
+
     #[test]
     fn no_login_started_is_refused() {
         let p = PendingLogins::default();
         assert_eq!(
-            p.take("nuvama", at("2026-12-21T03:15:00Z")),
+            take(&p, "nuvama", at("2026-12-21T03:15:00Z")),
             Err(CallbackRefused::NoPendingLogin)
         );
     }
@@ -101,9 +188,9 @@ mod tests {
         let p = PendingLogins::default();
         let expires = p.start("nuvama", at("2026-12-21T03:15:00Z"));
         assert_eq!(expires, at("2026-12-21T03:25:00Z"));
-        assert_eq!(p.take("nuvama", at("2026-12-21T03:16:00Z")), Ok(()));
+        assert_eq!(take(&p, "nuvama", at("2026-12-21T03:16:00Z")), Ok(()));
         assert_eq!(
-            p.take("nuvama", at("2026-12-21T03:16:01Z")),
+            take(&p, "nuvama", at("2026-12-21T03:16:01Z")),
             Err(CallbackRefused::NoPendingLogin)
         );
     }
@@ -112,14 +199,14 @@ mod tests {
     fn a_stale_one_is_refused_and_removed() {
         let p = PendingLogins::default();
         p.start("nuvama", at("2026-12-21T03:15:00Z"));
-        assert_eq!(p.take("nuvama", at("2026-12-21T03:25:00Z")), Ok(()));
+        assert_eq!(take(&p, "nuvama", at("2026-12-21T03:25:00Z")), Ok(()));
         p.start("nuvama", at("2026-12-21T03:15:00Z"));
         assert_eq!(
-            p.take("nuvama", at("2026-12-21T03:25:01Z")),
+            take(&p, "nuvama", at("2026-12-21T03:25:01Z")),
             Err(CallbackRefused::Stale)
         );
         assert_eq!(
-            p.take("nuvama", at("2026-12-21T03:16:00Z")),
+            take(&p, "nuvama", at("2026-12-21T03:16:00Z")),
             Err(CallbackRefused::NoPendingLogin)
         );
     }
@@ -129,7 +216,7 @@ mod tests {
         let p = PendingLogins::default();
         p.start("nuvama", at("2026-12-21T03:15:00Z"));
         assert_eq!(
-            p.take("nuvama", at("2026-12-21T03:14:00Z")),
+            take(&p, "nuvama", at("2026-12-21T03:14:00Z")),
             Err(CallbackRefused::Stale)
         );
     }
@@ -138,9 +225,15 @@ mod tests {
     fn a_check_leaves_it_in_place_until_taken() {
         let p = PendingLogins::default();
         p.start("nuvama", at("2026-12-21T03:15:00Z"));
-        assert_eq!(p.check("nuvama", at("2026-12-21T03:16:00Z")), Ok(()));
-        assert_eq!(p.check("nuvama", at("2026-12-21T03:17:00Z")), Ok(()));
-        assert_eq!(p.take("nuvama", at("2026-12-21T03:18:00Z")), Ok(()));
+        assert_eq!(
+            p.check("nuvama", at("2026-12-21T03:16:00Z")).map(drop),
+            Ok(())
+        );
+        assert_eq!(
+            p.check("nuvama", at("2026-12-21T03:17:00Z")).map(drop),
+            Ok(())
+        );
+        assert_eq!(take(&p, "nuvama", at("2026-12-21T03:18:00Z")), Ok(()));
         assert_eq!(
             p.check("nuvama", at("2026-12-21T03:18:01Z")),
             Err(CallbackRefused::NoPendingLogin)
@@ -166,9 +259,9 @@ mod tests {
         let p = PendingLogins::default();
         p.start("nuvama", at("2026-12-21T03:15:00Z"));
         assert_eq!(
-            p.take("dhan", at("2026-12-21T03:16:00Z")),
+            take(&p, "dhan", at("2026-12-21T03:16:00Z")),
             Err(CallbackRefused::NoPendingLogin)
         );
-        assert_eq!(p.take("nuvama", at("2026-12-21T03:16:00Z")), Ok(()));
+        assert_eq!(take(&p, "nuvama", at("2026-12-21T03:16:00Z")), Ok(()));
     }
 }

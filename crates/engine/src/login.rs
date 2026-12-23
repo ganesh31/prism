@@ -21,7 +21,7 @@ use axum::{
 };
 use chrono::Utc;
 use prism_broker::BrokerPlugin;
-use prism_broker_nuvama::{NUVAMA_ID, RequestId, login::redact_for_fixture};
+use prism_broker_nuvama::{NUVAMA_ID, RequestId};
 use prism_secrets::{SecretName, SecretStore, SecretString, names};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -110,10 +110,13 @@ fn is_page_load(headers: &HeaderMap) -> bool {
 async fn finish(st: &crate::AppState, query: &HashMap<String, String>) -> (StatusCode, String) {
     // Checked, not used up: a callback that fails below leaves the pending
     // login in place, so a junk request cannot spoil your login.
-    if let Err(refused) = st.pending.check(NUVAMA_ID, Utc::now()) {
-        tracing::warn!(%refused, "refused a Nuvama callback");
-        return (StatusCode::FORBIDDEN, refused.to_string());
-    }
+    let attempt = match st.pending.check(NUVAMA_ID, Utc::now()) {
+        Ok(attempt) => attempt,
+        Err(refused) => {
+            tracing::warn!(%refused, "refused a Nuvama callback");
+            return (StatusCode::FORBIDDEN, refused.to_string());
+        }
+    };
     let request_id = match RequestId::from_query(query) {
         Ok(id) => id,
         Err(e) => {
@@ -127,33 +130,39 @@ async fn finish(st: &crate::AppState, query: &HashMap<String, String>) -> (Statu
     let recorder = record
         .as_ref()
         .map(|r| r as &(dyn Fn(&str, &prism_broker_nuvama::Answer) + Send + Sync));
-    let session = match st
-        .nuvama
-        .complete_login(&request_id, Utc::now(), recorder)
-        .await
-    {
+    let session = match st.nuvama.complete_login(&request_id, recorder).await {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = e.detail(), "Nuvama login failed");
             return (StatusCode::BAD_GATEWAY, e.to_string());
         }
     };
-    // Only one login succeeds per pending login, even if two callbacks
-    // raced through the check above.
-    if let Err(refused) = st.pending.take(NUVAMA_ID, Utc::now()) {
-        tracing::warn!(%refused, "refused a Nuvama callback after its login");
-        return (StatusCode::FORBIDDEN, refused.to_string());
-    }
-    let changed = account_changed(st.nuvama.account_id().as_deref(), &session.account_id);
-    if let Err(e) = store_session(st.secrets.as_ref(), &session.to_json()) {
-        tracing::error!(%e, "could not store the Nuvama session");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Logged in, but the session could not be stored in the keychain: {e}"),
-        );
-    }
     let account_type = session.account_type.clone();
-    st.nuvama.install(session);
+    // Stored and installed in one step, and only for the login this
+    // callback was checked against. A failure to store leaves the pending
+    // login in place.
+    let published = st.pending.commit(NUVAMA_ID, attempt, Utc::now(), || {
+        store_session(st.secrets.as_ref(), &session.to_json())?;
+        let changed = account_changed(st.nuvama.account_id().as_deref(), &session.account_id);
+        st.nuvama.install(session);
+        Ok::<_, prism_secrets::SecretError>(changed)
+    });
+    let changed = match published {
+        Ok(Ok(changed)) => changed,
+        Ok(Err(e)) => {
+            tracing::error!(%e, "could not store the Nuvama session");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "Logged in, but the session could not be stored in the keychain: {e}. Unlock the keychain, then log in again."
+                ),
+            );
+        }
+        Err(refused) => {
+            tracing::warn!(%refused, "refused a Nuvama callback after its login");
+            return (StatusCode::FORBIDDEN, refused.to_string());
+        }
+    };
     tracing::info!(
         account_type,
         status = ?st.nuvama.session_status(),
@@ -187,11 +196,10 @@ fn store_session(store: &dyn SecretStore, json: &str) -> prism_secrets::SecretRe
     )
 }
 
-/// Writes a redacted answer to `dir/<name>.json`, for `testdata/nuvama/`.
+/// Writes an already redacted answer to `dir/<name>.json`, for `testdata/nuvama/`.
 fn record(dir: &FsPath, name: &str, answer: &prism_broker_nuvama::Answer) {
     let path = dir.join(format!("{name}.json"));
-    let text = serde_json::to_string_pretty(&redact_for_fixture(answer))
-        .expect("an answer always serializes");
+    let text = serde_json::to_string_pretty(answer).expect("an answer always serializes");
     match std::fs::write(&path, text + "\n") {
         Ok(()) => tracing::info!(path = %path.display(), "recorded a redacted Nuvama answer"),
         Err(e) => tracing::warn!(path = %path.display(), %e, "could not record a Nuvama answer"),
@@ -290,7 +298,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = finish(&st, &query(&[])).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(st.pending.check(NUVAMA_ID, Utc::now()), Ok(()));
+        assert!(st.pending.check(NUVAMA_ID, Utc::now()).is_ok());
     }
 
     #[test]
