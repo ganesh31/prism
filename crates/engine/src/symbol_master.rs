@@ -44,6 +44,12 @@ pub async fn download(
 ) -> anyhow::Result<DateTime<Utc>> {
     let now = Utc::now();
     let (rows, mismatches) = prism_symbols::fetch(client, ist_date(now)).await?;
+    let saver = store.clone();
+    let stored = rows.clone();
+    tokio::task::spawn_blocking(move || saver.replace_instruments(&stored, now)).await??;
+    let count = rows.len();
+    symbols.replace(SymbolMaster::new(rows));
+    // Logged once the new table is in use, so the outcome is true.
     for m in mismatches.iter().take(LOGGED_MISMATCHES) {
         tracing::warn!(
             instrument = %m.key, field = m.field, nuvama = %m.nuvama, dhan = %m.dhan,
@@ -57,11 +63,6 @@ pub async fn download(
             "more contracts where the brokers' files disagree"
         );
     }
-    let saver = store.clone();
-    let stored = rows.clone();
-    tokio::task::spawn_blocking(move || saver.replace_instruments(&stored, now)).await??;
-    let count = rows.len();
-    symbols.replace(SymbolMaster::new(rows));
     tracing::info!(instruments = count, "symbol master downloaded");
     Ok(now)
 }

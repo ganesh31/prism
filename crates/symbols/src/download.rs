@@ -67,10 +67,7 @@ pub async fn fetch(
     tokio::task::spawn_blocking(move || {
         let nuv = nuvama::parse(&nuvama::unzip(&nuv)?[..])?;
         let dh = dhan::parse(&dh[..])?;
-        complete(&nuv, &dh)?;
-        let (mut rows, mismatches) = join(nuv, dh);
-        rows.retain(|i| !i.is_expired(today));
-        Ok((rows, mismatches))
+        combine(nuv, dh, today)
     })
     .await
     .map_err(|e| SymbolError::Format {
@@ -79,9 +76,36 @@ pub async fn fetch(
     })?
 }
 
+/// Drops expired contracts, then checks both files are complete and joins
+/// them. In that order, so a stale file whose only futures or options have
+/// expired is refused.
+fn combine(
+    mut nuvama: Vec<Instrument>,
+    mut dhan: Vec<Instrument>,
+    today: NaiveDate,
+) -> Result<(Vec<Instrument>, Vec<Mismatch>), SymbolError> {
+    nuvama.retain(|i| !i.is_expired(today));
+    dhan.retain(|i| !i.is_expired(today));
+    complete(&nuvama, &dhan)?;
+    Ok(join(nuvama, dhan))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_with_only_expired_contracts_is_refused() {
+        let nuv =
+            nuvama::parse(&include_bytes!("../../../testdata/symbols/nuvama_instruments.csv")[..])
+                .unwrap();
+        let dh =
+            dhan::parse(&include_bytes!("../../../testdata/symbols/dhan_scrip_master.csv")[..])
+                .unwrap();
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        assert!(combine(nuv.clone(), dh.clone(), day(29)).is_ok());
+        assert!(combine(nuv, dh, day(30)).is_err());
+    }
 
     #[test]
     fn a_download_past_the_cap_is_refused() {

@@ -172,10 +172,13 @@ impl Symbols {
 
     /// Whether an order for `key` may be placed on `today` (IST). An NFO
     /// contract a refresh dropped because it expired is still `Expired`:
-    /// its symbol names its expiry.
+    /// its symbol names its expiry. Before the first download there is no
+    /// table to have dropped it from, so everything is `Unknown`.
     pub fn check(&self, key: &InstrumentKey, today: NaiveDate) -> Result<(), NotTradable> {
-        match self.current().get(key) {
+        let master = self.current();
+        match master.get(key) {
             Some(i) => i.tradable(today),
+            None if master.is_empty() => Err(NotTradable::Unknown),
             None => match crate::expiry_in_symbol(&key.symbol) {
                 Some(e) if key.exchange == Exchange::Nfo && e < today => {
                     Err(NotTradable::Expired(e))
@@ -324,6 +327,13 @@ mod tests {
         assert_eq!(s.check(&later, day(30)), Err(NotTradable::Unknown));
         let wrong = InstrumentKey::new(Exchange::Nse, "NIFTY29DEC26FUT");
         assert_eq!(s.check(&wrong, day(30)), Err(NotTradable::Unknown));
+    }
+
+    #[test]
+    fn everything_is_unknown_before_the_first_download() {
+        let s = Symbols::default();
+        let fut = InstrumentKey::new(Exchange::Nfo, "NIFTY29DEC26FUT");
+        assert_eq!(s.check(&fut, day(30)), Err(NotTradable::Unknown));
     }
 
     #[test]
