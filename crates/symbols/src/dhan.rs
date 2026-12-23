@@ -125,7 +125,8 @@ fn instrument(r: &Row) -> Option<Option<Instrument>> {
     let (Some(lot_size), Some(paise)) = (lot(&r.SEM_LOT_UNITS), decimal(&r.SEM_TICK_SIZE)) else {
         return Some(None);
     };
-    if paise <= Decimal::ZERO {
+    // Without a security id the row cannot be ordered or joined.
+    if paise <= Decimal::ZERO || id.is_empty() {
         return Some(None);
     }
     Some(Some(Instrument {
@@ -180,6 +181,16 @@ mod tests {
         // Too few columns, and a stray quote mid-field.
         let csv = format!("{header}\nMCX,M,1,FUTCOM,bro\"ken\n{rows}");
         assert_eq!(parse(csv.as_bytes()).unwrap().len(), sample().len());
+    }
+
+    #[test]
+    fn a_row_without_a_security_id_is_skipped() {
+        let file = include_str!("../../../testdata/symbols/dhan_scrip_master.csv");
+        let csv = file.replace("NSE,E,1594,", "NSE,E, ,");
+        assert_ne!(csv, file);
+        let rows = parse(csv.as_bytes()).unwrap();
+        assert_eq!(rows.len(), sample().len() - 1);
+        assert!(rows.iter().all(|i| i.key.symbol != "INFY"));
     }
 
     #[test]
