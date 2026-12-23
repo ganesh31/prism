@@ -8,10 +8,11 @@
 //! broker credentials come from the OS keychain.
 
 mod secrets_cmd;
+mod symbol_master;
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -23,12 +24,14 @@ use prism_oms::{
     ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperPlugin, Placed, RiskLimits,
 };
 use prism_secrets::{ExposeSecret, KeychainStore, SecretName, SecretStore, SecretString, names};
+use prism_symbols::Symbols;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
 struct AppState {
     oms: Oms,
+    symbols: Symbols,
     /// Read and changed through the settings API (P-19); async because a
     /// switch first counts the orders it would leave behind.
     #[allow(dead_code)]
@@ -130,13 +133,35 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(db = %data_dir.join(prism_store::DB_FILE).display(), "database ready");
     let limits: RiskLimits = store.load_settings()?;
 
-    // Dhan has no security ids until the symbol master (P-06): it can be
-    // active, but its orders are rejected as unknown instruments until then.
-    // It gets only its own credentials (docs/adr/0005).
-    let dhan = DhanPlugin::new(
-        dhan_config(secrets.as_ref())?,
-        Arc::new(std::collections::HashMap::new()),
-    );
+    // The symbol master: the stored copy now, a fresh one after 08:00 IST.
+    // With nothing stored yet (first run), wait for the first download, so
+    // orders and search work from the start.
+    let (symbols, mut downloaded_at) = symbol_master::load(&store)?;
+    let http = reqwest::Client::new();
+    let mut startup_failed = false;
+    if downloaded_at.is_none() {
+        match symbol_master::download(&store, &symbols, &http).await {
+            Ok(at) => downloaded_at = Some(at),
+            Err(e) => {
+                startup_failed = true;
+                tracing::warn!(
+                    error = %e,
+                    "no symbol master yet: every order is refused until a download succeeds (next try in 15 minutes)"
+                )
+            }
+        }
+    }
+    tokio::spawn(symbol_master::keep_fresh(
+        store.clone(),
+        symbols.clone(),
+        http,
+        downloaded_at,
+        symbol_master::first_wait(startup_failed),
+    ));
+
+    // Dhan takes its security ids from the symbol master and gets only its
+    // own credentials (docs/adr/0005).
+    let dhan = DhanPlugin::new(dhan_config(secrets.as_ref())?, Arc::new(symbols.clone()));
     tracing::info!(session = ?dhan.session_status(), "dhan sandbox");
     let registry = Registry::new(vec![
         Arc::new(PaperPlugin::new(Arc::new(PaperBroker::default()))),
@@ -146,7 +171,7 @@ async fn main() -> anyhow::Result<()> {
         .get(prism_oms::PAPER_ID)
         .and_then(|p| p.execution())
         .expect("paper always has an execution broker");
-    let oms = Oms::new(paper, limits);
+    let oms = Oms::new(paper, limits).with_tradability(Arc::new(symbols.clone()));
     // A saved broker that is only logged out runs as paper mode; the saved
     // row keeps your choice until you change it.
     let saved: BrokerSettings = store.load_settings()?;
@@ -162,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = Arc::new(AppState {
         oms,
+        symbols,
         active: tokio::sync::Mutex::new(active),
         api_key,
     });
@@ -171,6 +197,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/placeorder", post(place_order))
         .route("/api/v1/orderbook", get(order_book))
         .route("/api/v1/positionbook", get(position_book))
+        .route("/api/v1/search", get(search))
         .route("/api/v1/killswitch", post(kill_switch))
         .with_state(state);
 
@@ -219,6 +246,11 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
         OmsError::NotActive { .. } => (StatusCode::CONFLICT, "broker_not_active"),
         OmsError::NotFound(_) => (StatusCode::NOT_FOUND, "order_not_found"),
         OmsError::NotOpen(_) => (StatusCode::CONFLICT, "order_not_open"),
+        OmsError::NotTradable {
+            reason: NotTradable::Unknown,
+            ..
+        } => (StatusCode::BAD_REQUEST, "unknown_symbol"),
+        OmsError::NotTradable { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "not_tradable"),
         OmsError::Broker(B::Unauthorized) => (StatusCode::BAD_GATEWAY, "broker_expired"),
         OmsError::Broker(B::UnknownInstrument(_)) => (StatusCode::BAD_REQUEST, "unknown_symbol"),
         OmsError::Broker(B::Rejected(_)) => (StatusCode::BAD_GATEWAY, "broker_rejected"),
@@ -330,6 +362,94 @@ async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl Int
     }
 }
 
+/// `GET /api/v1/search?query=…&exchange=…&limit=…`.
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    query: String,
+    exchange: Option<String>,
+    limit: Option<usize>,
+}
+
+const SEARCH_LIMIT: usize = 20;
+const SEARCH_LIMIT_MAX: usize = 100;
+
+/// One search result, in OpenAlgo's field names where it has them.
+fn search_row(i: &Instrument) -> serde_json::Value {
+    let instrumenttype = match (i.kind, i.option_type) {
+        (InstrumentKind::Equity, _) => "EQ",
+        (InstrumentKind::Index, _) => "INDEX",
+        (InstrumentKind::Future, _) => "FUT",
+        (InstrumentKind::Option, Some(o)) => o.code(),
+        (InstrumentKind::Option, None) => "OPT",
+    };
+    json!({
+        "symbol": i.key.symbol,
+        "exchange": i.key.exchange,
+        "name": i.name,
+        "token": i.exchange_token,
+        "isin": i.isin,
+        "instrumenttype": instrumenttype,
+        // OpenAlgo writes expiry as 29-DEC-26.
+        "expiry": i.expiry.map(|d| d.format("%d-%b-%y").to_string().to_uppercase()),
+        "strike": i.strike,
+        "lotsize": i.lot_size,
+        "tick_size": i.tick_size,
+        "availability": i.availability(),
+    })
+}
+
+async fn search(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    q: Result<Query<SearchQuery>, QueryRejection>,
+) -> impl IntoResponse {
+    if !authorized(&st, &headers, None) {
+        return unauthorized();
+    }
+    let q = match q {
+        Ok(Query(q)) => q,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request", e.body_text()),
+    };
+    if q.query.trim().is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "query is required",
+        );
+    }
+    let exchange = match q
+        .exchange
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        None => None,
+        Some(e) => match serde_json::from_value::<Exchange>(json!(e.to_uppercase())) {
+            Ok(x) => Some(x),
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("unknown exchange {e:?}"),
+                );
+            }
+        },
+    };
+    let limit = q.limit.unwrap_or(SEARCH_LIMIT).clamp(1, SEARCH_LIMIT_MAX);
+    let master = st.symbols.current();
+    let today = ist_date(chrono::Utc::now());
+    let rows: Vec<_> = master
+        .search(&q.query, exchange, limit, today)
+        .into_iter()
+        .map(search_row)
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "success", "data": rows })),
+    )
+}
+
 #[derive(Deserialize)]
 struct KillBody {
     halt: bool,
@@ -399,6 +519,7 @@ mod tests {
         ));
         AppState {
             oms,
+            symbols: Symbols::default(),
             active,
             api_key: SecretString::from(key),
         }
@@ -431,9 +552,52 @@ mod tests {
             code(OmsError::Broker(B::Rejected("x".into()))).1,
             "broker_rejected"
         );
+        let refused = |reason| OmsError::NotTradable {
+            instrument: InstrumentKey::new(Exchange::NseIndex, "NIFTY"),
+            reason,
+        };
+        assert_eq!(
+            code(refused(NotTradable::Unknown)),
+            (StatusCode::BAD_REQUEST, "unknown_symbol".into())
+        );
+        assert_eq!(
+            code(refused(NotTradable::DataOnly)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "not_tradable".into())
+        );
+        let expired = NotTradable::Expired(chrono::NaiveDate::from_ymd_opt(2026, 12, 29).unwrap());
+        assert_eq!(code(refused(expired)).1, "not_tradable");
         let (status, Json(body)) = unauthorized();
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body["code"], "invalid_api_key");
+    }
+
+    #[test]
+    fn search_rows_use_openalgo_names() {
+        use rust_decimal_macros::dec;
+        let ce = Instrument {
+            key: InstrumentKey::new(Exchange::Nfo, "NIFTY29DEC2624000CE"),
+            name: "NIFTY".into(),
+            exchange_token: "71501".into(),
+            isin: None,
+            kind: InstrumentKind::Option,
+            expiry: chrono::NaiveDate::from_ymd_opt(2026, 12, 29),
+            strike: Some(dec!(24000)),
+            option_type: Some(OptionType::Call),
+            lot_size: 65,
+            tick_size: dec!(0.05),
+            nuvama_token: Some("71501_NFO".into()),
+            dhan_security_id: Some("71501".into()),
+        };
+        let row = search_row(&ce);
+        assert_eq!(row["symbol"], "NIFTY29DEC2624000CE");
+        assert_eq!(row["exchange"], "NFO");
+        assert_eq!(row["instrumenttype"], "CE");
+        assert_eq!(row["expiry"], "29-DEC-26");
+        assert_eq!(row["strike"], "24000");
+        assert_eq!(row["lotsize"], 65);
+        assert_eq!(row["tick_size"], "0.05");
+        assert_eq!(row["availability"], "both");
+        assert!(row.get("dhan_security_id").is_none());
     }
 
     #[test]

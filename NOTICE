@@ -10,12 +10,17 @@ This project adapts broker field mappings and API conventions from:
 
   Used in: crates/broker-dhan (prism-broker-dhan, from broker/dhan and
   broker/dhan_sandbox), the /api/v1 request shapes in crates/engine
-  (prism-engine), and calendar/nse.toml with crates/calendar
-  (prism-calendar: the 2026 holidays, the Muhurat session and the F&O
-  close dates from database/market_calendar_db.py).
+  (prism-engine), crates/symbols (prism-symbols: the Nuvama and Dhan
+  contract-file rules from broker/nuvama/database/master_contract_db.py,
+  broker/nuvama/mapping/exchange.py and
+  broker/dhan/database/master_contract_db.py, and the 08:00 IST refresh
+  cutoff from utils/auth_utils.py), and calendar/nse.toml with
+  crates/calendar (prism-calendar: the 2026 holidays, the Muhurat session
+  and the F&O close dates from database/market_calendar_db.py).
   Reference commits: 166c16a (order, segment and product mappings) and
   701f303 (modify-order payload, from
-  broker/dhan_sandbox/mapping/transform_data.py; the market calendar).
+  broker/dhan_sandbox/mapping/transform_data.py; the symbol master; the
+  market calendar).
 
 Third-party libraries keep their own licenses, including GPUI and GPUI Kit
 (Apache-2.0).

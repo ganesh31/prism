@@ -3,7 +3,7 @@
 //! Money and prices are `rust_decimal::Decimal`, never floats, so P&L and
 //! tax figures add up to the paisa.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -24,6 +24,9 @@ pub enum Exchange {
     /// BSE currency derivatives
     Bcd,
     Mcx,
+    /// NSE indices (NIFTY, BANKNIFTY): chartable, never tradable.
+    #[serde(rename = "NSE_INDEX")]
+    NseIndex,
 }
 
 impl fmt::Display for Exchange {
@@ -36,9 +39,20 @@ impl fmt::Display for Exchange {
             Exchange::Cds => "CDS",
             Exchange::Bcd => "BCD",
             Exchange::Mcx => "MCX",
+            Exchange::NseIndex => "NSE_INDEX",
         };
         f.write_str(s)
     }
+}
+
+/// India Standard Time, UTC+05:30 all year (no daylight saving).
+pub fn ist() -> FixedOffset {
+    FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("+05:30 is a valid offset")
+}
+
+/// The IST calendar date at `now`: the day market logic runs on.
+pub fn ist_date(now: DateTime<Utc>) -> NaiveDate {
+    now.with_timezone(&ist()).date_naive()
 }
 
 /// An instrument as the platform names it, e.g. `NSE:INFY`.
@@ -60,6 +74,115 @@ impl InstrumentKey {
 impl fmt::Display for InstrumentKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.exchange, self.symbol)
+    }
+}
+
+/// What kind of instrument a symbol-master row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstrumentKind {
+    Index,
+    Equity,
+    Future,
+    Option,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OptionType {
+    #[serde(rename = "CE")]
+    Call,
+    #[serde(rename = "PE")]
+    Put,
+}
+
+impl OptionType {
+    pub fn code(self) -> &'static str {
+        match self {
+            OptionType::Call => "CE",
+            OptionType::Put => "PE",
+        }
+    }
+}
+
+/// Which brokers list an instrument (docs/SPEC.md, Symbol master).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    /// Both: chartable and tradable.
+    Both,
+    /// Chart only: no order broker lists it, or it is an index.
+    DataOnly,
+    /// Tradable, but the data source does not list it.
+    OrdersOnly,
+}
+
+/// One row of the symbol master: an instrument in OpenAlgo's symbol format,
+/// with its id at each broker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Instrument {
+    pub key: InstrumentKey,
+    /// Company or index name, for search and display.
+    pub name: String,
+    /// The exchange's token: the join key between the two brokers' files.
+    pub exchange_token: String,
+    pub isin: Option<String>,
+    pub kind: InstrumentKind,
+    pub expiry: Option<NaiveDate>,
+    pub strike: Option<Decimal>,
+    pub option_type: Option<OptionType>,
+    pub lot_size: u32,
+    pub tick_size: Decimal,
+    /// Nuvama's token, e.g. `1594_NSE` (or `-29` for Nifty 50).
+    pub nuvama_token: Option<String>,
+    /// Dhan's security id, e.g. `1594`.
+    pub dhan_security_id: Option<String>,
+}
+
+/// Why an order for an instrument is refused before it reaches a broker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotTradable {
+    /// Not in the symbol master.
+    Unknown,
+    /// No order broker lists it, or it is an index.
+    DataOnly,
+    /// Its expiry date is before today (IST).
+    Expired(NaiveDate),
+}
+
+impl fmt::Display for NotTradable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotTradable::Unknown => f.write_str("is not in the symbol master"),
+            NotTradable::DataOnly => f.write_str("can be charted but not traded"),
+            NotTradable::Expired(d) => write!(f, "expired on {d}"),
+        }
+    }
+}
+
+impl Instrument {
+    pub fn availability(&self) -> Availability {
+        match (&self.nuvama_token, &self.dhan_security_id) {
+            _ if self.kind == InstrumentKind::Index => Availability::DataOnly,
+            (Some(_), Some(_)) => Availability::Both,
+            (None, Some(_)) => Availability::OrdersOnly,
+            _ => Availability::DataOnly,
+        }
+    }
+
+    /// Past its expiry on `today` (IST). A contract trades on its expiry day.
+    pub fn is_expired(&self, today: NaiveDate) -> bool {
+        self.expiry.is_some_and(|e| e < today)
+    }
+
+    /// Whether an order for it may be placed on `today` (IST).
+    pub fn tradable(&self, today: NaiveDate) -> Result<(), NotTradable> {
+        if self.availability() == Availability::DataOnly {
+            return Err(NotTradable::DataOnly);
+        }
+        match self.expiry {
+            Some(e) if e < today => Err(NotTradable::Expired(e)),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -328,6 +451,66 @@ mod tests {
             validity: Validity::Day,
             strategy: None,
         }
+    }
+
+    fn future(expiry: NaiveDate) -> Instrument {
+        Instrument {
+            key: InstrumentKey::new(Exchange::Nfo, "NIFTY29DEC26FUT"),
+            name: "NIFTY".into(),
+            exchange_token: "58875".into(),
+            isin: None,
+            kind: InstrumentKind::Future,
+            expiry: Some(expiry),
+            strike: None,
+            option_type: None,
+            lot_size: 65,
+            tick_size: dec!(0.1),
+            nuvama_token: Some("58875_NFO".into()),
+            dhan_security_id: Some("58875".into()),
+        }
+    }
+
+    #[test]
+    fn a_contract_trades_until_its_expiry_day() {
+        let expiry = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let fut = future(expiry);
+        assert_eq!(fut.tradable(expiry), Ok(()));
+        let next = expiry.succ_opt().unwrap();
+        assert_eq!(fut.tradable(next), Err(NotTradable::Expired(expiry)));
+        assert!(fut.is_expired(next));
+    }
+
+    #[test]
+    fn data_only_and_indices_cannot_be_traded() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let mut row = future(NaiveDate::from_ymd_opt(2026, 12, 29).unwrap());
+        row.dhan_security_id = None;
+        assert_eq!(row.availability(), Availability::DataOnly);
+        assert_eq!(row.tradable(today), Err(NotTradable::DataOnly));
+        row.dhan_security_id = Some("1".into());
+        row.nuvama_token = None;
+        assert_eq!(row.availability(), Availability::OrdersOnly);
+        assert_eq!(row.tradable(today), Ok(()));
+        row.kind = InstrumentKind::Index;
+        assert_eq!(row.availability(), Availability::DataOnly);
+    }
+
+    #[test]
+    fn ist_date_turns_at_ist_midnight() {
+        // 18:29 UTC is 23:59 IST; 18:30 UTC is the next IST day.
+        let before = DateTime::parse_from_rfc3339("2026-12-20T18:29:00Z").unwrap();
+        let after = DateTime::parse_from_rfc3339("2026-12-20T18:30:00Z").unwrap();
+        assert_eq!(ist_date(before.into()).to_string(), "2026-12-20");
+        assert_eq!(ist_date(after.into()).to_string(), "2026-12-21");
+    }
+
+    #[test]
+    fn nse_index_is_spelled_as_openalgo_does() {
+        assert_eq!(
+            serde_json::to_string(&Exchange::NseIndex).unwrap(),
+            "\"NSE_INDEX\""
+        );
+        assert_eq!(Exchange::NseIndex.to_string(), "NSE_INDEX");
     }
 
     #[test]
