@@ -120,15 +120,18 @@ fn error_text(body: &Value) -> Option<String> {
     if let Some(m) = body.pointer("/error/errMsg").and_then(Value::as_str) {
         return Some(m.to_owned());
     }
-    let failed = body.get("success").and_then(Value::as_bool) == Some(false);
     match body.get("msg").and_then(Value::as_str) {
-        Some(m) if failed => Some(m.to_owned()),
+        Some(m) if says_unsuccessful(body) => Some(m.to_owned()),
         _ => None,
     }
 }
 
+fn says_unsuccessful(body: &Value) -> bool {
+    body.get("success").and_then(Value::as_bool) == Some(false)
+}
+
 fn has_error(body: &Value) -> bool {
-    body.get("error").is_some_and(|e| !e.is_null())
+    says_unsuccessful(body) || body.get("error").is_some_and(|e| !e.is_null())
 }
 
 fn non_blank(v: Option<&Value>) -> Option<String> {
@@ -206,11 +209,13 @@ pub fn read_logindata(
 }
 
 /// Replaces every occurrence of a secret in `text` with `[redacted]`, so a
-/// message from Nuvama or the HTTP client can be logged.
+/// message from Nuvama or the HTTP client can be logged. The longest go
+/// first, so a secret that holds a shorter one is replaced whole.
 pub fn scrub(text: &str, secrets: &[&str]) -> String {
+    let mut secrets: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     secrets
         .iter()
-        .filter(|s| s.len() >= 4)
         .fold(text.to_owned(), |t, s| t.replace(s, "[redacted]"))
 }
 
@@ -417,6 +422,26 @@ mod tests {
     }
 
     #[test]
+    fn success_false_is_a_refusal() {
+        let refused = Answer {
+            status: 200,
+            app_id_key: None,
+            body: json!({"success": false, "msg": "Invalid API key or secret"}),
+        };
+        let e = read_vendor(&refused).err().unwrap();
+        assert!(matches!(e, LoginError::BadCredentials { .. }), "{e:?}");
+        assert!(e.detail().contains("Invalid API key or secret"));
+
+        let vendor = read_vendor(&fixture("loginvendor")).unwrap();
+        let mut login = fixture("logindata");
+        login.body["success"] = json!(false);
+        assert!(matches!(
+            read_logindata(&login, &vendor, utc("2026-12-21T03:15:00Z")),
+            Err(LoginError::NotCompleted { .. })
+        ));
+    }
+
+    #[test]
     fn a_used_request_id_is_an_expired_link() {
         let vendor = read_vendor(&fixture("loginvendor")).unwrap();
         let e = read_logindata(
@@ -452,6 +477,11 @@ mod tests {
         assert_eq!(
             out,
             "bad key [redacted] with secret [redacted] and id [redacted]"
+        );
+        assert_eq!(scrub("pin a1b", &["a1b"]), "pin [redacted]");
+        assert_eq!(
+            scrub("key KEY-1234", &["KEY", "KEY-1234"]),
+            "key [redacted]"
         );
         let e = scrubbed(
             LoginError::NotCompleted {

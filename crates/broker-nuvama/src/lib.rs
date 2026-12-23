@@ -13,7 +13,7 @@ mod plugin;
 mod session;
 
 pub use login::{Answer, Credentials, LoginError, RequestId};
-pub use plugin::{NuvamaPlugin, read_response};
+pub use plugin::{NuvamaPlugin, SessionId, read_response};
 pub use session::{NuvamaSession, expiry_time};
 
 /// The plugin id, also the callback path segment (`/nuvama/callback`).

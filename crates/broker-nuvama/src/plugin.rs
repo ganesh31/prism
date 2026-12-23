@@ -6,19 +6,28 @@ use crate::api::{self, Headers};
 use crate::login::{self, Credentials, LoginError, Recorder, RequestId};
 use crate::session::NuvamaSession;
 use chrono::{DateTime, Utc};
-use prism_broker::{
-    BrokerError, BrokerPlugin, BrokerResult, Capabilities, SessionFlag, SessionStatus,
-};
+use prism_broker::{BrokerError, BrokerPlugin, BrokerResult, Capabilities, SessionStatus};
 use reqwest::header::HeaderMap;
 use secrecy::ExposeSecret;
 use serde_json::Value;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// The session in use. One lock holds all of it, so a 401 and a new login
+/// cannot mix.
+struct Current {
+    session: Option<NuvamaSession>,
+    /// Set by a 401, until the next login.
+    expired: bool,
+    id: SessionId,
+}
+
+/// Which login a call was sent with, so a late 401 ends only that session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionId(u64);
 
 pub struct NuvamaPlugin {
     creds: Option<Credentials>,
-    session: RwLock<Option<NuvamaSession>>,
-    /// `Expired` after a 401, until the next login.
-    flag: SessionFlag,
+    current: RwLock<Current>,
     /// Nuvama's own HTTP client: no state shared with another broker
     /// (docs/adr/0005).
     http: reqwest::Client,
@@ -32,8 +41,11 @@ impl NuvamaPlugin {
         let session = stored.and_then(NuvamaSession::from_json);
         Self {
             creds,
-            session: RwLock::new(session),
-            flag: SessionFlag::new(SessionStatus::LoggedIn),
+            current: RwLock::new(Current {
+                session,
+                expired: false,
+                id: SessionId(0),
+            }),
             http: reqwest::Client::new(),
         }
     }
@@ -45,8 +57,7 @@ impl NuvamaPlugin {
         if self.creds.is_none() {
             return SessionStatus::NotSetUp;
         }
-        let current = self.read().as_ref().is_some_and(|s| s.is_current(now));
-        if current && self.flag.get() == SessionStatus::LoggedIn {
+        if self.read().usable(now).is_some() {
             SessionStatus::LoggedIn
         } else {
             SessionStatus::Expired
@@ -79,58 +90,85 @@ impl NuvamaPlugin {
 
     /// Starts using a new session.
     pub fn install(&self, session: NuvamaSession) {
-        *self.session.write().unwrap_or_else(PoisonError::into_inner) = Some(session);
-        self.flag.set(SessionStatus::LoggedIn);
+        let mut current = self.write();
+        *current = Current {
+            session: Some(session),
+            expired: false,
+            id: SessionId(current.id.0 + 1),
+        };
     }
 
     /// The headers an authenticated call sends, or `Unauthorized` without a
-    /// current session.
-    pub fn auth_headers(&self, now: DateTime<Utc>) -> BrokerResult<HeaderMap> {
-        if self.status_at(now) != SessionStatus::LoggedIn {
-            return Err(BrokerError::Unauthorized);
-        }
-        let (Some(creds), Some(s)) = (&self.creds, self.read().clone()) else {
+    /// current session. The id goes to [`NuvamaPlugin::read_response`] with
+    /// the answer.
+    pub fn auth_headers(&self, now: DateTime<Utc>) -> BrokerResult<(SessionId, HeaderMap)> {
+        let current = self.read();
+        let (Some(creds), Some(s)) = (&self.creds, current.usable(now)) else {
             return Err(BrokerError::Unauthorized);
         };
-        Headers {
+        let headers = Headers {
             authorization: Some(&s.auth),
             source: Some(creds.api_key.expose_secret()),
             source_token: Some(&s.source_token),
             app_id_key: Some(&s.app_id_key),
         }
         .build()
-        .map_err(|_| BrokerError::Decode("a stored session value is not a valid header".into()))
+        .map_err(|_| BrokerError::Decode("a stored session value is not a valid header".into()))?;
+        Ok((current.id, headers))
     }
 
     /// The account id for `{userid}` path segments.
     pub fn account_id(&self) -> Option<String> {
-        self.read().as_ref().map(|s| s.account_id.clone())
+        self.read().session.as_ref().map(|s| s.account_id.clone())
     }
 
-    /// Reads the answer to an authenticated call. A 401 marks Nuvama
-    /// Expired until you log in again.
-    pub fn read_response(&self, status: u16, body: Value) -> BrokerResult<Value> {
+    /// Reads the answer to a call sent with session `sent_with`. A 401 marks
+    /// Nuvama Expired until you log in again, unless you already have: a
+    /// late answer to an older session says nothing about the new one.
+    pub fn read_response(
+        &self,
+        sent_with: SessionId,
+        status: u16,
+        body: Value,
+    ) -> BrokerResult<Value> {
         if status == 401 {
-            self.flag.set(SessionStatus::Expired);
-            tracing::warn!("Nuvama answered 401: the session has expired, log in again");
+            let mut current = self.write();
+            if current.id == sent_with {
+                current.expired = true;
+                tracing::warn!("Nuvama answered 401: the session has expired, log in again");
+            }
         }
         read_response(status, body)
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Option<NuvamaSession>> {
-        self.session.read().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> RwLockReadGuard<'_, Current> {
+        self.current.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Current> {
+        self.current.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Current {
+    /// The session, if it can still be used at `now`.
+    fn usable(&self, now: DateTime<Utc>) -> Option<&NuvamaSession> {
+        self.session
+            .as_ref()
+            .filter(|s| !self.expired && s.is_current(now))
     }
 }
 
 /// How a Nuvama answer is read. Nuvama refuses with HTTP 222 and an `error`
 /// object, so a 2xx is not enough on its own. A server error is a
-/// `Network` error: the request may still have taken effect.
+/// `Network` error: the request may still have taken effect. An answer
+/// without an `errMsg` is not quoted: it may hold account data.
 pub fn read_response(status: u16, body: Value) -> BrokerResult<Value> {
     let error = || {
         body.pointer("/error/errMsg")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .unwrap_or_else(|| body.to_string())
+            .unwrap_or_else(|| "no error text in the answer".into())
     };
     match status {
         401 => Err(BrokerError::Unauthorized),
@@ -217,9 +255,10 @@ mod tests {
         assert_eq!(p.status_at(now), SessionStatus::Expired);
         p.install(session("2026-12-21T03:15:00Z"));
         assert_eq!(p.status_at(now), SessionStatus::LoggedIn);
-        assert!(p.read_response(200, json!({"data": {}})).is_ok());
+        let (id, _) = p.auth_headers(now).unwrap();
+        assert!(p.read_response(id, 200, json!({"data": {}})).is_ok());
 
-        let err = p.read_response(401, json!({"error": {"errMsg": "Session expired"}}));
+        let err = p.read_response(id, 401, json!({"error": {"errMsg": "Session expired"}}));
         assert!(matches!(err, Err(BrokerError::Unauthorized)));
         assert_eq!(p.status_at(now), SessionStatus::Expired);
         assert!(matches!(
@@ -229,6 +268,27 @@ mod tests {
 
         p.install(session("2026-12-21T03:20:00Z"));
         assert_eq!(p.status_at(now), SessionStatus::LoggedIn);
+    }
+
+    #[test]
+    fn a_late_401_leaves_the_new_session_alone() {
+        let p = NuvamaPlugin::new(Some(creds()), None);
+        let now = utc("2026-12-21T04:00:00Z");
+        p.install(session("2026-12-21T03:15:00Z"));
+        let (old, _) = p.auth_headers(now).unwrap();
+        p.install(session("2026-12-21T03:20:00Z"));
+
+        let err = p.read_response(old, 401, Value::Null);
+        assert!(matches!(err, Err(BrokerError::Unauthorized)));
+        assert_eq!(p.status_at(now), SessionStatus::LoggedIn);
+    }
+
+    #[test]
+    fn an_answer_without_error_text_is_not_quoted() {
+        for status in [222, 400, 503] {
+            let e = read_response(status, json!({"data": {"auth": "TOK-0001"}})).unwrap_err();
+            assert!(!format!("{e} {e:?}").contains("TOK-0001"), "{e:?}");
+        }
     }
 
     #[test]
@@ -255,7 +315,7 @@ mod tests {
     fn auth_headers_carry_the_session_and_hide_it() {
         let p = NuvamaPlugin::new(Some(creds()), None);
         p.install(session("2026-12-21T03:15:00Z"));
-        let h = p.auth_headers(utc("2026-12-21T04:00:00Z")).unwrap();
+        let (_, h) = p.auth_headers(utc("2026-12-21T04:00:00Z")).unwrap();
         assert_eq!(h["authorization"], "auth-value");
         assert_eq!(h["source"], "the-api-key");
         assert_eq!(h["sourcetoken"], "source-token-value");
