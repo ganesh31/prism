@@ -92,9 +92,12 @@ impl PendingLogins {
         publish: impl FnOnce() -> Result<T, E>,
     ) -> Result<Result<T, E>, CallbackRefused> {
         let mut inner = self.lock();
-        if current(&mut inner, broker, now)? != attempt {
-            return Err(CallbackRefused::Replaced);
-        }
+        // Compared before the age check, which removes a stale entry: a
+        // newer login must survive even if it started after `now` was read.
+        match inner.by_broker.get(broker) {
+            Some(p) if p.attempt != attempt => return Err(CallbackRefused::Replaced),
+            _ => current(&mut inner, broker, now)?,
+        };
         let published = publish();
         if published.is_ok() {
             inner.by_broker.remove(broker);
@@ -161,6 +164,19 @@ mod tests {
         assert_eq!(refused, Err(CallbackRefused::Replaced));
         assert!(!ran);
         assert_eq!(take(&p, "nuvama", now), Ok(()));
+    }
+
+    #[test]
+    fn a_login_started_after_the_commit_time_was_read_survives() {
+        let p = PendingLogins::default();
+        let read = at("2026-12-21T03:16:00Z");
+        p.start("nuvama", at("2026-12-21T03:15:00Z"));
+        let first = p.check("nuvama", read).unwrap();
+        let newer = at("2026-12-21T03:16:01Z");
+        p.start("nuvama", newer);
+        let refused = p.commit("nuvama", first, read, || Ok::<_, ()>(()));
+        assert_eq!(refused, Err(CallbackRefused::Replaced));
+        assert_eq!(take(&p, "nuvama", newer), Ok(()));
     }
 
     #[test]
