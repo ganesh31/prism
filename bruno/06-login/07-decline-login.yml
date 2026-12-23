@@ -1,0 +1,36 @@
+info:
+  name: Declining ends the login
+  type: http
+  seq: 7
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/login/nuvama/confirm"
+  body:
+    type: json
+    data: |-
+      {
+        "login_id": {{loginId}},
+        "account_id": "not-a-real-account",
+        "accept": false
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.login
+      operator: eq
+      value: "declined"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

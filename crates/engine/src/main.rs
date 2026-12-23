@@ -44,7 +44,7 @@ struct AppState {
     /// The data source in the MVP; logged in through `/nuvama/callback`.
     nuvama: Arc<NuvamaPlugin>,
     /// One-time pending logins, in memory only (docs/adr/0005).
-    pending: PendingLogins,
+    pending: PendingLogins<prism_broker_nuvama::NuvamaSession>,
     /// Set by `--record-dir`: login answers are written there, redacted.
     record_dir: Option<std::path::PathBuf>,
 }
@@ -159,7 +159,14 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     if let Some(Command::Login { broker }) = &args.command {
-        return login::run(secrets.as_ref(), args.port, *broker, &mut std::io::stdout()).await;
+        return login::run(
+            secrets.as_ref(),
+            args.port,
+            *broker,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout(),
+        )
+        .await;
     }
     // Bind before touching the API key: only one engine can hold the port,
     // so a second engine started alongside exits here instead of writing a
@@ -262,7 +269,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/positionbook", get(position_book))
         .route("/api/v1/search", get(search))
         .route("/api/v1/killswitch", post(kill_switch))
-        .route("/api/v1/login/{broker}", post(login::start))
+        .route(
+            "/api/v1/login/{broker}",
+            post(login::start).get(login::progress),
+        )
+        .route("/api/v1/login/{broker}/confirm", post(login::confirm))
         .route("/nuvama/callback", get(login::nuvama_callback))
         .with_state(state);
 
