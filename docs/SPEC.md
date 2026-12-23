@@ -186,7 +186,7 @@ Every tick, live or replayed, flows through one feed bus, so the chart, the pape
 
 **Market calendar**
 
-- `calendar/nse.toml` lists each year's trading holidays and special sessions (Muhurat, Saturday budget sessions) with their session times and source links, plus dated normal session times. The first data is ported from OpenAlgo's seeded 2026 holidays (credit in NOTICE) and checked against NSE's circulars; it is reviewed each release, and each new year is added from NSE's circular when it is published (usually mid-December).
+- `calendar/nse.toml` lists each year's trading holidays and special sessions (Muhurat, weekend budget sessions) with their session times and source links, plus dated normal session times. The first data is ported from OpenAlgo's seeded 2026 holidays (credit in NOTICE) and checked against NSE's circulars; it is reviewed each release, and each new year is added from NSE's circular when it is published (usually mid-December).
 - It answers, for a segment, whether an IST date is a trading day and what its session times are. Segments: cash (NSE equity and the `NSE_INDEX` indices) runs 09:15 to 15:30 IST; F&O (`NFO`) runs 09:15 to 15:45 IST since 7 December 2026 (15:40 from 3 August 2026, 15:30 before). The stall check, candle alignment, the replay session list and "is the market open" all ask it.
 - A date in a year the file does not cover is unknown, never guessed. Callers that must go on assume a normal weekday with the latest session times and log that the year's holidays are not known.
 - An index future or option stops at 15:30 on its own expiry day (OpenAlgo applies this per contract); the calendar does not model it, so the last few F&O candles of an index expiry day may be empty.

@@ -114,6 +114,13 @@ source = "https://nsearchives.nseindia.com/content/circulars/FAOP71777.pdf"
 
 # Sessions on days that are otherwise closed, or at other times.
 [[special]]
+date = 2026-02-01
+name = "Union Budget 2026"
+cash = ["09:15", "15:30"]
+fno = ["09:15", "15:30"]
+source = "https://nsearchives.nseindia.com/content/circulars/CMTR72349.pdf and https://nsearchives.nseindia.com/content/circulars/FAOP72352.pdf"
+
+[[special]]
 date = 2026-11-08
 name = "Diwali Laxmi Pujan (Muhurat Trading)"
 cash = ["14:20", "15:30"]

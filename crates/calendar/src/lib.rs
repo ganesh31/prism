@@ -4,7 +4,7 @@
 //! Answers whether an IST date is a trading day for a segment and, if so,
 //! its session open and close. The data is `calendar/nse.toml`, built into
 //! the binary: dated normal session times, weekday holidays, and special
-//! sessions (Muhurat). The idea of a holiday table with special sessions
+//! sessions (Muhurat, Budget day). The idea of a holiday table with special sessions
 //! follows OpenAlgo's database/market_calendar_db.py (AGPL-3.0, commit
 //! 701f303), whose 2026 data the file is seeded from.
 //!
@@ -51,7 +51,7 @@ impl Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Day {
     /// A trading day with this session. `special` names a special session
-    /// (Muhurat), `None` on a normal day.
+    /// (Muhurat, Budget day), `None` on a normal day.
     Open {
         session: Session,
         special: Option<String>,
@@ -179,10 +179,24 @@ impl Calendar {
             special: HashMap::new(),
         };
         for r in &f.regular {
-            cal.regular.insert(date(&r.from)?, times(&r.cash, &r.fno)?);
+            let from = date(&r.from)?;
+            if cal.regular.insert(from, times(&r.cash, &r.fno)?).is_some() {
+                return Err(CalendarError::Parse(format!(
+                    "regular times from {from} are listed twice"
+                )));
+            }
         }
-        if cal.regular.is_empty() {
+        let Some(first) = cal.regular.keys().next() else {
             return Err(CalendarError::Parse("no regular session times".into()));
+        };
+        // Every weekday of a covered year needs times in force, never a
+        // later entry's.
+        if let Some(year) = cal.years.first()
+            && NaiveDate::from_ymd_opt(*year, 1, 1).is_none_or(|start| *first > start)
+        {
+            return Err(CalendarError::Parse(format!(
+                "regular times start on {first}, after {year} begins"
+            )));
         }
         for h in &f.holiday {
             let d = date(&h.date)?;
@@ -205,8 +219,15 @@ impl Calendar {
                     "{d} is both a holiday and a special session"
                 )));
             }
-            cal.special
-                .insert(d, (s.name.clone(), times(&s.cash, &s.fno)?));
+            if cal
+                .special
+                .insert(d, (s.name.clone(), times(&s.cash, &s.fno)?))
+                .is_some()
+            {
+                return Err(CalendarError::Parse(format!(
+                    "special session {d} is listed twice"
+                )));
+            }
         }
         for d in cal.holidays.keys().chain(cal.special.keys()) {
             if !cal.years.contains(&d.year()) {
@@ -223,14 +244,16 @@ impl Calendar {
         self.years.iter().copied()
     }
 
-    /// The normal session times in force on `date`.
+    /// The normal session times in force on `date`, or the latest known
+    /// ones when its year is not covered.
     fn regular_on(&self, date: NaiveDate) -> Times {
-        self.regular
-            .range(..=date)
-            .next_back()
-            .or_else(|| self.regular.iter().next())
-            .map(|(_, t)| *t)
-            .expect("parse refuses a file with no regular times")
+        let last = if self.years.contains(&date.year()) {
+            self.regular.range(..=date).next_back()
+        } else {
+            self.regular.last_key_value()
+        };
+        last.map(|(_, t)| *t)
+            .expect("parse refuses a file without times for its years")
     }
 
     /// What `date` (IST) is for `segment`.
@@ -358,6 +381,17 @@ mod tests {
     }
 
     #[test]
+    fn budget_day_trades_on_a_sunday() {
+        let cal = Calendar::nse();
+        for seg in [Segment::Cash, Segment::Fno] {
+            let day = cal.day(d(2026, 2, 1), seg);
+            assert!(matches!(&day, Day::Open { special: Some(n), .. } if n.contains("Budget")));
+            let s = open(day);
+            assert_eq!((s.open, s.close), (hm(9, 15), hm(15, 30)));
+        }
+    }
+
+    #[test]
     fn a_normal_weekday_and_a_weekend() {
         let cal = Calendar::nse();
         // Monday 21 December 2026.
@@ -399,6 +433,10 @@ mod tests {
         assert_eq!(cal.day(d(2025, 12, 31), Segment::Fno), Day::Unknown);
         // Callers that must go on get a normal weekday, flagged as assumed.
         let (day, assumed) = cal.day_or_regular(d(2027, 1, 4), Segment::Fno);
+        assert!(assumed);
+        assert_eq!(open(day).close, hm(15, 45));
+        // The latest times, for a year before the file's first entry too.
+        let (day, assumed) = cal.day_or_regular(d(2025, 12, 31), Segment::Fno);
         assert!(assumed);
         assert_eq!(open(day).close, hm(15, 45));
         let (day, assumed) = cal.day_or_regular(d(2027, 1, 2), Segment::Cash);
@@ -452,5 +490,19 @@ mod tests {
         assert!(Calendar::parse(&other_year).is_err());
         let backwards = base.replace("\"15:30\"", "\"09:00\"");
         assert!(Calendar::parse(&backwards).is_err());
+        let refused = |text: &str, why: &str| {
+            let e = Calendar::parse(text).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        };
+        // 5 January would otherwise take March's times.
+        refused(
+            &base.replace("2026-01-01", "2026-03-01"),
+            "after 2026 begins",
+        );
+        let regular = base.split_once('\n').unwrap().1;
+        refused(&format!("{base}{regular}"), "listed twice");
+        let special = "[[special]]\ndate = 2026-02-01\nname = \"Budget\"\ncash = [\"09:15\", \"15:30\"]\nfno = [\"09:15\", \"15:30\"]\nsource = \"x\"\n";
+        assert!(Calendar::parse(&format!("{base}{special}")).is_ok());
+        refused(&format!("{base}{special}{special}"), "listed twice");
     }
 }
