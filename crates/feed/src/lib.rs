@@ -379,10 +379,10 @@ mod tests {
         // Not an NSE segment: a fresh price is needed at any hour.
         let mcx = InstrumentKey::new(Exchange::Mcx, "GOLD");
         assert!(hours.in_session(&mcx, at("2026-12-26T04:30:00Z")));
-        // 2027 is not covered: normal weekdays, with the warning given.
+        // 2035 is not covered: normal weekdays, with the warning given.
         assert!(!hours.warned.load(Ordering::Relaxed));
-        assert!(fno("2027-01-04T10:14:59Z"));
-        assert!(!cash("2027-01-02T04:30:00Z"));
+        assert!(fno("2035-01-01T10:14:59Z"));
+        assert!(!cash("2035-01-06T04:30:00Z"));
         assert!(hours.warned.load(Ordering::Relaxed));
     }
 }
