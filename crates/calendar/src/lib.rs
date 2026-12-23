@@ -191,9 +191,10 @@ impl Calendar {
         };
         // Every weekday of a covered year needs times in force, never a
         // later entry's.
-        if let Some(year) = cal.years.first()
-            && NaiveDate::from_ymd_opt(*year, 1, 1).is_none_or(|start| *first > start)
-        {
+        let Some(year) = cal.years.first() else {
+            return Err(CalendarError::Parse("`years` is empty".into()));
+        };
+        if NaiveDate::from_ymd_opt(*year, 1, 1).is_none_or(|start| *first > start) {
             return Err(CalendarError::Parse(format!(
                 "regular times start on {first}, after {year} begins"
             )));
@@ -494,6 +495,7 @@ mod tests {
             let e = Calendar::parse(text).unwrap_err().to_string();
             assert!(e.contains(why), "{e}");
         };
+        refused(&base.replace("[2026]", "[]"), "`years` is empty");
         // 5 January would otherwise take March's times.
         refused(
             &base.replace("2026-01-01", "2026-03-01"),
