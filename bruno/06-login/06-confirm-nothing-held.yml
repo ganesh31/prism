@@ -1,0 +1,36 @@
+info:
+  name: Confirming before Nuvama answers is refused
+  type: http
+  seq: 6
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/login/nuvama/confirm"
+  body:
+    type: json
+    data: |-
+      {
+        "login_id": {{loginId}},
+        "account_id": "not-a-real-account",
+        "accept": true
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "409"
+    - expression: res.body.code
+      operator: eq
+      value: "login_changed"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

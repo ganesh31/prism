@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::sync::broadcast;
 
 mod pending;
-pub use pending::{CallbackRefused, PENDING_LOGIN_TTL, PendingLogins};
+pub use pending::{
+    CallbackRefused, ConfirmRefused, LoginAttempt, LoginProgress, PENDING_LOGIN_TTL, PendingLogins,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {

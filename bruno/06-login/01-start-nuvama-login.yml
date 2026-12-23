@@ -25,6 +25,12 @@ runtime:
       value: https://www.nuvamawealth.com/api-connect/login?api_key=
     - expression: res.body.expires_at
       operator: isString
+    - expression: res.body.login_id
+      operator: isNumber
+  scripts:
+    - type: after-response
+      code: |-
+        bru.setVar("loginId", res.body.login_id);
 
 settings:
   encodeUrl: true
