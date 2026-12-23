@@ -1,6 +1,6 @@
 # Prism MVP spec
 
-Dec 19, 2026 · @Yuvasri
+Dec 19, 2026 · @Ganesh
 
 ## Overview
 
