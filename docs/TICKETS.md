@@ -1,6 +1,6 @@
 # Prism MVP tickets
 
-37 tickets in six milestones, in build order; each names the spec section it implements and the tickets it waits on.
+40 tickets in six milestones, in build order; each names the spec section it implements and the tickets it waits on.
 
 ## M1 · Foundations
 
@@ -65,6 +65,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-16 | Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset | Risk limits and kill switch | P-15 | To do |
 | P-17 | Charges: dated Dhan rate file, per-fill breakdown for four segments | Charges and P&L | P-13 | To do |
 | P-18 | P&L per broker: realised, unrealised, gross, charges, net, day total; fills stored for the tax ledger | Charges and P&L | P-17 | To do |
+| P-40 | Exact prices from JSON numbers: broker prices sent as numbers become `Decimal` without passing through `f64` (for example `serde_json`'s `arbitrary_precision`, which changes numbers in every crate, so check them all) | Charges and P&L | P-08 | To do |
 
 **Build order:** P-37 first: it replaces the M1 OMS order book and slot picker (ADR-0004, ADR-0005) before the paper broker and Dhan adapter build on them.
 
@@ -84,6 +85,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | --- | --- | --- | --- | --- |
 | P-22 | App shell: fixed layout, engine connection, start the bundled engine | Desktop app and watchlists | P-19 | To do |
 | P-23 | Toolbar: broker status, mode, kill switch, one-click toggle | Desktop app and watchlists | P-22 | To do |
+| P-39 | Feed status shown: Nuvama's feed state (idle, connected, reconnecting), which nothing reads yet, reaches `/health` and the `/ws` `status` message, and the app shows "Feed reconnecting" while the feed is down | Nuvama data; Engine API | P-08, P-20, P-23 | To do |
 | P-24 | Watchlists: named tabs, 50-symbol cap, search to add, reorder | Desktop app and watchlists | P-22, P-06 | To do |
 | P-25 | Chart core: candles, axes, crosshair, pan and zoom, live updates, load more history | Chart | P-22, P-20 | To do |
 | P-26 | Timeframe picker with custom minutes | Chart | P-25, P-11 | To do |
