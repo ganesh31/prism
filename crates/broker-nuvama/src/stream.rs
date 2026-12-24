@@ -523,9 +523,13 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, duplex};
     use tokio::sync::mpsc;
 
-    // Shaped by hand from OpenAlgo's field names until real lines are
-    // recorded (testdata/nuvama/README.md).
-    const INFY: &str = r#"{"response":{"streaming_type":"quote","data":{"sym":"1594_NSE","ltp":"1,512.35","vol":"12,34,567","altt":"21 Dec 2026, 10:15:30 AM","c":"1500"}}}"#;
+    /// Real lines, with a break in the feed (testdata/nuvama/README.md).
+    const RECORDED: &str = include_str!("../../../testdata/nuvama/ticks.jsonl");
+
+    /// A recorded INFY quote.
+    fn infy() -> &'static str {
+        RECORDED.lines().next().unwrap()
+    }
 
     fn set(symbols: &[&str]) -> BTreeSet<String> {
         symbols.iter().map(|s| s.to_string()).collect()
@@ -539,11 +543,22 @@ mod tests {
 
     #[test]
     fn a_quote_line_decodes() {
-        let q = decode(INFY.as_bytes()).unwrap();
+        let q = decode(infy().as_bytes()).unwrap();
         assert_eq!(q.symbol, "1594_NSE");
-        assert_eq!((q.ltp, q.volume), (dec!(1512.35), Some(1_234_567)));
-        // 10:15:30 IST.
-        assert_eq!(q.time.unwrap().to_rfc3339(), "2026-12-21T04:45:30+00:00");
+        assert_eq!((q.ltp, q.volume), (dec!(1094.50), Some(1_832_334)));
+        // 11:12:00 IST, when it traded; `ltt` says 11:12:01.
+        assert_eq!(q.time.unwrap().to_rfc3339(), "2026-12-24T05:42:00+00:00");
+    }
+
+    /// Shaped by hand: forms OpenAlgo reads that the recording does not have.
+    #[test]
+    fn other_forms_of_a_quote_decode() {
+        let commas = r#"{"response":{"streaming_type":"quote","data":{"sym":"1594_NSE","ltp":"1,512.35","vol":"12,34,567"}}}"#;
+        let q = decode(commas.as_bytes()).unwrap();
+        assert_eq!(
+            (q.ltp, q.volume, q.time),
+            (dec!(1512.35), Some(1_234_567), None)
+        );
         // Numbers, the other name and the other time format.
         let index = r#"{"response":{"streaming_type":"quote","data":{"symbol":"-29","ltp":24000.05,"ltt":"21/12/2026 15:29:59"}}}"#;
         let q = decode(index.as_bytes()).unwrap();
@@ -552,6 +567,31 @@ mod tests {
             ("-29", dec!(24000.05), None)
         );
         assert_eq!(q.time.unwrap().to_rfc3339(), "2026-12-21T09:59:59+00:00");
+    }
+
+    #[test]
+    fn every_recorded_line_decodes() {
+        let mut last: HashMap<String, Quote> = HashMap::new();
+        let mut breaks = Vec::new();
+        for line in RECORDED.lines() {
+            // The recorder kept nothing beyond the quote.
+            assert_eq!(recordable(line.as_bytes()).as_deref(), Some(line));
+            let q = decode(line.as_bytes()).unwrap();
+            let at = q.time.unwrap();
+            if let Some(before) = last.insert(q.symbol.clone(), q.clone()) {
+                // Time and the day's volume only go up.
+                assert!(at >= before.time.unwrap() && q.volume >= before.volume);
+                if (at - before.time.unwrap()).num_seconds() > 60 {
+                    breaks.push(q.symbol);
+                }
+            }
+        }
+        // Wi-Fi was off for three minutes; both symbols came back.
+        breaks.sort();
+        assert_eq!(breaks, ["-29", "1594_NSE"]);
+        assert_eq!(last["1594_NSE"].volume, Some(1_869_445));
+        // An index has no volume of its own.
+        assert_eq!(last["-29"].volume, Some(0));
     }
 
     #[test]
@@ -819,7 +859,7 @@ mod tests {
         request(&mut server).await;
         server
             .get_mut()
-            .write_all(format!("{INFY}\n").as_bytes())
+            .write_all(format!("{}\n", infy()).as_bytes())
             .await
             .unwrap();
         sleep(Duration::from_secs(1)).await;
@@ -854,15 +894,15 @@ mod tests {
         let mut ticks = rig.feed.ticks();
         let mut server = rig.server().await;
         request(&mut server).await;
-        let other = INFY.replace("1594_NSE", "11536_NSE");
+        let other = infy().replace("1594_NSE", "11536_NSE");
         server
             .get_mut()
-            .write_all(format!("{other}\n{INFY}\n").as_bytes())
+            .write_all(format!("{other}\n{}\n", infy()).as_bytes())
             .await
             .unwrap();
         let tick = ticks.recv().await.unwrap();
-        assert_eq!((tick.instrument, tick.ltp), (key("INFY"), dec!(1512.35)));
-        assert_eq!(tick.time.to_rfc3339(), "2026-12-21T04:45:30+00:00");
+        assert_eq!((tick.instrument, tick.ltp), (key("INFY"), dec!(1094.50)));
+        assert_eq!(tick.time.to_rfc3339(), "2026-12-24T05:42:00+00:00");
         assert!(ticks.try_recv().is_err());
     }
 

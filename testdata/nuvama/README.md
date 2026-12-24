@@ -32,15 +32,20 @@ Start the engine with `--record-dir testdata/nuvama` and log in with
 
 ### Live ticks
 
-No live quote is recorded yet: the feed's unit tests use lines shaped by hand
-from the field names in OpenAlgo's `broker/nuvama/streaming`. To record, while
-the market is open and with a Nuvama session from today:
+`ticks.jsonl` holds 396 real quote lines from 24 Dec 2026, unchanged: every
+INFY quote from 11:12:00 to 11:18:10 IST, and the NIFTY index's for a few
+seconds each side of a break. Wi-Fi was off from 11:13:14 to 11:16:14; the
+engine reconnected and quotes came again at 11:16:27.
+
+To record more, while the market is open and with a Nuvama session from today:
 
 ```sh
-cargo run -p prism-engine -- --record-dir testdata/nuvama \
+mkdir -p /tmp/nuvama
+cargo run -p prism-engine -- --record-dir /tmp/nuvama \
   --watch NSE_INDEX:NIFTY --watch NSE:INFY
 ```
 
 Every quote line is added to `ticks.jsonl`: only `streaming_type` and `data`,
-never the request or its app id key. A few minutes is enough. Read the file
-before committing it.
+never the request or its app id key. New lines go after the ones already there,
+and the index alone sends about 500 a minute, so record to another directory
+and copy a short stretch. Read it before committing it.
