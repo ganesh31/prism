@@ -102,7 +102,9 @@ impl FeedBus {
 
     /// The price that values a MARKET or SL-M order at `now`: during a
     /// session only one under [`FRESH_FOR`] old; outside one the last price
-    /// of any age, since no ticks are expected then.
+    /// of any age, since no ticks are expected then. A price from further
+    /// ahead than that is not fresh either: one of the clocks is wrong, and
+    /// it would never go stale.
     pub fn price_at(
         &self,
         key: &InstrumentKey,
@@ -110,7 +112,7 @@ impl FeedBus {
         in_session: bool,
     ) -> Option<Decimal> {
         let latest = self.latest(key)?;
-        let fresh = now - latest.time < FRESH_FOR;
+        let fresh = (now - latest.time).abs() < FRESH_FOR;
         (fresh || !in_session).then_some(latest.price)
     }
 }
@@ -393,6 +395,9 @@ mod tests {
         let price = |now: &str, in_session| bus.price_at(&infy(), at(now), in_session);
         assert_eq!(price("2026-12-21T04:00:59Z", true), Some(dec!(1500)));
         assert_eq!(price("2026-12-21T04:01:00Z", true), None);
+        // An exchange clock a little ahead is fine; far ahead is not.
+        assert_eq!(price("2026-12-21T03:59:55Z", true), Some(dec!(1500)));
+        assert_eq!(price("2026-12-21T03:59:00Z", true), None);
         // Outside a session the last price counts at any age.
         assert_eq!(price("2026-12-21T12:00:00Z", false), Some(dec!(1500)));
         assert_eq!(
