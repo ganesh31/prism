@@ -473,9 +473,11 @@ impl Inner {
             return false;
         };
         checked.is_some_and(|c| c >= close + SETTLE)
-            // Today's daily candle changes all day, so only a fetch after
-            // the close settles it.
-            || (*tf == Timeframe::Minute1 && last + Duration::minutes(1) >= minute.min(close))
+            // Until then the last bars can still change, and today's daily
+            // candle does all day.
+            || (*tf == Timeframe::Minute1
+                && minute < close
+                && last + Duration::minutes(1) >= minute)
     }
 
     /// One request, paced, tried again after a 429, and written to the
@@ -981,6 +983,38 @@ pub(crate) mod tests {
         // Monday, once a minute has finished.
         open_fully(&h, M1, utc("2026-12-21T03:46:30Z")).await;
         assert_eq!(source.asked().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_last_bar_is_read_again_once_it_has_settled() {
+        let store = Store::open_in_memory().unwrap();
+        let source = Fake::new(minutes(18, 375), 1000);
+        // Half of the closing minute, seconds after the close.
+        source.bars.lock().unwrap()[374].close = dec!(1);
+        let h = service(source.clone(), &store);
+        open_fully(&h, M1, utc("2026-12-18T10:00:05Z")).await;
+        assert_eq!(closes(&h, M1).await.last(), Some(&dec!(1)));
+
+        source.bars.lock().unwrap()[374].close = dec!(2);
+        open_fully(&h, M1, utc("2026-12-18T12:00:00Z")).await;
+        assert_eq!(closes(&h, M1).await.last(), Some(&dec!(2)));
+        source.asked();
+        open_fully(&h, M1, utc("2026-12-18T13:00:00Z")).await;
+        assert_eq!(source.asked(), []);
+    }
+
+    #[tokio::test]
+    async fn a_refused_older_page_is_asked_for_again() {
+        let store = Store::open_in_memory().unwrap();
+        let mut bars = minutes(17, 4);
+        bars.extend(minutes(18, 4));
+        let source = Fake::new(bars, 4);
+        let h = service(source.clone(), &store);
+        source.fail(vec![None, Some(BrokerError::Rejected("busy".into()))]);
+        open_fully(&h, M1, utc("2026-12-18T03:49:30Z")).await;
+        assert_eq!(closes(&h, M1).await.len(), 4);
+        open_fully(&h, M1, utc("2026-12-18T03:49:50Z")).await;
+        assert_eq!(closes(&h, M1).await.len(), 8);
     }
 
     #[tokio::test]

@@ -86,15 +86,17 @@ impl CandleBuilder {
         if date < live.date {
             return None;
         }
+        let first = !known || date > live.date;
         let mut done = None;
         if date > live.date {
             done = live.finish();
             *live = new_day();
         }
         let (open, close) = live.session?;
-        // The first quote after subscribing repeats the last trade, however
-        // old: it says where the volume stands, not what a minute did.
-        let old_news = !known && minute + Duration::minutes(1) + GRACE <= now;
+        // The first quote of a day repeats the last trade, however old, when
+        // the subscription starts late: it says where the volume stands, not
+        // what a minute did.
+        let old_news = first && minute + Duration::minutes(1) + GRACE <= now;
         if tick.time < open || old_news {
             live.total = live.total.max(tick.volume);
             return done;
@@ -411,6 +413,23 @@ mod tests {
         );
         let day = b.day(&infy(), "2026-12-24".parse().unwrap()).unwrap();
         assert_eq!(day.candle.volume, 1_869_445);
+    }
+
+    #[test]
+    fn a_new_days_first_quote_can_be_old_news_too() {
+        let mut b = CandleBuilder::new(hours());
+        push(&mut b, "2026-12-22T09:00:00Z", dec!(100), 900);
+        // Logged in again at 10:30 the next day; the last trade was at 10:02.
+        let now = utc("2026-12-23T05:00:00Z");
+        let old = tick(utc("2026-12-23T04:32:10Z"), dec!(105), 50);
+        let before = b.push(&old, now).unwrap();
+        assert_eq!(before.time, utc("2026-12-22T09:00:00Z"));
+        assert_eq!(b.current(&infy()), None);
+        assert_eq!(b.day(&infy(), "2026-12-23".parse().unwrap()), None);
+        // It still says what the next trade's volume counts from.
+        push(&mut b, "2026-12-23T05:01:00Z", dec!(106), 57);
+        let c = b.current(&infy()).unwrap();
+        assert_eq!((c.open, c.volume), (dec!(106), 7));
     }
 
     #[test]
