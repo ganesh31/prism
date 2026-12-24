@@ -25,6 +25,8 @@ struct Current {
     /// Set by a 401, until the next login.
     expired: bool,
     id: SessionId,
+    /// Here, so a login or a 401 reaches the feed under the same lock.
+    feed: Option<Arc<NuvamaFeed>>,
 }
 
 /// Which login a call was sent with, so a late 401 ends only that session.
@@ -42,7 +44,6 @@ pub(crate) struct Account {
 
 pub struct NuvamaPlugin {
     account: Arc<Account>,
-    feed: Option<Arc<NuvamaFeed>>,
     history: Option<Arc<NuvamaHistory>>,
 }
 
@@ -59,10 +60,10 @@ impl NuvamaPlugin {
                     session,
                     expired: false,
                     id: SessionId(0),
+                    feed: None,
                 }),
                 http: reqwest::Client::new(),
             }),
-            feed: None,
             history: None,
         }
     }
@@ -72,16 +73,18 @@ impl NuvamaPlugin {
     /// `in_session` says whether an instrument's market is open, when
     /// silence means a broken feed. Needs a tokio runtime.
     pub fn with_feed(
-        mut self,
+        self,
         tokens: Arc<dyn SymbolMap>,
         in_session: impl Fn(&InstrumentKey, DateTime<Utc>) -> bool + Send + Sync + 'static,
         record: Option<QuoteRecorder>,
     ) -> Self {
         let feed = NuvamaFeed::start(tokens, in_session, record);
-        if let (Some(_), Some(s)) = (&self.account.creds, &self.account.read().session) {
+        let mut current = self.account.write();
+        if let (Some(_), Some(s)) = (&self.account.creds, &current.session) {
             feed.use_session(s);
         }
-        self.feed = Some(Arc::new(feed));
+        current.feed = Some(Arc::new(feed));
+        drop(current);
         self
     }
 
@@ -139,15 +142,12 @@ impl NuvamaPlugin {
     /// Starts using a new session.
     pub fn install(&self, session: NuvamaSession) {
         let mut current = self.account.write();
-        // Under the lock, so two logins reach the feed in the same order.
-        if let Some(feed) = &self.feed {
+        if let Some(feed) = &current.feed {
             feed.use_session(&session);
         }
-        *current = Current {
-            session: Some(session),
-            expired: false,
-            id: SessionId(current.id.0 + 1),
-        };
+        current.session = Some(session);
+        current.expired = false;
+        current.id.0 += 1;
     }
 
     /// The account id for `{userid}` path segments.
@@ -208,6 +208,9 @@ impl Account {
             let mut current = self.write();
             if current.id == sent_with {
                 current.expired = true;
+                if let Some(feed) = &current.feed {
+                    feed.end_session();
+                }
                 tracing::warn!("Nuvama answered 401: the session has expired, log in again");
             }
         }
@@ -285,14 +288,14 @@ impl BrokerPlugin for NuvamaPlugin {
     /// Data only in the MVP (no Nuvama orders).
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            live_data: self.feed.is_some(),
+            live_data: self.account.read().feed.is_some(),
             history: self.history.is_some(),
             ..Capabilities::default()
         }
     }
 
     fn market_data(&self) -> Option<Arc<dyn MarketData>> {
-        self.feed.clone().map(|f| f as _)
+        self.account.read().feed.clone().map(|f| f as _)
     }
 
     fn history(&self) -> Option<Arc<dyn HistorySource>> {
@@ -392,6 +395,26 @@ mod tests {
         let err = p.read_response(old, 401, Value::Null);
         assert!(matches!(err, Err(BrokerError::Unauthorized)));
         assert_eq!(p.status_at(now), SessionStatus::LoggedIn);
+    }
+
+    #[tokio::test]
+    async fn a_401_stops_the_feed_until_the_next_login() {
+        let tokens = Arc::new(std::collections::HashMap::<InstrumentKey, String>::new());
+        let p = NuvamaPlugin::new(Some(creds()), None).with_feed(tokens, |_, _| false, None);
+        let feed_on = || p.account.read().feed.as_ref().unwrap().has_session();
+        let now = utc("2026-12-21T04:00:00Z");
+        p.install(session("2026-12-21T03:15:00Z"));
+        let (old, _) = p.auth_headers(now).unwrap();
+        p.install(session("2026-12-21T03:20:00Z"));
+
+        // A late 401 for the older session leaves the feed alone.
+        let _ = p.read_response(old, 401, Value::Null);
+        assert!(feed_on());
+        let (id, _) = p.auth_headers(now).unwrap();
+        let _ = p.read_response(id, 401, Value::Null);
+        assert!(!feed_on());
+        p.install(session("2026-12-21T03:25:00Z"));
+        assert!(feed_on());
     }
 
     #[test]
