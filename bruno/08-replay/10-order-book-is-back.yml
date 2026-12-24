@@ -1,0 +1,28 @@
+info:
+  name: The usual order book is back
+  type: http
+  seq: 10
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/orderbook"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("not the replay's", () => {
+          expect(res.status).to.equal(200);
+          expect(res.body.broker).to.not.equal("replay");
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

@@ -1,0 +1,31 @@
+info:
+  name: The replay has its own order book
+  type: http
+  seq: 5
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/orderbook"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("only the replay's order, filled at the replayed price", () => {
+          expect(res.status).to.equal(200);
+          if (!bru.getVar("canReplay")) return;
+          expect(res.body.broker).to.equal("replay");
+          expect(res.body.data).to.have.length(1);
+          expect(res.body.data[0].average_price).to.equal(bru.getVar("replayLtp"));
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

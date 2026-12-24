@@ -1,0 +1,31 @@
+info:
+  name: The chart ends at the replayed minute
+  type: http
+  seq: 7
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/history?symbol=INFY&exchange=NSE&interval=1m"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("nothing after the minute played", () => {
+          expect(res.status).to.equal(200);
+          if (!bru.getVar("canReplay")) return;
+          const last = res.body.data[res.body.data.length - 1];
+          expect(last.timestamp).to.equal(bru.getVar("replayMinute"));
+          expect(last.close).to.equal(bru.getVar("replayLtp"));
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

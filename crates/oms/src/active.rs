@@ -108,7 +108,7 @@ impl ActiveBroker {
             }
             None => {
                 tracing::warn!("the registry has no paper broker; keeping the current route");
-                let id = oms.broker().id();
+                let id = oms.usual_broker().id();
                 Switch {
                     previous: id,
                     current: id,
@@ -164,7 +164,7 @@ impl ActiveBroker {
     }
 
     async fn left_behind(&self, next: &BrokerSettings, oms: &Oms) -> Result<usize, ActiveError> {
-        let current = oms.broker().id();
+        let current = oms.usual_broker().id();
         let next = self.target(next).map_or(current, |b| b.id());
         if next == current {
             return Ok(0);

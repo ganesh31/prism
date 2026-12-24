@@ -9,8 +9,8 @@
 //! `REAL`; times are `INTEGER` Unix milliseconds in UTC.
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeZone, Utc};
-use prism_core::{Candle, InstrumentKey, SettingsSection, Timeframe};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use prism_core::{Candle, InstrumentKey, SettingsSection, Timeframe, ist_date};
 use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
 use rust_decimal::Decimal;
@@ -204,6 +204,13 @@ pub trait CandleStore: Send + Sync {
         timeframe: Timeframe,
     ) -> StoreResult<Option<DateTime<Utc>>>;
 
+    /// The IST days with a stored candle, oldest first.
+    async fn candle_dates(
+        &self,
+        instrument: &InstrumentKey,
+        timeframe: Timeframe,
+    ) -> StoreResult<Vec<NaiveDate>>;
+
     /// What history has filled in, or `None` before its first page.
     async fn coverage(
         &self,
@@ -374,6 +381,30 @@ impl CandleStore for Store {
                 |r| r.get(0),
             )?;
             ms.map(from_ms).transpose()
+        })
+        .await
+    }
+
+    async fn candle_dates(
+        &self,
+        instrument: &InstrumentKey,
+        timeframe: Timeframe,
+    ) -> StoreResult<Vec<NaiveDate>> {
+        let key = instrument.to_string();
+        let tf = timeframe_code(timeframe);
+        self.run(move |c| {
+            // One row per IST day (UTC + 5:30), named by its first candle.
+            let mut stmt = c.prepare_cached(
+                "SELECT MIN(time) FROM candles WHERE instrument = ?1 AND timeframe = ?2
+                 GROUP BY (time + 19800000) / 86400000 ORDER BY 1",
+            )?;
+            let first = stmt
+                .query_map(params![key, tf], |r| r.get(0))?
+                .collect::<Result<Vec<i64>, _>>()?;
+            first
+                .into_iter()
+                .map(|ms| Ok(ist_date(from_ms(ms)?)))
+                .collect()
         })
         .await
     }
@@ -604,6 +635,28 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn dates_are_ist_days_listed_once() {
+        let store = Store::open_in_memory().unwrap();
+        let key = InstrumentKey::new(Exchange::Nse, "INFY");
+        // 23:59 IST on the 22nd, then midnight and 09:15 on the 23rd.
+        let bars = [
+            "2026-12-22T18:29:00Z",
+            "2026-12-22T18:30:00Z",
+            "2026-12-23T03:45:00Z",
+        ]
+        .map(|at| bar(at, dec!(1)));
+        let m1 = Timeframe::Minute1;
+        store.upsert_candles(&key, m1, &bars).await.unwrap();
+        let dates = store.candle_dates(&key, m1).await.unwrap();
+        assert_eq!(
+            dates.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["2026-12-22", "2026-12-23"]
+        );
+        let daily = store.candle_dates(&key, Timeframe::Day1).await.unwrap();
+        assert!(daily.is_empty());
     }
 
     #[tokio::test]

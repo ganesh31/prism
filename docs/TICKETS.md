@@ -40,7 +40,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-09 | Nuvama history: up to 60 days 1m and 5 years daily, newest first, bar-close to bar-start, gap fill, fallback warning, `GET /api/v1/history` | Nuvama data | P-03, P-06, P-07 | Done |
 | P-10 | Feed bus and latest-price map; latest price values MARKET and SL-M orders in the risk checks | Feed bus, candles and replay | P-02 | Done |
 | P-11 | Candle builder: 1m from ticks (history wins for finished minutes), N from 1 minute to a full session (375 cash, 390 F&O) from 1m, daily | Feed bus, candles and replay | P-10, P-03, P-38 | Done |
-| P-12 | Replay: the chart's symbol, a stored session, 1× to 60×, pause, step, four ticks per candle, its own paper broker, forced paper mode; replayed prices never value an ordinary order after replay ends | Feed bus, candles and replay | P-11 | To do |
+| P-12 | Replay: the chart's symbol, a stored session, 1× to 60×, pause, step, four ticks per candle, its own paper broker, forced paper mode; replayed prices never value an ordinary order after replay ends | Feed bus, candles and replay | P-11 | Done |
 
 **Build order:** P-06, P-07, P-10 and P-38 in any order; then P-08 and P-09; then P-11; then P-12. P-07, P-08 and P-09 each wait on answers recorded once from a real Nuvama account (an API Connect app with its redirect URL set to `http://127.0.0.1:5005/nuvama/callback`), redacted into `testdata/nuvama/`.
 
@@ -59,7 +59,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | P-37 | Broker's order book is the record (ADR-0004, ADR-0005): remove the OMS order book; orders named `(broker, orderid)`; order tag sent as `correlationId` and looked up before a retry; `unknown` answer; the slot picker becomes the active broker plus paper mode, saved as the `broker` row; an update applies only to its own broker's orders | Orders; Broker plugins and active broker | P-05 | Done |
-| P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery of paper's own book with each order's tag, so dedupe survives a restart; day reset; MARKET and SL-M fill at the next tick's last price, as the spec says, instead of at once at the latest price; how a paper position in an expired or delisted contract is closed, since new orders for it are refused | Orders | P-10, P-03, P-37 | To do |
+| P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery of paper's own book with each order's tag, so dedupe survives a restart; day reset; MARKET and SL-M fill at the next tick's last price, as the spec says, instead of at once at the latest price; how a paper position in an expired or delisted contract is closed, since new orders for it are refused; a replayed limit order fills on the right candle (moved from P-12) | Orders | P-10, P-03, P-37 | To do |
 | P-14 | Dhan sandbox adapter: modify, order-book polling for updates (in-memory last poll only), lookup by order tag, orders placed outside Prism shown, security id from the symbol master | Orders | P-06, P-37 | To do |
 | P-15 | Risk limits: order value, quantity in shares or lots, daily loss per broker from its own positions | Risk limits and kill switch | P-13 | To do |
 | P-16 | Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset | Risk limits and kill switch | P-15 | To do |
@@ -93,7 +93,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-30 | Drag to modify, × to cancel, exit position | Chart trading | P-28 | To do |
 | P-31 | Bottom panel: open orders, positions with net P&L, trades | Desktop app and watchlists | P-22, P-18 | To do |
 | P-32 | Settings: default quantity, SL offset, risk limits, active broker and paper mode | Desktop app; Broker plugins | P-22, P-37 | To do |
-| P-33 | Replay controls and REPLAY banner | Feed bus, candles and replay | P-12, P-25 | To do |
+| P-33 | Replay controls and REPLAY banner; warns about open orders before a replay starts | Feed bus, candles and replay | P-12, P-25 | To do |
 
 ## M6 · Release
 

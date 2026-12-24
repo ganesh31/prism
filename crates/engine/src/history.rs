@@ -15,6 +15,7 @@
 //! Paging, pacing and back-off after a 429 are here, once, for whichever
 //! broker is the data source.
 
+use crate::replay::Shown;
 use crate::{Shared, authorized, error, unauthorized};
 use axum::Json;
 use axum::extract::{Query, State, rejection::QueryRejection};
@@ -280,6 +281,35 @@ impl History {
                         c.close = ticks.candle.close;
                     }
                 }
+                Ok(stored)
+            }
+        }
+    }
+
+    /// The candles of a chart whose instrument is being replayed: stored
+    /// ones up to the day played, then what has been played of it.
+    async fn replayed(
+        &self,
+        key: &InstrumentKey,
+        interval: Interval,
+        (from, to): (DateTime<Utc>, DateTime<Utc>),
+        shown: Shown,
+    ) -> StoreResult<Vec<Candle>> {
+        let day = day_start(interval.source(), shown.date);
+        let mut stored = self
+            .stored(key, interval.source(), from, to.min(day))
+            .await?;
+        let in_range = from <= day && day < to;
+        match interval {
+            Interval::Minutes(n) => {
+                stored.extend(shown.minutes.into_iter().filter(|_| in_range));
+                let hours = &self.inner.hours;
+                Ok(aggregate(&stored, n, |date| {
+                    hours.session_on(key, date).map(|(open, _)| open)
+                }))
+            }
+            Interval::Day => {
+                stored.extend(whole_day(shown.date, &shown.minutes).filter(|_| in_range));
                 Ok(stored)
             }
         }
@@ -669,6 +699,29 @@ pub async fn get_history(
             "stored candles could not be read",
         )
     };
+    let answer = |candles: &[Candle], opened: Opened| {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "success",
+                "data": candles.iter().map(row).collect::<Vec<_>>(),
+                "filling": opened.filling,
+                "warning": opened.unavailable.then_some(UNAVAILABLE),
+            })),
+        )
+    };
+    // A replayed chart must not show what is still to come.
+    if let Some(shown) = st.replay.shown(&key) {
+        let candles = st.history.replayed(&key, q.interval, (from, to), shown);
+        let opened = Opened {
+            unavailable: false,
+            filling: false,
+        };
+        return match candles.await {
+            Ok(candles) => answer(&candles, opened),
+            Err(e) => failed(e),
+        };
+    }
     // A contract that has expired is no longer listed, but its stored
     // candles can still be read.
     let listed = st.symbols.current().get(&key).is_some();
@@ -697,15 +750,7 @@ pub async fn get_history(
         .history
         .candles(&key, q.interval, (from, to), now, opened.unavailable);
     match candles.await {
-        Ok(candles) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "success",
-                "data": candles.iter().map(row).collect::<Vec<_>>(),
-                "filling": opened.filling,
-                "warning": opened.unavailable.then_some(UNAVAILABLE),
-            })),
-        ),
+        Ok(candles) => answer(&candles, opened),
         Err(e) => failed(e),
     }
 }
@@ -836,6 +881,42 @@ pub(crate) mod tests {
         (0..n)
             .map(|i| bar(open + Duration::minutes(i), Decimal::from(day)))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_replayed_chart_ends_at_the_minute_played() {
+        let store = Store::open_in_memory().unwrap();
+        let h = service(Fake::new(vec![], 1), &store);
+        for (day, n) in [(21, 2), (22, 5), (23, 5)] {
+            store
+                .upsert_candles(&infy(), M1, &minutes(day, n))
+                .await
+                .unwrap();
+        }
+        let daily = |d: &str| bar(utc(d), dec!(99));
+        let days = [daily("2026-12-21T00:00:00Z"), daily("2026-12-22T00:00:00Z")];
+        store
+            .upsert_candles(&infy(), Timeframe::Day1, &days)
+            .await
+            .unwrap();
+        let shown = || Shown {
+            date: "2026-12-22".parse().unwrap(),
+            minutes: minutes(22, 3),
+        };
+        let all = (utc("2026-12-01T00:00:00Z"), utc("2026-12-31T00:00:00Z"));
+        let get =
+            async |interval, range| h.replayed(&infy(), interval, range, shown()).await.unwrap();
+        let mut want = minutes(21, 2);
+        want.extend(minutes(22, 3));
+        assert_eq!(get(Interval::Minutes(1), all).await, want);
+        assert_eq!(get(Interval::Minutes(2), all).await.len(), 3);
+        // The day played is made of what was played, not the stored one.
+        let day = get(Interval::Day, all).await;
+        assert_eq!(day.len(), 2);
+        assert_eq!((day[1].close, day[1].volume), (dec!(22), 30));
+        // Asked for days before it, it is not there.
+        let before = (all.0, day_start(M1, "2026-12-22".parse().unwrap()));
+        assert_eq!(get(Interval::Minutes(1), before).await, minutes(21, 2));
     }
 
     #[tokio::test]
