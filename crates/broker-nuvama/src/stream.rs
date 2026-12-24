@@ -348,6 +348,11 @@ impl Client {
         login: &StreamLogin,
         on_line: &mut impl FnMut(&[u8]),
     ) -> io::Result<Ended> {
+        // The login may have changed or ended while connecting: a retired
+        // key must not be sent.
+        if self.login.has_changed().unwrap_or(true) {
+            return Ok(Ended::SessionOver);
+        }
         // A new socket has nothing subscribed: send the whole set at once.
         let mut sent = self.symbols.borrow_and_update().clone();
         write(&mut socket, &login.request(&sent)).await?;
@@ -409,12 +414,13 @@ impl Client {
                         tracing::info!("Nuvama feed: the session has run out, log in again");
                         return Ok(Ended::SessionOver);
                     }
+                    // Before the write, so a slow one cannot delay the next check.
+                    next_beat = Instant::now() + HEARTBEAT;
                     write(&mut socket, "{}\n").await?;
                     // The 180 s count from the open, not from before it.
                     if !(self.market_open)() {
                         last_heard = Instant::now();
                     }
-                    next_beat = Instant::now() + HEARTBEAT;
                 }
                 () = sleep_until(last_heard + STALL) => {
                     if !sent.is_empty() && (self.market_open)() {
@@ -614,7 +620,7 @@ mod tests {
     use prism_core::Exchange;
     use rust_decimal_macros::dec;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, duplex};
     use tokio::sync::mpsc;
 
@@ -735,6 +741,8 @@ mod tests {
         refuse: Arc<Mutex<VecDeque<()>>>,
         attempts: Arc<Mutex<Vec<Instant>>>,
         market_open: Arc<AtomicBool>,
+        /// How long the next connections take.
+        connect_ms: Arc<AtomicU64>,
     }
 
     type Server = BufReader<DuplexStream>;
@@ -770,11 +778,15 @@ mod tests {
         let refuse = Arc::new(Mutex::new(VecDeque::from(vec![(); refusals])));
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let (r, a) = (refuse.clone(), attempts.clone());
+        let connect_ms = Arc::new(AtomicU64::new(0));
+        let delay = connect_ms.clone();
         let connect = move || {
             a.lock().unwrap().push(Instant::now());
             let refused = r.lock().unwrap().pop_front().is_some();
             let tx = tx.clone();
+            let delay = Duration::from_millis(delay.load(Ordering::Relaxed));
             async move {
+                sleep(delay).await;
                 if refused {
                     return Err(io::Error::other("refused"));
                 }
@@ -790,6 +802,7 @@ mod tests {
             refuse,
             attempts,
             market_open,
+            connect_ms,
         }
     }
 
@@ -1080,6 +1093,20 @@ mod tests {
         rig.feed.use_session(&login());
         assert_eq!(request(&mut rig.server().await).await, subscribe(&["-29"]));
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_that_ends_while_connecting_is_never_sent() {
+        let mut rig = rig(true, 0);
+        rig.connect_ms.store(1000, Ordering::Relaxed);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY"]).await;
+        sleep(Duration::from_millis(500)).await;
+        rig.feed.end_session();
+        let mut line = String::new();
+        let read = rig.server().await.read_line(&mut line).await;
+        assert_eq!((read.unwrap(), line.as_str()), (0, ""));
+        assert_eq!(*rig.feed.status().borrow(), FeedStatus::Idle);
     }
 
     #[tokio::test(start_paused = true)]

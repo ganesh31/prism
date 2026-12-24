@@ -160,7 +160,7 @@ A `prism-broker-nuvama` crate implements `MarketData` for live ticks and a `Hist
 - Each tick carries last price, volume, timestamp, and best bid and ask where Nuvama sends them. A quote without a readable time is skipped, since its price could be hours old. Ticks are kept in memory only; nothing stores raw ticks (the hidden `--record-dir` flag, for test data, is the one exception). The engine subscribes to Nuvama's `quote` type, from which OpenAlgo maps no best bid and ask (it takes those from the `quote2` depth type), so ticks have no bid and ask for now. Real quotes do carry them for a stock (`bPr`, `aPr`, seen 24 Dec 2026; zero for an index), so they can be added without `quote2`.
 - A heartbeat goes out every 30 s. With nothing at all received for 180 s while a subscribed symbol's market is open, the engine reconnects (OpenAlgo's rule plus the market calendar; 30 s of quiet is normal on illiquid symbols). Quiet before the open does not count, to within one heartbeat. Changing the symbol set does not restart the 180 s, as it does in OpenAlgo, unless nothing was subscribed before.
 - On disconnect, reconnect with backoff (1, 2, 4 … 30 s, starting over once a quote arrives, not an error) and resubscribe; the app shows "Feed reconnecting" while down.
-- The feed disconnects when its session ends, at 03:00 IST (noticed within 30 s) or on a 401 from any Nuvama call, and connects again after the next login.
+- The feed disconnects when its session ends, at 03:00 IST (noticed within 30 s) or on a 401 to a Nuvama call made with the current session, and connects again after the next login.
 
 **History**
 
