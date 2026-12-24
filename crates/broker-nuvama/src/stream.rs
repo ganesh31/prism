@@ -23,9 +23,9 @@
 
 use crate::session::NuvamaSession;
 use async_trait::async_trait;
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use prism_broker::{BrokerResult, MarketData, SymbolMap};
-use prism_core::{InstrumentKey, Tick};
+use prism_core::{InstrumentKey, Tick, ist};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -134,11 +134,10 @@ pub(crate) fn number(v: Option<&Value>) -> Option<Decimal> {
 
 /// `21 Jul 2023, 12:44:55 PM` or `21/07/2023 12:35:39`, in IST.
 fn ist_time(text: &str) -> Option<DateTime<Utc>> {
-    let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60)?;
     ["%d %b %Y, %I:%M:%S %p", "%d/%m/%Y %H:%M:%S"]
         .iter()
         .find_map(|f| NaiveDateTime::parse_from_str(text.trim(), f).ok())
-        .and_then(|t| t.and_local_timezone(ist).single())
+        .and_then(|t| t.and_local_timezone(ist()).single())
         .map(|t| t.to_utc())
 }
 
@@ -445,7 +444,7 @@ pub struct NuvamaFeed {
     /// The instrument for each subscribed streaming symbol.
     keys: Arc<RwLock<HashMap<String, InstrumentKey>>>,
     /// Instruments already warned about, so each is named once.
-    unlisted: Mutex<HashSet<InstrumentKey>>,
+    warned: Mutex<HashSet<InstrumentKey>>,
     symbols: watch::Sender<BTreeSet<String>>,
     login: watch::Sender<Option<StreamLogin>>,
     status: watch::Receiver<FeedStatus>,
@@ -484,7 +483,7 @@ impl NuvamaFeed {
         let feed = Self {
             tokens,
             keys,
-            unlisted: Mutex::default(),
+            warned: Mutex::default(),
             symbols,
             login,
             status,
@@ -581,17 +580,16 @@ impl MarketData for NuvamaFeed {
                     if let Some(other) = keys.insert(symbol.clone(), i.clone())
                         && other != *i
                     {
-                        let mut unlisted =
-                            self.unlisted.lock().unwrap_or_else(PoisonError::into_inner);
-                        if unlisted.insert(i.clone()) | unlisted.insert(other.clone()) {
+                        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+                        if warned.insert(i.clone()) | warned.insert(other.clone()) {
                             tracing::warn!(one = %other, two = %i, "Nuvama gives these the same streaming symbol; no live data for either");
                         }
                         shared.insert(symbol);
                     }
                 }
                 None => {
-                    let mut unlisted = self.unlisted.lock().unwrap_or_else(PoisonError::into_inner);
-                    if unlisted.insert(i.clone()) {
+                    let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+                    if warned.insert(i.clone()) {
                         tracing::warn!(instrument = %i, "Nuvama has no live data for this");
                     }
                 }

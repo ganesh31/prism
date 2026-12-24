@@ -1,0 +1,41 @@
+info:
+  name: INFY 1m candles of two days
+  type: http
+  seq: 7
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/history?symbol=INFY&exchange=NSE&interval=1m&start_date=2026-12-21&end_date=2026-12-22"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("only 21 and 22 December, both included", () => {
+          const { data, warning } = res.body;
+          const days = new Set(data.map((c) =>
+            new Date((c.timestamp + 19800) * 1000).toISOString().slice(0, 10)));
+          if (warning) {
+            days.forEach((d) => expect(["2026-12-21", "2026-12-22"]).to.include(d));
+          } else {
+            expect([...days]).to.deep.equal(["2026-12-21", "2026-12-22"]);
+          }
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.status
+      operator: eq
+      value: success
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
