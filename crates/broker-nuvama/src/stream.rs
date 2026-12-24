@@ -179,8 +179,8 @@ fn take_lines(pending: &mut Vec<u8>, mut each: impl FnMut(&[u8])) {
 
 /// Why a connection ended.
 enum Ended {
-    /// Another session is to be used.
-    NewLogin,
+    /// The session ran out, or another one (or none) is to be used.
+    SessionOver,
     /// The plugin is gone.
     Closed,
 }
@@ -261,7 +261,7 @@ impl Client {
             }
             match ended {
                 Ok(Ended::Closed) => return,
-                Ok(Ended::NewLogin) => backoff = FIRST_BACKOFF,
+                Ok(Ended::SessionOver) => backoff = FIRST_BACKOFF,
                 Err(e) => {
                     tracing::warn!(error = %e, retry_in = ?backoff, "Nuvama feed lost; reconnecting");
                     self.status.send_replace(FeedStatus::Reconnecting);
@@ -339,7 +339,7 @@ impl Client {
                     changed = Some((changed.map_or(now, |(first, _)| first), now));
                 }
                 r = self.login.changed() => {
-                    return Ok(if r.is_err() { Ended::Closed } else { Ended::NewLogin });
+                    return Ok(if r.is_err() { Ended::Closed } else { Ended::SessionOver });
                 }
                 () = sleep_until(send_at.unwrap_or(now)), if send_at.is_some() => {
                     changed = None;
@@ -347,13 +347,22 @@ impl Client {
                     if wanted != sent {
                         write(&mut socket, &login.request(&wanted)).await?;
                         tracing::info!(symbols = wanted.len(), "Nuvama feed: symbol set sent");
-                        sent = wanted;
                         last_sent = Instant::now();
-                        // The wait for data after a subscribe is not a stall.
-                        last_heard = last_sent;
+                        // Silence with nothing subscribed is not a stall. Any
+                        // other change must not put one off (OpenAlgo's does).
+                        if sent.is_empty() {
+                            last_heard = last_sent;
+                        }
+                        sent = wanted;
                     }
                 }
                 () = sleep_until(next_beat) => {
+                    // Checked here, not with one long sleep: that would stop
+                    // counting while the computer is suspended.
+                    if Utc::now() >= login.expires_at {
+                        tracing::info!("Nuvama feed: the session has run out, log in again");
+                        return Ok(Ended::SessionOver);
+                    }
                     write(&mut socket, "{}\n").await?;
                     next_beat = Instant::now() + HEARTBEAT;
                 }
@@ -476,6 +485,16 @@ impl NuvamaFeed {
     /// Connects again with a new session.
     pub(crate) fn use_session(&self, session: &NuvamaSession) {
         self.login.send_replace(Some(StreamLogin::of(session)));
+    }
+
+    /// Disconnects until the next login: Nuvama refused the session.
+    pub(crate) fn end_session(&self) {
+        self.login.send_replace(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_session(&self) -> bool {
+        self.login.borrow().is_some()
     }
 
     pub fn status(&self) -> watch::Receiver<FeedStatus> {
@@ -833,6 +852,65 @@ mod tests {
         // 100 s, 180 s of silence, then the first backoff.
         assert_eq!((second - first).as_secs(), 281);
         assert_eq!(request(&mut again).await, subscribe(&["-29", "1594_NSE"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changing_symbols_does_not_put_a_stall_off() {
+        let mut rig = rig(true, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY"]).await;
+        let (first, _server) = rig.servers.recv().await.unwrap();
+        for symbols in [["NIFTY", "INFY"], ["NIFTY", "TCS"]] {
+            sleep(Duration::from_secs(80)).await;
+            rig.want(&symbols).await;
+        }
+        let (second, mut again) = rig.servers.recv().await.unwrap();
+        assert_eq!((second - first).as_secs(), 181);
+        assert_eq!(request(&mut again).await, subscribe(&["-29", "11536_NSE"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_with_nothing_subscribed_is_not_a_stall() {
+        let mut rig = rig(true, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY"]).await;
+        let (_, _server) = rig.servers.recv().await.unwrap();
+        sleep(Duration::from_secs(5)).await;
+        rig.want(&[]).await;
+        sleep(Duration::from_secs(170)).await;
+        rig.want(&["INFY"]).await;
+        sleep(Duration::from_secs(170)).await;
+        assert_eq!(rig.attempts.lock().unwrap().len(), 1);
+        sleep(Duration::from_secs(20)).await;
+        assert_eq!(rig.attempts.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_ends_closes_the_feed_until_the_next_login() {
+        let mut rig = rig(true, 0);
+        let mut status = rig.feed.status();
+        // Runs out while connected. The expiry is real time, not the paused
+        // clock's.
+        let mut short = StreamLogin::of(&login());
+        short.expires_at = Utc::now() + chrono::Duration::seconds(1);
+        rig.feed.login.send_replace(Some(short));
+        rig.want(&["NIFTY"]).await;
+        let mut server = rig.server().await;
+        request(&mut server).await;
+        std::thread::sleep(Duration::from_millis(1100));
+        status.wait_for(|s| *s == FeedStatus::Idle).await.unwrap();
+
+        // Refused with a 401.
+        rig.feed.use_session(&login());
+        request(&mut rig.server().await).await;
+        rig.feed.end_session();
+        status.wait_for(|s| *s == FeedStatus::Idle).await.unwrap();
+        sleep(Duration::from_secs(3600)).await;
+        assert_eq!(rig.attempts.lock().unwrap().len(), 2);
+
+        // The whole set goes out again.
+        rig.feed.use_session(&login());
+        assert_eq!(request(&mut rig.server().await).await, subscribe(&["-29"]));
     }
 
     #[tokio::test(start_paused = true)]
