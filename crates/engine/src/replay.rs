@@ -80,13 +80,13 @@ pub struct Replay {
 }
 
 struct Running {
-    session: Arc<Session>,
+    run: Arc<Run>,
     /// Wakes the clock after a change. Dropping it ends the clock.
     wake: watch::Sender<()>,
 }
 
 /// One replay of one session.
-struct Session {
+struct Run {
     instrument: InstrumentKey,
     date: NaiveDate,
     bus: Arc<FeedBus>,
@@ -103,7 +103,7 @@ struct Play {
     last: Option<Tick>,
 }
 
-impl Session {
+impl Run {
     fn play(&self) -> MutexGuard<'_, Play> {
         self.play.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -163,15 +163,15 @@ impl Session {
 }
 
 /// Plays ticks until the replay stops. The first goes out at once.
-async fn clock(session: Arc<Session>, mut wake: watch::Receiver<()>) {
+async fn clock(run: Arc<Run>, mut wake: watch::Receiver<()>) {
     let mut due = Instant::now();
     loop {
-        let gap = session.gap();
+        let gap = run.gap();
         let changed = tokio::select! {
             biased;
             changed = wake.changed() => changed,
             () = sleep_until(due), if gap.is_some() => {
-                session.tick();
+                run.tick();
                 due += gap.unwrap_or_default();
                 continue;
             }
@@ -180,7 +180,7 @@ async fn clock(session: Arc<Session>, mut wake: watch::Receiver<()>) {
             return;
         }
         // Resumed, or at another speed: a full gap from now.
-        due = Instant::now() + session.gap().unwrap_or_default();
+        due = Instant::now() + run.gap().unwrap_or_default();
     }
 }
 
@@ -234,7 +234,7 @@ impl Replay {
 
         let bus = Arc::new(FeedBus::default());
         let prices = Arc::new(ReplayPrices(bus.clone()));
-        let session = Arc::new(Session {
+        let run = Arc::new(Run {
             instrument: key.clone(),
             date,
             bus,
@@ -255,8 +255,8 @@ impl Replay {
             prices,
             instrument: key.clone(),
         }));
-        tokio::spawn(clock(session.clone(), woken));
-        *running = Some(Running { session, wake });
+        tokio::spawn(clock(run.clone(), woken));
+        *running = Some(Running { run, wake });
         tracing::info!(instrument = %key, %date, speed = speed.0, "replay started");
         Ok(())
     }
@@ -267,21 +267,21 @@ impl Replay {
         let mut running = self.running();
         let ended = running.take().ok_or(ReplayError::NotRunning)?;
         oms.set_replay(None);
-        tracing::info!(instrument = %ended.session.instrument, "replay stopped");
+        tracing::info!(instrument = %ended.run.instrument, "replay stopped");
         Ok(())
     }
 
-    fn change(&self, change: impl FnOnce(&Session)) -> Result<(), ReplayError> {
+    fn change(&self, change: impl FnOnce(&Run)) -> Result<(), ReplayError> {
         let running = self.running();
         let r = running.as_ref().ok_or(ReplayError::NotRunning)?;
-        change(&r.session);
+        change(&r.run);
         r.wake.send_replace(());
         Ok(())
     }
 
     fn status(&self) -> serde_json::Value {
         match self.running().as_ref() {
-            Some(r) => r.session.status(),
+            Some(r) => r.run.status(),
             None => json!({ "state": "off" }),
         }
     }
@@ -289,15 +289,15 @@ impl Replay {
     /// What has been played, if `key` is being replayed.
     pub fn shown(&self, key: &InstrumentKey) -> Option<Shown> {
         let running = self.running();
-        let session = &running.as_ref()?.session;
-        if session.instrument != *key {
+        let run = &running.as_ref()?.run;
+        if run.instrument != *key {
             return None;
         }
-        let play = session.play();
+        let play = run.play();
         let mut minutes = play.built.clone();
         minutes.extend(play.builder.current(key));
         Some(Shown {
-            date: session.date,
+            date: run.date,
             minutes,
         })
     }
@@ -376,7 +376,7 @@ pub async fn control(
         }
         Action::Play => st.replay.change(|s| s.play().playing = true),
         Action::Pause => st.replay.change(|s| s.play().playing = false),
-        Action::Step => st.replay.change(Session::step),
+        Action::Step => st.replay.change(Run::step),
         Action::Speed { speed } => st.replay.change(|s| s.play().speed = speed),
         Action::Stop => st.replay.stop(&st.oms),
     };
@@ -537,9 +537,9 @@ pub(crate) mod tests {
             (json!("104"), json!("paused"))
         );
         // The rest of the first candle, then all of the second.
-        r.change(Session::step).unwrap();
+        r.change(Run::step).unwrap();
         assert_eq!(price(&r), "103");
-        r.change(Session::step).unwrap();
+        r.change(Run::step).unwrap();
         assert_eq!(price(&r), "113");
         assert_eq!(r.status()["candles_played"], 2);
 
@@ -561,7 +561,7 @@ pub(crate) mod tests {
         r.start(&oms, infy(), Some(day(22)), Speed(1))
             .await
             .unwrap();
-        r.change(Session::step).unwrap();
+        r.change(Run::step).unwrap();
         // Flat, and filled at the price played.
         assert_eq!(oms.orders().await.unwrap(), []);
         oms.submit(&order("INFY", OrderType::Market), None)

@@ -1,7 +1,7 @@
 info:
   name: The usual order book is back
   type: http
-  seq: 10
+  seq: 12
 
 http:
   method: GET

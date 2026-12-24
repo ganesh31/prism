@@ -1,7 +1,7 @@
 info:
-  name: Stop the replay
+  name: Pause the replay
   type: http
-  seq: 9
+  seq: 10
 
 http:
   method: POST
@@ -9,7 +9,7 @@ http:
   body:
     type: json
     data: |-
-      { "action": "stop" }
+      { "action": "pause" }
   auth:
     type: apikey
     key: x-api-key
@@ -20,13 +20,14 @@ runtime:
   scripts:
     - type: tests
       code: |-
-        test("the replay is over", () => {
+        test("the replay is paused", () => {
           if (!bru.getVar("canReplay")) {
             expect(res.status).to.equal(409);
+            expect(res.body.code).to.equal("no_replay");
             return;
           }
           expect(res.status).to.equal(200);
-          expect(res.body.data.state).to.equal("off");
+          expect(res.body.data.state).to.equal("paused");
         });
 
 settings:

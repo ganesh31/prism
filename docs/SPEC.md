@@ -71,7 +71,7 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 
 ## Architecture
 
-The engine and the app both run on your laptop: the data broker feeds prices through one feed bus, and every order passes the OMS risk checks before it reaches the active broker or, in paper mode, the paper broker.
+The engine and the app both run on your laptop: the data broker feeds prices through one feed bus, and every order passes the OMS risk checks before it reaches the active broker or, in paper mode, the paper broker. A replay plays into a feed bus of its own and its orders go to a paper broker of its own, so neither mixes with the live ones.
 
 ```
                     ┌──────────────── Engine (laptop, 127.0.0.1) ────────────────┐
