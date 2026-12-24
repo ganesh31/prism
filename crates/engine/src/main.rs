@@ -253,6 +253,7 @@ async fn main() -> anyhow::Result<()> {
     let bus = Arc::new(prism_feed::FeedBus::default());
     let live = nuvama.market_data().expect("Nuvama was given a feed");
     tokio::spawn(feed::publish(live.ticks(), bus.clone()));
+    tokio::spawn(history.clone().build(bus.subscribe("candle builder")));
     let prices = Arc::new(prism_feed::OrderPrices::new(bus, move |key, now| {
         hours.in_session(key, now)
     }));

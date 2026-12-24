@@ -5,7 +5,7 @@ info:
 
 http:
   method: GET
-  url: "{{baseUrl}}/api/v1/history?symbol=INFY&exchange=NSE&interval=7m"
+  url: "{{baseUrl}}/api/v1/history?symbol=INFY&exchange=NSE&interval=7x"
   auth:
     type: apikey
     key: x-api-key

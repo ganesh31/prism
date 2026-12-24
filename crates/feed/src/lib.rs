@@ -10,6 +10,10 @@
 //! its [`Subscriber`] logs how many and carries on from the oldest tick
 //! still held.
 
+mod candles;
+
+pub use candles::{CandleBuilder, DayTicks, GRACE, aggregate, day_stamp, whole_day};
+
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
 use prism_calendar::{Calendar, Day, Segment};
 use prism_core::{Exchange, InstrumentKey, Tick};
@@ -239,6 +243,15 @@ impl MarketHours {
             at.expect("IST has no gaps").to_utc()
         };
         Some((utc(session.open), utc(session.close)))
+    }
+
+    /// The minutes of a full session around `date`: the longest of the two
+    /// weeks up to it, since a holiday or a special session is shorter.
+    pub fn full_session(&self, key: &InstrumentKey, date: NaiveDate) -> Option<i64> {
+        (0..15)
+            .filter_map(|back| self.session_on(key, date - chrono::Days::new(back)))
+            .map(|(open, close)| (close - open).num_minutes())
+            .max()
     }
 }
 

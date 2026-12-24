@@ -179,6 +179,15 @@ pub trait CandleStore: Send + Sync {
         candles: &[Candle],
     ) -> StoreResult<()>;
 
+    /// Writes a candle built from ticks, unless one is stored for its time:
+    /// history wins for finished minutes.
+    async fn insert_missing_candle(
+        &self,
+        instrument: &InstrumentKey,
+        timeframe: Timeframe,
+        candle: &Candle,
+    ) -> StoreResult<()>;
+
     /// Candles with bar starts in `[from, to)`, oldest first.
     async fn candles(
         &self,
@@ -270,6 +279,38 @@ impl CandleStore for Store {
                 }
             }
             tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn insert_missing_candle(
+        &self,
+        instrument: &InstrumentKey,
+        timeframe: Timeframe,
+        candle: &Candle,
+    ) -> StoreResult<()> {
+        let key = instrument.to_string();
+        let tf = timeframe_code(timeframe);
+        let k = candle.clone();
+        self.run(move |c| {
+            let volume = i64::try_from(k.volume)
+                .map_err(|_| StoreError::Corrupt(format!("volume {}", k.volume)))?;
+            c.execute(
+                "INSERT INTO candles (instrument, timeframe, time, open, high, low, close, volume)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (instrument, timeframe, time) DO NOTHING",
+                params![
+                    key,
+                    tf,
+                    to_ms(k.time),
+                    k.open.to_string(),
+                    k.high.to_string(),
+                    k.low.to_string(),
+                    k.close.to_string(),
+                    volume,
+                ],
+            )?;
             Ok(())
         })
         .await
@@ -563,6 +604,27 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_tick_built_candle_never_replaces_a_stored_one() {
+        let store = Store::open_in_memory().unwrap();
+        let infy = InstrumentKey::new(Exchange::Nse, "INFY");
+        let tf = Timeframe::Minute1;
+        let at = "2026-12-18T03:45:00Z";
+        let ticks = bar(at, dec!(1));
+        store
+            .insert_missing_candle(&infy, tf, &ticks)
+            .await
+            .unwrap();
+        let history = [bar(at, dec!(2))];
+        store.upsert_candles(&infy, tf, &history).await.unwrap();
+        store
+            .insert_missing_candle(&infy, tf, &ticks)
+            .await
+            .unwrap();
+        let all = store.candles(&infy, tf, t(at), t("2026-12-19T00:00:00Z"));
+        assert_eq!(all.await.unwrap(), history);
     }
 
     #[tokio::test]
