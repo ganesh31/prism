@@ -14,7 +14,7 @@
 mod candles;
 mod replay;
 
-pub use candles::{CandleBuilder, DayTicks, GRACE, aggregate, day_stamp, whole_day};
+pub use candles::{CandleBuilder, DayTicks, GRACE, aggregate, day_stamp, to_minute, whole_day};
 pub use replay::{Playback, TICK_GAP, TICKS_PER_CANDLE};
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};

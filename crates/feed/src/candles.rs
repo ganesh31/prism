@@ -234,7 +234,8 @@ pub fn day_stamp(date: NaiveDate) -> DateTime<Utc> {
     date.and_time(NaiveTime::MIN).and_utc()
 }
 
-fn to_minute(t: DateTime<Utc>) -> DateTime<Utc> {
+/// The start of the minute `t` is in.
+pub fn to_minute(t: DateTime<Utc>) -> DateTime<Utc> {
     t.duration_trunc(Duration::minutes(1))
         .expect("a minute fits any time")
 }
@@ -343,7 +344,33 @@ mod tests {
                 })
                 .collect()
         };
+        // Longer candles from the same recording, counted from 09:15.
+        let minutes: Vec<Candle> = built
+            .iter()
+            .filter(|(k, _)| *k == infy())
+            .map(|(_, c)| c.clone())
+            .collect();
+        let longer = |n| -> Vec<_> {
+            aggregate(&minutes, n, |_| Some(utc("2026-12-24T03:45:00Z")))
+                .into_iter()
+                .map(|c| {
+                    let at = (c.time + Duration::minutes(330)).format("%H:%M");
+                    (at.to_string(), c.open, c.high, c.low, c.close, c.volume)
+                })
+                .collect()
+        };
         let row = |at: &str, o, h, l, c, v| (at.to_owned(), o, h, l, c, v);
+        let (o, l, c) = (dec!(1094.5), dec!(1094.2), dec!(1094.5));
+        assert_eq!(longer(75), [row("10:30", o, dec!(1095.7), l, c, 37111)]);
+        let three = longer(3);
+        assert_eq!(three.len(), 3);
+        assert_eq!(
+            three[0],
+            row("11:12", o, dec!(1095.7), l, dec!(1095.4), 9163)
+        );
+        let (o, h, l, c) = (dec!(1095.4), dec!(1095.5), dec!(1094.5), dec!(1094.6));
+        assert_eq!(three[1], row("11:15", o, h, l, c, 26380));
+        assert_eq!((&*three[2].0, three[2].5), ("11:18", 1568));
         assert_eq!(
             of(&infy()),
             [

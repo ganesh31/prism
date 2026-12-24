@@ -33,7 +33,7 @@ struct Current {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionId(u64);
 
-/// Everything a call to Nuvama needs, shared with the adapters.
+/// Everything a call to Nuvama needs, shared with [`NuvamaHistory`].
 pub(crate) struct Account {
     creds: Option<Credentials>,
     current: RwLock<Current>,
@@ -204,21 +204,42 @@ impl Account {
         status: u16,
         body: Value,
     ) -> BrokerResult<Value> {
-        if status == 401 {
-            let mut current = self.write();
-            if current.id == sent_with {
-                current.expired = true;
-                if let Some(feed) = &current.feed {
-                    feed.end_session();
-                }
-                tracing::warn!("Nuvama answered 401: the session has expired, log in again");
-            }
-        }
+        self.note_401(sent_with, status);
         read_response(status, body).map_err(|e| match e {
             BrokerError::Rejected(m) => BrokerError::Rejected(self.scrub(&m)),
             BrokerError::Network(m) => BrokerError::Network(self.scrub(&m)),
             other => other,
         })
+    }
+
+    /// The status and text of the answer to a call sent with `sent_with`. A
+    /// 401 counts once its status is in, even if the text never arrives.
+    pub(crate) async fn read_text(
+        &self,
+        sent_with: SessionId,
+        answer: reqwest::Response,
+    ) -> BrokerResult<(u16, String)> {
+        let status = answer.status().as_u16();
+        self.note_401(sent_with, status);
+        let text = answer
+            .text()
+            .await
+            .map_err(|e| BrokerError::Network(e.without_url().to_string()))?;
+        Ok((status, text))
+    }
+
+    fn note_401(&self, sent_with: SessionId, status: u16) {
+        if status != 401 {
+            return;
+        }
+        let mut current = self.write();
+        if current.id == sent_with && !current.expired {
+            current.expired = true;
+            if let Some(feed) = &current.feed {
+                feed.end_session();
+            }
+            tracing::warn!("Nuvama answered 401: the session has expired, log in again");
+        }
     }
 
     /// `text` from Nuvama without this account's keys and session values.
@@ -395,6 +416,28 @@ mod tests {
         let err = p.read_response(old, 401, Value::Null);
         assert!(matches!(err, Err(BrokerError::Unauthorized)));
         assert_eq!(p.status_at(now), SessionStatus::LoggedIn);
+    }
+
+    #[tokio::test]
+    async fn a_401_counts_even_if_its_text_never_arrives() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            // Ten bytes promised, then the connection closes.
+            let head = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 10\r\n\r\n";
+            socket.write_all(head).await.unwrap();
+        });
+        let p = NuvamaPlugin::new(Some(creds()), None);
+        let now = utc("2026-12-21T04:00:00Z");
+        p.install(session("2026-12-21T03:15:00Z"));
+        let (id, _) = p.auth_headers(now).unwrap();
+        let answer = p.account.http.get(url).send().await.unwrap();
+        let read = p.account.read_text(id, answer).await;
+        assert!(matches!(read, Err(BrokerError::Network(_))), "{read:?}");
+        assert_eq!(p.status_at(now), SessionStatus::Expired);
     }
 
     #[tokio::test]
