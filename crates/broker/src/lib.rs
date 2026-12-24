@@ -83,6 +83,9 @@ pub struct CandlePage {
     /// `candles` (or before its `from`): the `to` that asks for the next
     /// older page. `None` when the broker has nothing older.
     pub older: Option<DateTime<Utc>>,
+    /// Bars in the range that came but could not be read. With any, `older`
+    /// does not hold: the page has holes and must be asked for again.
+    pub unreadable: usize,
 }
 
 #[async_trait]
