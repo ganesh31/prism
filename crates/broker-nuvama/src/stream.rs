@@ -229,9 +229,14 @@ struct Client {
 
 impl Client {
     /// Connects with `connect` whenever there is a session and something to
-    /// subscribe to. Ends when the plugin is dropped.
-    async fn run<S, F>(mut self, mut connect: impl FnMut() -> F, mut on_line: impl FnMut(&[u8]))
-    where
+    /// subscribe to. Ends when the plugin is dropped. `on_line` says whether
+    /// a line was a quote: only those start the backoff over, so a server
+    /// that answers with an error and hangs up is not retried every second.
+    async fn run<S, F>(
+        mut self,
+        mut connect: impl FnMut() -> F,
+        mut on_line: impl FnMut(&[u8]) -> bool,
+    ) where
         S: AsyncRead + AsyncWrite + Unpin,
         F: Future<Output = io::Result<S>>,
     {
@@ -244,8 +249,7 @@ impl Client {
             let ended = match timeout(IO_TIMEOUT, connect()).await {
                 Ok(Ok(socket)) => {
                     self.connection(socket, &login, &mut |line| {
-                        heard = true;
-                        on_line(line);
+                        heard |= on_line(line);
                     })
                     .await
                 }
@@ -431,7 +435,10 @@ impl NuvamaFeed {
     }
 
     /// Turns lines into ticks for the instruments wanted now.
-    fn line_reader(&self, mut record: Option<QuoteRecorder>) -> impl FnMut(&[u8]) + Send + 'static {
+    fn line_reader(
+        &self,
+        mut record: Option<QuoteRecorder>,
+    ) -> impl FnMut(&[u8]) -> bool + Send + 'static {
         let (keys, ticks) = (self.keys.clone(), self.ticks.clone());
         // Each kind of surprise is logged once.
         let (mut unread, mut untimed) = (false, false);
@@ -445,12 +452,12 @@ impl NuvamaFeed {
                 if !std::mem::replace(&mut unread, true) {
                     tracing::warn!(names = %shape(line), "a Nuvama feed message is not a quote with a price; skipping these");
                 }
-                return;
+                return false;
             };
             let keys = keys.read().unwrap_or_else(PoisonError::into_inner);
             // A late quote for a symbol no longer wanted.
             let Some(instrument) = keys.get(&q.symbol).cloned() else {
-                return;
+                return true;
             };
             if q.time.is_none() && !std::mem::replace(&mut untimed, true) {
                 tracing::warn!(%instrument, "a Nuvama quote has no readable time; using the time it arrived");
@@ -462,6 +469,7 @@ impl NuvamaFeed {
                 volume: q.volume,
                 time: q.time.unwrap_or_else(Utc::now),
             });
+            true
         }
     }
 
@@ -855,7 +863,15 @@ mod tests {
         drop(server);
         let mut server = rig.server().await;
         assert_eq!(gaps(&rig).last(), Some(&30));
-        // Data arrived: the next loss starts over at 1 s.
+        // An error is not data: still 30 s.
+        request(&mut server).await;
+        let refusal = b"{\"error\":{\"errMsg\":\"Invalid session\"}}\n";
+        server.get_mut().write_all(refusal).await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        drop(server);
+        let mut server = rig.server().await;
+        assert_eq!(gaps(&rig).last(), Some(&31));
+        // A quote arrived: the next loss starts over at 1 s.
         request(&mut server).await;
         server
             .get_mut()

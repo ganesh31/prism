@@ -1,9 +1,10 @@
 //! Feeds the bus: Nuvama's ticks in, and the symbol set Nuvama is asked for
 //! (docs/SPEC.md, Nuvama data and history store, Live ticks).
 
-use prism_broker::{BrokerResult, ExecutionBroker, MarketData, SessionStatus};
+use prism_broker::{BrokerError, BrokerResult, ExecutionBroker, MarketData, SessionStatus};
 use prism_core::{Exchange, InstrumentKey};
 use prism_feed::FeedBus;
+use prism_oms::READ_DEADLINE;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::Path;
@@ -41,7 +42,13 @@ impl Held {
         // A broker no longer in use is dropped.
         self.0.retain(|id, _| brokers.iter().any(|b| b.id() == *id));
         for b in brokers {
-            match open_symbols(b.as_ref()).await {
+            // A broker that never answers must not hold up the others.
+            let read = tokio::time::timeout(READ_DEADLINE, open_symbols(b.as_ref()));
+            let symbols = read.await.unwrap_or_else(|_| {
+                let late = format!("no answer within {READ_DEADLINE:?}");
+                Err(BrokerError::Network(late))
+            });
+            match symbols {
                 Ok(symbols) => {
                     self.0.insert(b.id(), symbols);
                 }
@@ -145,10 +152,10 @@ pub fn recorder(dir: &Path) -> anyhow::Result<impl FnMut(&str) + Send + 'static>
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use prism_broker::BrokerError;
     use prism_core::*;
     use rust_decimal_macros::dec;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn nse(symbol: &str) -> InstrumentKey {
         InstrumentKey::new(Exchange::Nse, symbol)
@@ -159,6 +166,8 @@ mod tests {
         /// `None`: cannot be read.
         book: Mutex<Option<(Vec<BrokerOrder>, Vec<Position>)>>,
         updates: broadcast::Sender<OrderUpdate>,
+        /// Accepts a read and never answers it.
+        stalled: AtomicBool,
     }
 
     impl Fake {
@@ -167,6 +176,7 @@ mod tests {
                 id,
                 book: Mutex::new(Some((orders, positions))),
                 updates: broadcast::channel(1).0,
+                stalled: AtomicBool::new(false),
             })
         }
 
@@ -191,6 +201,9 @@ mod tests {
             unreachable!()
         }
         async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
+            if self.stalled.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
             Ok(self.read()?.0)
         }
         async fn positions(&self) -> BrokerResult<Vec<Position>> {
@@ -266,6 +279,21 @@ mod tests {
         // One no longer in use does not.
         held.refresh(&order_brokers(paper.clone(), paper)).await;
         assert_eq!(sorted(held.with(&[])), ["NSE:INFY"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broker_that_never_answers_holds_nothing_up() {
+        let dhan = Fake::new("dhan", vec![order("INFY", OrderStatus::Open)], vec![]);
+        let paper = Fake::new("paper", vec![], vec![]);
+        let brokers = order_brokers(dhan.clone(), paper.clone());
+        let mut held = Held::default();
+        held.refresh(&brokers).await;
+
+        dhan.stalled.store(true, Ordering::Relaxed);
+        *paper.book.lock().unwrap() = Some((vec![], vec![position("TCS", 5)]));
+        held.refresh(&brokers).await;
+        // Dhan keeps its last symbols, and paper's new one is in.
+        assert_eq!(sorted(held.with(&[])), ["NSE:INFY", "NSE:TCS"]);
     }
 
     #[tokio::test]
