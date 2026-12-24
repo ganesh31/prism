@@ -62,6 +62,8 @@ enum FillError {
     Store(#[from] StoreError),
     #[error("the broker returned no candles")]
     NoData,
+    #[error("{0} candles in the broker's answer could not be read")]
+    Unreadable(usize),
 }
 
 type Key = (InstrumentKey, Timeframe);
@@ -69,7 +71,8 @@ type Key = (InstrumentKey, Timeframe);
 /// How far a job has come.
 #[derive(Debug, Clone, Copy, Default)]
 struct Progress {
-    /// Whether the first request worked; `None` until it is back.
+    /// Whether the first request worked; `None` until it is back. A later
+    /// failure turns it to `false`.
     first: Option<bool>,
     done: bool,
 }
@@ -192,7 +195,7 @@ impl History {
                 tracing::warn!(instrument = %id.0, timeframe = ?id.1, error = %e, "history fetch stopped");
             }
             tx.send_modify(|p| {
-                p.first.get_or_insert(result.is_ok());
+                p.first = Some(result.is_ok());
                 p.done = true;
             });
         });
@@ -475,7 +478,8 @@ impl Inner {
     }
 
     /// One request, paced, tried again after a 429, and written to the
-    /// store.
+    /// store. A page with unreadable candles is an error once the others are
+    /// written, so nothing counts it as covered.
     async fn page(
         &self,
         id: &Key,
@@ -501,6 +505,9 @@ impl Inner {
             self.drop_pre_open(key, &mut page.candles);
         }
         self.store.upsert_candles(key, *tf, &page.candles).await?;
+        if page.unreadable > 0 {
+            return Err(FillError::Unreadable(page.unreadable));
+        }
         Ok(page)
     }
 
@@ -770,6 +777,8 @@ pub(crate) mod tests {
         asked: Mutex<Vec<Range>>,
         /// Errors for the next requests; `None` lets one through.
         errors: Mutex<Vec<Option<BrokerError>>>,
+        /// Sent, but not readable.
+        unreadable: Mutex<Vec<DateTime<Utc>>>,
     }
 
     impl Fake {
@@ -813,9 +822,16 @@ pub(crate) mod tests {
             let mut page = self.bars.lock().unwrap().clone();
             page.retain(|c| c.time < to);
             let page = page.split_off(page.len().saturating_sub(self.per_page));
+            let older = page.first().map(|c| c.time);
+            let bad = self.unreadable.lock().unwrap().clone();
+            let (unreadable, candles): (Vec<_>, _) = page
+                .into_iter()
+                .filter(|c| c.time >= from)
+                .partition(|c| bad.contains(&c.time));
             Ok(CandlePage {
-                older: page.first().map(|c| c.time),
-                candles: page.into_iter().filter(|c| c.time >= from).collect(),
+                candles,
+                older,
+                unreadable: unreadable.len(),
             })
         }
     }
@@ -975,6 +991,36 @@ pub(crate) mod tests {
         let opened = open_fully(&h, M1, now).await;
         assert!(!opened.unavailable);
         assert_eq!(closes(&h, M1).await.len(), 12);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_candle_is_asked_for_again() {
+        let store = Store::open_in_memory().unwrap();
+        let source = Fake::new(minutes(18, 3), 10);
+        let h = service(source.clone(), &store);
+        *source.unreadable.lock().unwrap() = vec![utc("2026-12-18T03:46:00Z")];
+        let now = utc("2026-12-18T03:48:30Z");
+        // The others are shown, but the page does not count as covered.
+        assert!(open_fully(&h, M1, now).await.unavailable);
+        assert_eq!(closes(&h, M1).await.len(), 2);
+        assert_eq!(store.coverage(&infy(), M1).await.unwrap(), None);
+
+        source.unreadable.lock().unwrap().clear();
+        assert!(!open_fully(&h, M1, now).await.unavailable);
+        assert_eq!(closes(&h, M1).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_the_first_page_is_reported_once_the_job_is_done() {
+        let store = Store::open_in_memory().unwrap();
+        let mut bars = minutes(17, 4);
+        bars.extend(minutes(18, 4));
+        let source = Fake::new(bars, 4);
+        let h = service(source.clone(), &store);
+        source.fail(vec![None, Some(BrokerError::Network("down".into()))]);
+        let mut job = h.job(&infy(), M1, utc("2026-12-18T03:49:30Z"));
+        let p = *job.wait_for(|p| p.done).await.unwrap();
+        assert_eq!(p.first, Some(false));
     }
 
     #[tokio::test]

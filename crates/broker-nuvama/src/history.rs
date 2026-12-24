@@ -181,7 +181,7 @@ fn read_page(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> BrokerResult<CandlePage> {
-    let mut candles = decode(body, tf)?;
+    let (mut candles, bad) = decode(body, tf)?;
     let older = candles
         .first()
         .map(|c| match tf {
@@ -206,23 +206,44 @@ fn read_page(
         })
         // Nothing before `to`: Nuvama repeated itself, so this is the end.
         .filter(|older| *older < to);
-    candles.retain(|c| from <= c.time && c.time < to);
-    Ok(CandlePage { candles, older })
+    let wanted = |t: DateTime<Utc>| from <= t && t < to;
+    candles.retain(|c| wanted(c.time));
+    Ok(CandlePage {
+        candles,
+        older,
+        // The minute still forming, for one, is not asked for.
+        unreadable: bad.into_iter().filter(|t| t.is_none_or(wanted)).count(),
+    })
 }
 
-/// Every readable bar, oldest first, one per bar start.
-fn decode(body: &Value, tf: Timeframe) -> BrokerResult<Vec<Candle>> {
+/// Readable bars, and where the unreadable ones start.
+type Decoded = (Vec<Candle>, Vec<Option<DateTime<Utc>>>);
+
+/// Every readable bar, oldest first, one per bar start; and the start of
+/// each unreadable one, where that much can be read.
+fn decode(body: &Value, tf: Timeframe) -> BrokerResult<Decoded> {
     if !body.is_object() {
         return Err(BrokerError::Decode("a chart answer is not JSON".into()));
     }
-    let column = |name: &str| -> &[Value] {
+    let column = |name: &str| {
         body.pointer(&format!("/data/pltPnts/{name}"))
             .and_then(Value::as_array)
-            .map_or(&[], Vec::as_slice)
+            .map(Vec::as_slice)
     };
-    let times = column("ltt");
-    let prices = ["open", "high", "low", "close"].map(column);
-    let volumes = column("vol");
+    // An empty page ends the filling-in, so a missing column must not pass
+    // for an empty one.
+    let required = |name: &str| {
+        column(name)
+            .ok_or_else(|| BrokerError::Decode(format!("a chart answer has no column {name:?}")))
+    };
+    let times = required("ltt")?;
+    let prices = [
+        required("open")?,
+        required("high")?,
+        required("low")?,
+        required("close")?,
+    ];
+    let volumes = column("vol").unwrap_or_default();
     if prices.iter().any(|p| p.len() != times.len())
         // An index may have no volumes.
         || !(volumes.is_empty() || volumes.len() == times.len())
@@ -231,10 +252,11 @@ fn decode(body: &Value, tf: Timeframe) -> BrokerResult<Vec<Candle>> {
             "a chart answer's columns differ in length".into(),
         ));
     }
+    let start = |i: usize| bar_start(times[i].as_str()?, tf);
     let bar = |i: usize| -> Option<Candle> {
         let [open, high, low, close] = prices.map(|p| number(p.get(i)));
         Some(Candle {
-            time: bar_start(times[i].as_str()?, tf)?,
+            time: start(i)?,
             open: open?,
             high: high?,
             low: low?,
@@ -244,15 +266,18 @@ fn decode(body: &Value, tf: Timeframe) -> BrokerResult<Vec<Candle>> {
                 .unwrap_or(0),
         })
     };
-    let mut bars: Vec<_> = (0..times.len()).filter_map(bar).collect();
-    if bars.len() < times.len() {
-        let skipped = times.len() - bars.len();
-        if bars.is_empty() {
-            return Err(BrokerError::Decode(
-                "no bar in a chart answer is readable".into(),
-            ));
+    let mut bars = Vec::with_capacity(times.len());
+    let mut bad = Vec::new();
+    for i in 0..times.len() {
+        match bar(i) {
+            Some(c) => bars.push(c),
+            None => bad.push(start(i)),
         }
-        tracing::warn!(skipped, "unreadable bars in a Nuvama chart answer");
+    }
+    if bars.is_empty() && !bad.is_empty() {
+        return Err(BrokerError::Decode(
+            "no bar in a chart answer is readable".into(),
+        ));
     }
     // Stable, so bars with one stamp stay in the order they traded.
     bars.sort_by_key(|c| c.time);
@@ -271,7 +296,7 @@ fn decode(body: &Value, tf: Timeframe) -> BrokerResult<Vec<Candle>> {
         }
         true
     });
-    Ok(bars)
+    Ok((bars, bad))
 }
 
 /// A bar's start from Nuvama's stamp, IST wall-clock text. A 1m bar is
@@ -524,17 +549,41 @@ mod tests {
             assert!(matches!(read, Err(BrokerError::Rejected(_))), "{status}");
         }
 
-        let decode = |v: &Value| decode(v, Timeframe::Minute1);
+        let decode = |v: &Value| decode(v, Timeframe::Minute1).map(|(bars, _)| bars);
         assert!(decode(&answer(&[])).unwrap().is_empty());
         assert!(decode(&Value::Null).is_err());
         assert!(decode(&answer(&["not a time"])).is_err());
         let mut short = answer(&["2026-12-18 09:16:00"]);
         short["data"]["pltPnts"]["close"] = json!([]);
         assert!(decode(&short).is_err());
+        // Missing columns are not an empty page.
+        assert!(decode(&json!({ "data": null })).is_err());
+        let mut missing = answer(&[]);
+        missing["data"]["pltPnts"]["close"] = Value::Null;
+        assert!(decode(&missing).is_err());
         // An index without volumes.
         let mut index = answer(&["2026-12-18 09:16:00"]);
         index["data"]["pltPnts"]["vol"] = json!([]);
         assert_eq!(decode(&index).unwrap()[0].volume, 0);
+    }
+
+    #[test]
+    fn unreadable_bars_in_the_range_are_counted() {
+        let mut body = answer(&[
+            "2026-12-18 09:16:00",
+            "2026-12-18 09:17:00",
+            "2026-12-18 09:18:00",
+            "2026-12-18 09:18:20",
+        ]);
+        body["data"]["pltPnts"]["close"][1] = Value::Null;
+        body["data"]["pltPnts"]["close"][3] = Value::Null;
+        // 09:18 is still forming, so only 09:16 is missed.
+        let (from, to) = (utc("2026-12-01T00:00:00Z"), utc("2026-12-18T03:48:00Z"));
+        let page = read_page(&body, Timeframe::Minute1, from, to).unwrap();
+        assert_eq!((page.candles.len(), page.unreadable), (2, 1));
+        body["data"]["pltPnts"]["ltt"][3] = json!("not a time");
+        let page = read_page(&body, Timeframe::Minute1, from, to).unwrap();
+        assert_eq!(page.unreadable, 2);
     }
 
     #[test]
