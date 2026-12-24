@@ -144,13 +144,17 @@ fn new_year(year: i32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, 1, 1).expect("1 January exists")
 }
 
-/// The refusal text if this answer means "no candles": HTTP 222, or an
-/// error code with a status that is not an error of its own.
+/// Nuvama's code for "No data available".
+const NO_DATA: &str = "ETRD0009";
+
+/// The refusal text if this answer means "no candles". Only [`NO_DATA`]
+/// does. OpenAlgo takes any code with HTTP 222 or 2xx for it, but here an
+/// empty page ends the filling-in, so a passing refusal must stay an error.
 fn no_data(status: u16, body: &Value) -> Option<String> {
     let text = |p: &str| body.pointer(p).and_then(Value::as_str).unwrap_or_default();
     let code = text("/error/errCd");
-    let refused = status == 222 || ((200..300).contains(&status) && !code.is_empty());
-    refused.then(|| format!("{status} {code} {}", text("/error/errMsg")))
+    let empty = (200..300).contains(&status) && code == NO_DATA;
+    empty.then(|| format!("{status} {code} {}", text("/error/errMsg")))
 }
 
 /// The candles and error of an answer, for a fixture. Nothing else is kept,
@@ -506,13 +510,20 @@ mod tests {
 
     #[test]
     fn no_data_is_not_an_error_but_a_broken_answer_is() {
-        let refused = json!({"error": {"errCd": "E1", "errMsg": "No data"}});
+        let refused = json!({"error": {"errCd": NO_DATA, "errMsg": "No data"}});
         assert!(no_data(222, &refused).is_some());
         assert!(no_data(200, &refused).is_some());
         for status in [401, 429, 503] {
             assert!(no_data(status, &refused).is_none(), "{status}");
         }
         assert!(no_data(200, &answer(&[])).is_none());
+        // Any other refusal may pass, so it does not mean the end.
+        let other = json!({"error": {"errCd": "E1", "errMsg": "Try again"}});
+        for status in [200, 222] {
+            assert!(no_data(status, &other).is_none(), "{status}");
+            let read = crate::plugin::read_response(status, other.clone());
+            assert!(matches!(read, Err(BrokerError::Rejected(_))), "{status}");
+        }
 
         let decode = |v: &Value| decode(v, Timeframe::Minute1);
         assert!(decode(&answer(&[])).unwrap().is_empty());
