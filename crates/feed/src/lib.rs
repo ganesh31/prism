@@ -12,7 +12,7 @@
 
 mod candles;
 
-pub use candles::{CandleBuilder, DayTicks, GRACE, aggregate, day_stamp, whole_day};
+pub use candles::{CandleBuilder, DayTicks, GRACE, aggregate, day_stamp, to_minute, whole_day};
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
 use prism_calendar::{Calendar, Day, Segment};

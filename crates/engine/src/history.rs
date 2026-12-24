@@ -20,10 +20,12 @@ use axum::Json;
 use axum::extract::{Query, State, rejection::QueryRejection};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use chrono::{DateTime, Days, Duration, DurationRound, Months, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Days, Duration, Months, NaiveDate, NaiveTime, Utc};
 use prism_broker::{BrokerError, CandlePage, HistorySource};
 use prism_core::{Candle, Exchange, InstrumentKey, Timeframe, ist, ist_date};
-use prism_feed::{CandleBuilder, MarketHours, Subscriber, aggregate, day_stamp, whole_day};
+use prism_feed::{
+    CandleBuilder, MarketHours, Subscriber, aggregate, day_stamp, to_minute, whole_day,
+};
 use prism_store::{CandleStore, Coverage, StoreError, StoreResult};
 use serde::Deserialize;
 use serde_json::json;
@@ -241,7 +243,7 @@ impl History {
         let mut stored = self.stored(key, interval.source(), from, to).await?;
         match interval {
             Interval::Minutes(n) => {
-                self.add_current(key, &mut stored, to);
+                self.add_current(key, &mut stored, (from, to));
                 Ok(aggregate(&stored, n, |date| {
                     hours.session_on(key, date).map(|(open, _)| open)
                 }))
@@ -262,11 +264,25 @@ impl History {
                     return Ok(stored);
                 }
                 let ticks = self.inner.builder().day(key, date);
-                if !has_today {
+                if !has_today || unavailable {
                     let day = (day_start(Timeframe::Minute1, date), close);
                     let mut minutes = self.stored(key, Timeframe::Minute1, day.0, day.1).await?;
-                    self.add_current(key, &mut minutes, close);
-                    stored.extend(whole_day(date, &minutes));
+                    self.add_current(key, &mut minutes, day);
+                    let built = whole_day(date, &minutes);
+                    match (stored.last_mut().filter(|_| has_today), built) {
+                        // The stored day may be older than the minutes.
+                        (Some(c), Some(built)) => {
+                            c.high = c.high.max(built.high);
+                            c.low = c.low.min(built.low);
+                            // More volume means a later close.
+                            if built.volume > c.volume {
+                                c.volume = built.volume;
+                                c.close = built.close;
+                            }
+                        }
+                        (None, built) => stored.extend(built),
+                        (Some(_), None) => {}
+                    }
                 }
                 let candle = stored.last_mut().filter(|c| c.time == today);
                 if let (Some(c), Some(ticks)) = (candle, ticks) {
@@ -285,11 +301,19 @@ impl History {
         }
     }
 
-    /// Adds the minute being built to stored ones that end before `to`.
-    fn add_current(&self, key: &InstrumentKey, minutes: &mut Vec<Candle>, to: DateTime<Utc>) {
+    /// Adds the minute being built to the stored ones of `[from, to)`, if it
+    /// starts in there too.
+    fn add_current(
+        &self,
+        key: &InstrumentKey,
+        minutes: &mut Vec<Candle>,
+        (from, to): (DateTime<Utc>, DateTime<Utc>),
+    ) {
         let current = self.inner.builder().current(key);
         let newest = minutes.last().map(|c| c.time);
-        minutes.extend(current.filter(|c| c.time < to && newest.is_none_or(|n| n < c.time)));
+        minutes.extend(
+            current.filter(|c| from <= c.time && c.time < to && newest.is_none_or(|n| n < c.time)),
+        );
     }
 
     /// Stored candles with bar starts in `[from, to)`, oldest first.
@@ -509,11 +533,6 @@ impl Inner {
             open.is_none_or(|open| c.time >= open)
         });
     }
-}
-
-fn to_minute(t: DateTime<Utc>) -> DateTime<Utc> {
-    t.duration_trunc(Duration::minutes(1))
-        .expect("a minute fits any time")
 }
 
 /// Where a bar of `tf` on `date` can first start: IST midnight, or for a
@@ -1112,6 +1131,46 @@ pub(crate) mod tests {
         let evening = "2026-12-18T11:00:00Z";
         assert_eq!(d(evening, false).await[0].close, dec!(105));
         assert_eq!(d(evening, true).await[0].close, dec!(130));
+    }
+
+    #[tokio::test]
+    async fn an_old_stored_day_takes_in_the_minutes_since() {
+        let store = Store::open_in_memory().unwrap();
+        // Today's daily candle from earlier, then a restart without history.
+        let mut day = bar(utc("2026-12-18T00:00:00Z"), dec!(105));
+        day.volume = 10;
+        store
+            .upsert_candles(&infy(), Timeframe::Day1, &[day])
+            .await
+            .unwrap();
+        let mut later = bar(utc("2026-12-18T05:30:00Z"), dec!(150));
+        later.high = dec!(160);
+        later.volume = 500;
+        store.upsert_candles(&infy(), M1, &[later]).await.unwrap();
+        let h = service(Fake::new(vec![], 1), &store);
+        let now = "2026-12-18T06:30:00Z";
+        let c = on_the_18th(&h, Interval::Day, now, true).await.remove(0);
+        assert_eq!((c.high, c.close, c.volume), (dec!(160), dec!(150), 500));
+        // With history, the stored day is up to date.
+        let c = on_the_18th(&h, Interval::Day, now, false).await.remove(0);
+        assert_eq!((c.close, c.volume), (dec!(105), 10));
+    }
+
+    #[tokio::test]
+    async fn the_minute_being_built_stays_out_of_later_dates() {
+        let store = Store::open_in_memory().unwrap();
+        let h = service(Fake::new(vec![], 1), &store);
+        feed(&h, "2026-12-18T05:01:00Z", dec!(120), 5);
+        let now = utc("2026-12-18T05:01:10Z");
+        let of = async |day: &str| {
+            let from = day_start(M1, day.parse().unwrap());
+            let range = (from, from + Duration::days(1));
+            h.candles(&infy(), Interval::Minutes(1), range, now, false)
+                .await
+                .unwrap()
+                .len()
+        };
+        assert_eq!((of("2026-12-18").await, of("2026-12-19").await), (1, 0));
     }
 
     #[tokio::test]
