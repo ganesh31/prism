@@ -13,8 +13,9 @@
 //!   first), and requests are at least [`SEND_GAP`] apart.
 //! - An empty message every 30 s keeps the socket open.
 //!
-//! Two differences: silence counts as a stall only while a market is open,
-//! and the backoff starts over only once data arrives, so a server that
+//! Three differences: silence counts as a stall only while a market is open;
+//! a quote without a readable time is skipped, since its price may be old;
+//! and the backoff starts over only once a quote arrives, so a server that
 //! accepts and at once drops connections is not retried every second.
 //!
 //! The socket is not encrypted and a subscribe carries the session's app id
@@ -190,13 +191,58 @@ type OpenMarket = dyn Fn() -> bool + Send + Sync;
 /// Given each quote line, for test data (`--record-dir`).
 pub type QuoteRecorder = Box<dyn FnMut(&str) + Send>;
 
-/// The quote in `line` alone, or `None` for any other message. The rest of
-/// the line (Nuvama echoes parts of a request) is left out: a recording
-/// must not hold the app id key.
+/// The fields of a quote that a recording keeps: all that real quotes had on
+/// 24 Dec 2026, and all market data.
+const RECORDED_FIELDS: [&str; 35] = [
+    "aPr",
+    "aSz",
+    "altt",
+    "avgPrc",
+    "bPr",
+    "bSz",
+    "c",
+    "chg",
+    "chgp",
+    "futPrc",
+    "h",
+    "hCL",
+    "indCP",
+    "l",
+    "lCL",
+    "ltp",
+    "ltq",
+    "ltt",
+    "lut",
+    "mO",
+    "ntTrdVal",
+    "o",
+    "oI",
+    "oiChg",
+    "oiChgp",
+    "refLP",
+    "spotPrc",
+    "sym",
+    "symbol",
+    "tBQ",
+    "tSQ",
+    "ttlImbalance",
+    "vol",
+    "yHgh",
+    "yLw",
+];
+
+/// The [`RECORDED_FIELDS`] of the quote in `line`, or `None` for any other
+/// message. Everything else (Nuvama echoes parts of a request) is left out:
+/// a recording must not hold the app id key or account data.
 fn recordable(line: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(line).ok()?;
     let r = v.get("response")?;
-    let (kind, data) = (r.get("streaming_type")?, r.get("data")?);
+    let (kind, data) = (r.get("streaming_type")?, r.get("data")?.as_object()?);
+    let data: serde_json::Map<String, Value> = data
+        .iter()
+        .filter(|(k, _)| RECORDED_FIELDS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     (kind == "quote")
         .then(|| json!({ "response": { "streaming_type": kind, "data": data } }).to_string())
 }
@@ -364,6 +410,10 @@ impl Client {
                         return Ok(Ended::SessionOver);
                     }
                     write(&mut socket, "{}\n").await?;
+                    // The 180 s count from the open, not from before it.
+                    if !(self.market_open)() {
+                        last_heard = Instant::now();
+                    }
                     next_beat = Instant::now() + HEARTBEAT;
                 }
                 () = sleep_until(last_heard + STALL) => {
@@ -468,15 +518,20 @@ impl NuvamaFeed {
             let Some(instrument) = keys.get(&q.symbol).cloned() else {
                 return true;
             };
-            if q.time.is_none() && !std::mem::replace(&mut untimed, true) {
-                tracing::warn!(%instrument, "a Nuvama quote has no readable time; using the time it arrived");
-            }
+            // Its price may be hours old, so it must not value an order or
+            // build a candle.
+            let Some(time) = q.time else {
+                if !std::mem::replace(&mut untimed, true) {
+                    tracing::warn!(%instrument, "a Nuvama quote has no readable time; skipping these");
+                }
+                return true;
+            };
             // No reader is not an error.
             let _ = ticks.send(Tick {
                 instrument,
                 ltp: q.ltp,
                 volume: q.volume,
-                time: q.time.unwrap_or_else(Utc::now),
+                time,
             });
             true
         }
@@ -509,13 +564,24 @@ impl MarketData for NuvamaFeed {
     }
 
     /// Replaces the whole set. An instrument Nuvama does not list is left
-    /// out with a warning, so it cannot stop the others.
+    /// out with a warning, so it cannot stop the others. So are two that
+    /// share a streaming symbol: a quote would not say which it is for.
     async fn subscribe(&self, instruments: &[InstrumentKey]) -> BrokerResult<()> {
-        let mut keys = HashMap::new();
+        let mut keys: HashMap<String, InstrumentKey> = HashMap::new();
+        let mut shared = HashSet::new();
         for i in instruments {
             match self.tokens.broker_symbol(i) {
                 Some(symbol) => {
-                    keys.insert(symbol, i.clone());
+                    if let Some(other) = keys.insert(symbol.clone(), i.clone())
+                        && other != *i
+                    {
+                        let mut unlisted =
+                            self.unlisted.lock().unwrap_or_else(PoisonError::into_inner);
+                        if unlisted.insert(i.clone()) | unlisted.insert(other.clone()) {
+                            tracing::warn!(one = %other, two = %i, "Nuvama gives these the same streaming symbol; no live data for either");
+                        }
+                        shared.insert(symbol);
+                    }
                 }
                 None => {
                     let mut unlisted = self.unlisted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -525,6 +591,7 @@ impl MarketData for NuvamaFeed {
                 }
             }
         }
+        keys.retain(|symbol, _| !shared.contains(symbol));
         let wanted: BTreeSet<String> = keys.keys().cloned().collect();
         *self.keys.write().unwrap_or_else(PoisonError::into_inner) = keys;
         self.symbols.send_if_modified(|set| {
@@ -547,6 +614,7 @@ mod tests {
     use prism_core::Exchange;
     use rust_decimal_macros::dec;
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, duplex};
     use tokio::sync::mpsc;
 
@@ -637,7 +705,7 @@ mod tests {
 
     #[test]
     fn a_recording_keeps_the_quote_and_nothing_else() {
-        let line = r#"{"response":{"streaming_type":"quote","appID":"KEY-1","data":{"sym":"-29","ltp":"24000.05"}},"echo":{"appID":"KEY-1"}}"#;
+        let line = r#"{"response":{"streaming_type":"quote","appID":"KEY-1","data":{"sym":"-29","ltp":"24000.05","appID":"KEY-1","accId":"KEY-1"}},"echo":{"appID":"KEY-1"}}"#;
         let kept = recordable(line.as_bytes()).unwrap();
         assert!(!kept.contains("KEY-1"), "{kept}");
         assert_eq!(decode(kept.as_bytes()), decode(line.as_bytes()));
@@ -666,6 +734,7 @@ mod tests {
         servers: mpsc::UnboundedReceiver<(Instant, Server)>,
         refuse: Arc<Mutex<VecDeque<()>>>,
         attempts: Arc<Mutex<Vec<Instant>>>,
+        market_open: Arc<AtomicBool>,
     }
 
     type Server = BufReader<DuplexStream>;
@@ -677,6 +746,7 @@ mod tests {
                 "NIFTY" => Some("-29".into()),
                 "INFY" => Some("1594_NSE".into()),
                 "TCS" => Some("11536_NSE".into()),
+                "TWIN1" | "TWIN2" => Some("7_NSE".into()),
                 _ => None,
             }
         }
@@ -692,7 +762,10 @@ mod tests {
     }
 
     fn rig(market_open: bool, refusals: usize) -> Rig {
-        let (feed, client) = NuvamaFeed::build(Arc::new(Tokens), move |_, _| market_open);
+        let market_open = Arc::new(AtomicBool::new(market_open));
+        let open = market_open.clone();
+        let in_session = move |_: &InstrumentKey, _| open.load(Ordering::Relaxed);
+        let (feed, client) = NuvamaFeed::build(Arc::new(Tokens), in_session);
         let (tx, servers) = mpsc::unbounded_channel();
         let refuse = Arc::new(Mutex::new(VecDeque::from(vec![(); refusals])));
         let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -716,6 +789,7 @@ mod tests {
             servers,
             refuse,
             attempts,
+            market_open,
         }
     }
 
@@ -925,6 +999,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn silence_counts_from_the_open() {
+        let mut rig = rig(false, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["NIFTY"]).await;
+        let (_, _server) = rig.servers.recv().await.unwrap();
+        // 170 s into a check when the market opens.
+        sleep(Duration::from_secs(3600 + 170)).await;
+        rig.market_open.store(true, Ordering::Relaxed);
+        let open = Instant::now();
+        let (again, _server) = rig.servers.recv().await.unwrap();
+        // Within one 30 s heartbeat of 180 s, then the first backoff.
+        let waited = (again - open).as_secs();
+        assert!((150..=181).contains(&waited), "{waited}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn instruments_sharing_a_streaming_symbol_get_no_ticks() {
+        let mut rig = rig(true, 0);
+        rig.feed.use_session(&login());
+        rig.want(&["TWIN1", "INFY", "TWIN2"]).await;
+        let mut server = rig.server().await;
+        assert_eq!(request(&mut server).await, subscribe(&["1594_NSE"]));
+        // The same instrument twice is no conflict, nor is one of the two.
+        rig.want(&["TWIN1", "TWIN1"]).await;
+        assert_eq!(request(&mut server).await, subscribe(&["7_NSE"]));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_backoff_doubles_to_30_seconds_until_data_arrives() {
         let mut rig = rig(true, 7);
         rig.feed.use_session(&login());
@@ -989,9 +1091,11 @@ mod tests {
         let mut server = rig.server().await;
         request(&mut server).await;
         let other = infy().replace("1594_NSE", "11536_NSE");
+        let untimed = infy().replace("24 Dec 2026", "--");
+        assert_eq!(decode(untimed.as_bytes()).unwrap().time, None);
         server
             .get_mut()
-            .write_all(format!("{other}\n{}\n", infy()).as_bytes())
+            .write_all(format!("{other}\n{untimed}\n{}\n", infy()).as_bytes())
             .await
             .unwrap();
         let tick = ticks.recv().await.unwrap();
