@@ -80,8 +80,7 @@ impl HistorySource for NuvamaHistory {
             .send()
             .await
             .map_err(network)?;
-        let status = answer.status().as_u16();
-        let text = answer.text().await.map_err(network)?;
+        let (status, text) = self.account.read_text(session, answer).await?;
         let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
 
         if let Some(record) = &self.record {
