@@ -98,6 +98,10 @@ impl CandleBuilder {
         // what a minute did.
         let old_news = first && minute + Duration::minutes(1) + GRACE <= now;
         if tick.time < open || old_news {
+            if old_news {
+                // So the same quote sent again builds nothing either.
+                live.finished = Some(minute);
+            }
             live.total = live.total.max(tick.volume);
             return done;
         }
@@ -451,6 +455,10 @@ mod tests {
         let old = tick(utc("2026-12-23T04:32:10Z"), dec!(105), 50);
         let before = b.push(&old, now).unwrap();
         assert_eq!(before.time, utc("2026-12-22T09:00:00Z"));
+        assert_eq!(b.current(&infy()), None);
+        assert_eq!(b.day(&infy(), "2026-12-23".parse().unwrap()), None);
+        // Sent twice, it still builds nothing.
+        assert_eq!(b.push(&old, now), None);
         assert_eq!(b.current(&infy()), None);
         assert_eq!(b.day(&infy(), "2026-12-23".parse().unwrap()), None);
         // It still says what the next trade's volume counts from.
