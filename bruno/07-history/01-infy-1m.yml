@@ -17,10 +17,11 @@ runtime:
     - type: tests
       code: |-
         test("minutes in order, or the stored ones with a warning", () => {
-          const { data, warning } = res.body;
+          const { data, warning, filling } = res.body;
           if (warning) {
             expect(warning).to.equal("History unavailable, showing stored data");
-          } else {
+          } else if (!filling) {
+            // A slow first page can leave an empty answer.
             expect(data).to.not.be.empty;
           }
           data.forEach((c, i) => {

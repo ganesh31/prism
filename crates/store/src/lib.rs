@@ -49,6 +49,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../migrations/0001_candles_and_settings.sql")),
         M::up(include_str!("../migrations/0002_instruments.sql")),
         M::up(include_str!("../migrations/0003_history_coverage.sql")),
+        M::up(include_str!("../migrations/0004_coverage_checked.sql")),
     ])
 }
 
@@ -164,6 +165,8 @@ pub struct Coverage {
     /// The start of the newest bar history gave. It may have been fetched
     /// before it was final, so the next fetch starts with it.
     pub last: DateTime<Utc>,
+    /// When that bar was read; `None` if an older version saved this.
+    pub checked: Option<DateTime<Utc>>,
 }
 
 /// Where candles are kept. SQLite now; a DuckDB store can replace it with
@@ -418,16 +421,17 @@ impl CandleStore for Store {
         let tf = timeframe_code(timeframe);
         self.run(move |c| {
             c.query_row(
-                "SELECT from_time, last_time FROM history_coverage
+                "SELECT from_time, last_time, checked_time FROM history_coverage
                  WHERE instrument = ?1 AND timeframe = ?2",
                 params![key, tf],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?)),
             )
             .optional()?
-            .map(|(from, last)| {
+            .map(|(from, last, checked)| {
                 Ok(Coverage {
                     from: from_ms(from)?,
                     last: from_ms(last)?,
+                    checked: checked.map(from_ms).transpose()?,
                 })
             })
             .transpose()
@@ -445,11 +449,19 @@ impl CandleStore for Store {
         let tf = timeframe_code(timeframe);
         self.run(move |c| {
             c.execute(
-                "INSERT INTO history_coverage (instrument, timeframe, from_time, last_time)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO history_coverage 
+                   (instrument, timeframe, from_time, last_time, checked_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (instrument, timeframe) DO UPDATE SET
-                   from_time = excluded.from_time, last_time = excluded.last_time",
-                params![key, tf, to_ms(coverage.from), to_ms(coverage.last)],
+                   from_time = excluded.from_time, last_time = excluded.last_time,
+                   checked_time = excluded.checked_time",
+                params![
+                    key,
+                    tf,
+                    to_ms(coverage.from),
+                    to_ms(coverage.last),
+                    coverage.checked.map(to_ms)
+                ],
             )?;
             Ok(())
         })
@@ -689,9 +701,12 @@ mod tests {
         let mut c = Coverage {
             from: t("2026-12-17T18:30:00Z"),
             last: t("2026-12-18T09:59:00Z"),
+            checked: None,
         };
         store.save_coverage(&infy, m1, c).await.unwrap();
+        assert_eq!(store.coverage(&infy, m1).await.unwrap(), Some(c));
         c.from = t("2026-12-10T18:30:00Z");
+        c.checked = Some(t("2026-12-18T10:05:00Z"));
         store.save_coverage(&infy, m1, c).await.unwrap();
         assert_eq!(store.coverage(&infy, m1).await.unwrap(), Some(c));
         assert_eq!(store.coverage(&infy, d1).await.unwrap(), None);
