@@ -1,10 +1,13 @@
 # Nuvama answers
 
-Answers from Nuvama's API, redacted, for the `prism-broker-nuvama` unit
-tests. Each file is `{"status", "app_id_key", "body"}`: the HTTP status, the
+Answers from Nuvama's API, without secrets or account data, for the
+`prism-broker-nuvama` unit tests.
+
+Each login file is `{"status", "app_id_key", "body"}`: the HTTP status, the
 `AppIdKey` response header and the JSON body. Every string and number in the
 body is replaced except `accTyp`, `errCd`, `errMsg` and `success`, and the
-header is replaced too (`login::redact_for_fixture`).
+header is replaced too (`login::redact_for_fixture`). Market data has its own
+rules, below: its prices and volumes are real.
 
 | File | What |
 |---|---|
@@ -45,8 +48,8 @@ cargo run -p prism-engine -- --record-dir /tmp/nuvama \
   --watch NSE_INDEX:NIFTY --watch NSE:INFY
 ```
 
-Every quote line is added to `ticks.jsonl`: only `streaming_type` and `data`,
-never the request or its app id key. New lines go after the ones already there,
+Every quote line is added to `ticks.jsonl`: only `streaming_type` and the
+listed fields of `data`, never the request or its app id key. New lines go after the ones already there,
 and the index alone sends about 500 a minute, so record to another directory
 and copy a short stretch. Read it before committing it.
 

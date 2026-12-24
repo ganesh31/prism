@@ -1,6 +1,6 @@
 # Prism MVP tickets
 
-40 tickets in six milestones, in build order; each names the spec section it implements and the tickets it waits on.
+41 tickets in six milestones, in build order; each names the spec section it implements and the tickets it waits on.
 
 ## M1 · Foundations
 
@@ -66,6 +66,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-17 | Charges: dated Dhan rate file, per-fill breakdown for four segments | Charges and P&L | P-13 | To do |
 | P-18 | P&L per broker: realised, unrealised, gross, charges, net, day total; fills stored for the tax ledger | Charges and P&L | P-17 | To do |
 | P-40 | Exact prices from JSON numbers: broker prices sent as numbers become `Decimal` without passing through `f64` (for example `serde_json`'s `arbitrary_precision`, which changes numbers in every crate, so check them all) | Charges and P&L | P-08 | To do |
+| P-41 | Best bid and ask on ticks where Nuvama sends them: `bPr` and `aPr` in the `quote` type, zero for an index | Nuvama data | P-08 | To do |
 
 **Build order:** P-37 first: it replaces the M1 OMS order book and slot picker (ADR-0004, ADR-0005) before the paper broker and Dhan adapter build on them.
 
