@@ -347,22 +347,78 @@ pub struct OrderModify {
     pub price: Option<Decimal>,
     pub trigger_price: Option<Decimal>,
     pub quantity: Option<u32>,
+    pub expect: OrderExpect,
+}
+
+/// What the sender of a modify says the order is. Nothing here can be
+/// changed, so a difference refuses the modify.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrderExpect {
+    pub symbol: Option<String>,
+    pub exchange: Option<Exchange>,
+    pub side: Option<Side>,
+    pub product: Option<Product>,
+    pub order_type: Option<OrderType>,
+}
+
+impl OrderExpect {
+    /// The first field, by its OpenAlgo name, in which `req` is different.
+    fn differs_from(&self, req: &OrderRequest) -> Option<&'static str> {
+        fn differs<T: PartialEq>(expected: &Option<T>, actual: &T) -> bool {
+            expected.as_ref().is_some_and(|e| e != actual)
+        }
+        [
+            ("symbol", differs(&self.symbol, &req.instrument.symbol)),
+            (
+                "exchange",
+                differs(&self.exchange, &req.instrument.exchange),
+            ),
+            ("action", differs(&self.side, &req.side)),
+            ("product", differs(&self.product, &req.product)),
+            ("pricetype", differs(&self.order_type, &req.order_type)),
+        ]
+        .into_iter()
+        .find_map(|(field, differs)| differs.then_some(field))
+    }
 }
 
 impl OrderModify {
-    /// The request as it stands after this change.
-    pub fn apply_to(&self, req: &OrderRequest) -> OrderRequest {
-        let mut out = req.clone();
-        if let Some(p) = self.price {
-            out.price = Some(p);
+    /// The request as it stands after this change, or why the change cannot
+    /// be made. A price of 0 means "does not apply", as in OpenAlgo; where
+    /// the order needs that price, [`OrderRequest::validate`] refuses it.
+    pub fn apply_to(&self, req: &OrderRequest) -> Result<OrderRequest, String> {
+        if self.price.is_none() && self.trigger_price.is_none() && self.quantity.is_none() {
+            return Err("give a price, trigger_price or quantity to change".into());
         }
-        if let Some(t) = self.trigger_price {
-            out.trigger_price = Some(t);
+        if let Some(field) = self.expect.differs_from(req) {
+            return Err(format!(
+                "the order has another {field}: only price, trigger_price and quantity can change"
+            ));
         }
-        if let Some(q) = self.quantity {
-            out.quantity = q;
-        }
-        out
+        let (priced, stops) = match req.order_type {
+            OrderType::Market => (false, false),
+            OrderType::Limit => (true, false),
+            OrderType::StopLoss => (true, true),
+            OrderType::StopLossMarket => (false, true),
+        };
+        let changed =
+            |new: Option<Decimal>, current: Option<Decimal>, has: bool, name: &str| match new {
+                None => Ok(current),
+                Some(p) if has => Ok(Some(p)),
+                Some(p) if p.is_zero() => Ok(current),
+                Some(_) => Err(format!("this order type has no {name} to change")),
+            };
+        Ok(OrderRequest {
+            price: changed(self.price, req.price, priced, "price")?,
+            trigger_price: changed(
+                self.trigger_price,
+                req.trigger_price,
+                stops,
+                "trigger_price",
+            )?,
+            quantity: self.quantity.unwrap_or(req.quantity),
+            ..req.clone()
+        })
     }
 }
 
@@ -453,6 +509,117 @@ mod tests {
             validity: Validity::Day,
             strategy: None,
         }
+    }
+
+    fn priced(price: Decimal, trigger_price: Decimal) -> OrderModify {
+        OrderModify {
+            price: Some(price),
+            trigger_price: Some(trigger_price),
+            ..OrderModify::default()
+        }
+    }
+
+    fn limit_100() -> OrderRequest {
+        OrderRequest {
+            price: Some(dec!(100)),
+            ..req(OrderType::Limit)
+        }
+    }
+
+    #[test]
+    fn a_modify_changes_only_prices_and_quantity() {
+        let order = limit_100();
+        let same = OrderExpect {
+            symbol: Some("INFY".into()),
+            exchange: Some(Exchange::Nse),
+            side: Some(Side::Buy),
+            product: Some(Product::Cnc),
+            order_type: Some(OrderType::Limit),
+        };
+        let change = |expect: OrderExpect| OrderModify {
+            price: Some(dec!(101)),
+            // OpenAlgo's "does not apply".
+            trigger_price: Some(dec!(0)),
+            quantity: Some(2),
+            expect,
+        };
+        let out = change(same.clone()).apply_to(&order).unwrap();
+        let expected = OrderRequest {
+            price: Some(dec!(101)),
+            quantity: 2,
+            ..order.clone()
+        };
+        assert_eq!(out, expected);
+
+        let differs = [
+            (
+                "symbol",
+                OrderExpect {
+                    symbol: Some("TCS".into()),
+                    ..same.clone()
+                },
+            ),
+            (
+                "exchange",
+                OrderExpect {
+                    exchange: Some(Exchange::Bse),
+                    ..same.clone()
+                },
+            ),
+            (
+                "action",
+                OrderExpect {
+                    side: Some(Side::Sell),
+                    ..same.clone()
+                },
+            ),
+            (
+                "product",
+                OrderExpect {
+                    product: Some(Product::Mis),
+                    ..same.clone()
+                },
+            ),
+            (
+                "pricetype",
+                OrderExpect {
+                    order_type: Some(OrderType::Market),
+                    ..same
+                },
+            ),
+        ];
+        for (field, expect) in differs {
+            let err = change(expect).apply_to(&order).unwrap_err();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_modify_needs_something_to_change() {
+        assert!(OrderModify::default().apply_to(&limit_100()).is_err());
+    }
+
+    #[test]
+    fn a_price_the_order_type_lacks_is_refused() {
+        let zero = Decimal::ZERO;
+        let trigger = priced(dec!(100), dec!(99));
+        assert!(trigger.apply_to(&limit_100()).is_err());
+        let market = req(OrderType::Market);
+        assert!(priced(dec!(5), zero).apply_to(&market).is_err());
+        assert_eq!(priced(zero, zero).apply_to(&market), Ok(market));
+        let slm = OrderRequest {
+            trigger_price: Some(dec!(99)),
+            ..req(OrderType::StopLossMarket)
+        };
+        assert!(priced(dec!(5), dec!(98)).apply_to(&slm).is_err());
+        let moved = priced(zero, dec!(98)).apply_to(&slm).unwrap();
+        assert_eq!((moved.price, moved.trigger_price), (None, Some(dec!(98))));
+    }
+
+    #[test]
+    fn zero_does_not_clear_a_price_the_order_needs() {
+        let out = priced(dec!(0), dec!(0)).apply_to(&limit_100()).unwrap();
+        assert!(out.validate().is_err());
     }
 
     fn future(expiry: NaiveDate) -> Instrument {
@@ -548,7 +715,7 @@ mod tests {
             price: Some(dec!(101)),
             ..OrderModify::default()
         };
-        let out = m.apply_to(&r);
+        let out = m.apply_to(&r).unwrap();
         assert_eq!(out.price, Some(dec!(101)));
         assert_eq!(out.trigger_price, Some(dec!(99)));
         assert_eq!(out.quantity, 1);

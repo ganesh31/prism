@@ -371,7 +371,9 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
     use prism_broker::BrokerError as B;
     let (status, code) = match &e {
         OmsError::Halted => (StatusCode::SERVICE_UNAVAILABLE, "kill_switch"),
-        OmsError::Risk(RiskError::PartLot { .. }) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        OmsError::Risk(RiskError::PartLot { .. } | RiskError::Invalid(_)) => {
+            (StatusCode::BAD_REQUEST, "invalid_request")
+        }
         OmsError::Risk(_) => (StatusCode::UNPROCESSABLE_ENTITY, "risk_limit"),
         OmsError::NotActive { .. } => (StatusCode::CONFLICT, "broker_not_active"),
         OmsError::NotFound(_) => (StatusCode::NOT_FOUND, "order_not_found"),
@@ -761,6 +763,9 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "invalid_request");
         assert!(body.get("limit").is_none());
+        let (status, Json(body)) = oms_error(RiskError::Invalid("x".into()).into());
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_request");
         let (_, Json(body)) = oms_error(RiskError::NoPrice.into());
         assert_eq!(body["code"], "risk_limit");
         assert!(body.get("limit").is_none());

@@ -347,7 +347,13 @@ impl Oms {
         }
         let (route, replay) = self.route_for(broker)?;
         let mut order = self.open_order(route.as_ref(), orderid).await?;
-        let updated = change.apply_to(&order.request);
+        // It may have been turned on during the read.
+        if self.is_halted() {
+            return Err(OmsError::Halted);
+        }
+        let updated = change
+            .apply_to(&order.request)
+            .map_err(RiskError::Invalid)?;
         self.check(&updated, replay.as_ref())?;
         route.modify_order(orderid, &updated).await?;
         order.request = updated;
@@ -1133,6 +1139,25 @@ mod tests {
             oms.cancel("sandbox", &id).await,
             Err(OmsError::NotOpen(OrderStatus::Cancelled))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_modify_is_not_sent_once_the_kill_switch_is_on() {
+        let broker = Resting::new("sandbox");
+        let oms = Oms::new(broker.clone(), RiskLimits::default());
+        let id = broker.add_outside_order(limit_buy(3, dec!(50)));
+        *broker.reads.lock().unwrap() = Reads::Slow(Duration::from_secs(1));
+        let change = OrderModify {
+            price: Some(dec!(51)),
+            ..OrderModify::default()
+        };
+        // Turned on while the order book is being read.
+        let (modified, ()) = tokio::join!(oms.modify("sandbox", &id, &change), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            oms.halt();
+        });
+        assert!(matches!(modified, Err(OmsError::Halted)));
+        assert!(broker.modified.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
