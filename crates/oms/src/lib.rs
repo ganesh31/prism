@@ -9,12 +9,14 @@
 
 mod active;
 mod paper;
+mod pnl;
 mod risk;
 
 pub use active::{ActiveBroker, ActiveError, BrokerSettings, Switch};
 pub use paper::{
     DayTimes, PAPER_ID, PaperBroker, PaperHours, PaperPlugin, REPLAY_ID, ReplayDay, paper_day,
 };
+pub use pnl::{DayPnl, PositionRow, Positions};
 pub use risk::{Exceeded, RiskError, RiskLimits};
 
 use prism_broker::{BrokerError, ExecutionBroker, Tradability};
@@ -80,15 +82,7 @@ pub struct OrderRow {
     pub order: BrokerOrder,
 }
 
-/// One position, with the broker that holds it.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct PositionRow {
-    pub broker: &'static str,
-    #[serde(flatten)]
-    pub position: Position,
-}
-
-/// An order or position book, with the broker it was read from: a switch or
+/// An order book, with the broker it was read from: a switch or
 /// a replay may have changed the route since.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Book<T> {
@@ -387,16 +381,21 @@ impl Oms {
         })
     }
 
-    /// The route's positions.
-    pub async fn positions(&self) -> Result<Book<PositionRow>, OmsError> {
-        let route = self.broker();
+    /// The route's positions, each valued at the last price, and their total.
+    pub async fn positions(&self) -> Result<Positions, OmsError> {
+        let (route, replay) = self.route();
+        let prices = replay.as_ref().map_or(&self.prices, |r| &r.prices);
         let broker = route.id();
         let positions = self.read(route.positions()).await?.into_iter();
-        Ok(Book {
+        let value = |position: Position| {
+            let price = prices.latest(&position.instrument);
+            PositionRow::new(broker, position, price)
+        };
+        let rows: Vec<_> = positions.map(value).collect();
+        Ok(Positions {
             broker,
-            rows: positions
-                .map(|position| PositionRow { broker, position })
-                .collect(),
+            total: DayPnl::of(&rows),
+            rows,
         })
     }
 
@@ -487,6 +486,7 @@ pub(crate) mod testing {
     pub struct Resting {
         pub id: &'static str,
         pub orders: Mutex<Vec<BrokerOrder>>,
+        pub held: Mutex<Vec<Position>>,
         pub modified: Mutex<Vec<OrderRequest>>,
         pub cancelled: Mutex<Vec<BrokerOrderId>>,
         /// The next place fails with this error.
@@ -503,6 +503,7 @@ pub(crate) mod testing {
             Arc::new(Self {
                 id,
                 orders: Mutex::default(),
+                held: Mutex::default(),
                 modified: Mutex::default(),
                 cancelled: Mutex::default(),
                 fail_next: Mutex::default(),
@@ -610,7 +611,7 @@ pub(crate) mod testing {
         }
         async fn positions(&self) -> BrokerResult<Vec<Position>> {
             self.read().await?;
-            Ok(vec![])
+            Ok(self.held.lock().unwrap().clone())
         }
         fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
             self.updates.subscribe()
@@ -735,6 +736,48 @@ mod tests {
         fn last_price(&self, _: &InstrumentKey) -> Option<Decimal> {
             Some(self.0)
         }
+    }
+
+    /// A price too old for an order.
+    struct Old(Decimal);
+    impl LastPrice for Old {
+        fn last_price(&self, _: &InstrumentKey) -> Option<Decimal> {
+            None
+        }
+        fn latest(&self, _: &InstrumentKey) -> Option<Decimal> {
+            Some(self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replays_positions_are_valued_at_its_prices() {
+        let infy = |net_quantity, average_price| Position {
+            instrument: limit_buy(1, dec!(1)).instrument,
+            product: prism_core::Product::Cnc,
+            net_quantity,
+            average_price,
+            last_price: None,
+            realized_pnl: dec!(0),
+        };
+        let sandbox = Resting::new("sandbox");
+        *sandbox.held.lock().unwrap() = vec![infy(100, dec!(50))];
+        let prices = Arc::new(Old(dec!(45)));
+        let oms = Oms::new(sandbox, RiskLimits::default()).with_prices(prices);
+        let usual = oms.positions().await.unwrap();
+        assert_eq!((usual.broker, usual.rows.len()), ("sandbox", 1));
+        assert_eq!(usual.rows[0].position.last_price, Some(dec!(45)));
+        assert_eq!(usual.total.pnl, dec!(-500));
+
+        let played = Resting::new(REPLAY_ID);
+        *played.held.lock().unwrap() = vec![infy(10, dec!(100))];
+        oms.set_replay(Some(ReplayRoute {
+            broker: played,
+            ..replay_of(infy(1, dec!(1)).instrument, dec!(110))
+        }));
+        let replay = oms.positions().await.unwrap();
+        assert_eq!((replay.broker, replay.rows.len()), (REPLAY_ID, 1));
+        assert_eq!(replay.rows[0].pnl, Some(dec!(100)));
+        assert_eq!(replay.total.pnl, dec!(100));
     }
 
     fn replay_of(instrument: InstrumentKey, price: Decimal) -> ReplayRoute {

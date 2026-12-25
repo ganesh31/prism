@@ -26,9 +26,9 @@ pub struct PaperOrder {
 /// A position in the paper broker's book.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaperPosition {
-    /// `realized_pnl` is that of the day it was last traded.
-    /// Its `last_price` is the last seen in a session, to close at when no
-    /// tick comes.
+    /// Its `realized_pnl` is that of the day it was last traded, its
+    /// `last_price` the last seen in a session, to close at when no tick
+    /// comes.
     pub position: Position,
     /// IST day of the last fill.
     pub traded: NaiveDate,
