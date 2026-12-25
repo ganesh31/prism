@@ -98,7 +98,7 @@ Every broker is a plugin that declares what it can do. Prism is logged in to one
 **Active broker and paper mode**
 
 - The **active broker** is the one broker logged in for orders; its order book, positions and trades are what Prism shows. Changing broker means logging in to another one, which logs the old one out and stops its feed.
-- Before that login, if orders are open at the current broker, the app warns that they keep running there but leave Prism's view, and asks you to confirm.
+- Before that login, if orders are open at the current broker, the app warns that they keep running there but leave Prism's view, and asks you to confirm. The engine enforces it: without `confirm`, such a switch is refused with `open_orders` and their number, and so is one whose current order book cannot be read. With `confirm` the book is not read, so a broker that is down can always be left. New orders wait while a switch is made.
 - **Paper mode** sends orders to the paper broker instead, and Prism then shows paper's books. With no active broker, Prism is in paper mode.
 - In the MVP Nuvama is the data source in every mode, because the Dhan sandbox has no market data and Nuvama may not take orders. In Phase 2 the active broker supplies its own data.
 - The choice is saved as the `broker` settings row (active broker id, paper mode). A saved broker that is logged out at startup stays saved; Prism runs in paper mode until you log in.
@@ -462,16 +462,16 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | --- | --- | --- |
 | GET | `/health` | Engine, feed and broker status |
 | POST | `/api/v1/placeorder` | Place an order (OpenAlgo body) |
-| POST | `/api/v1/modifyorder` | Change price, trigger or quantity |
-| POST | `/api/v1/cancelorder` | Cancel one order |
+| POST | `/api/v1/modifyorder` | Change price, trigger or quantity (OpenAlgo body plus `broker`) |
+| POST | `/api/v1/cancelorder` | Cancel one order (OpenAlgo body plus `broker`), also while the kill switch is on |
 | GET | `/api/v1/orderbook` | Today's orders at the active broker (or paper) |
-| GET | `/api/v1/tradebook` | Today's fills at the active broker (or paper) |
+| GET | `/api/v1/tradebook` | Today's fills at the active broker (or paper), one row per filled order |
 | GET | `/api/v1/positionbook` | Positions with realised and unrealised P&L, and the day total, at the active broker (or paper) |
 | GET | `/api/v1/history` | Candles for instrument, timeframe and range (from P-09) |
 | GET | `/api/v1/search` | Symbol search (from P-06) |
 | GET, PUT | `/api/v1/watchlists` | Read and save watchlists |
-| GET, PUT | `/api/v1/settings` | Risk limits, trading settings, paper mode |
-| POST | `/api/v1/killswitch` | Turn the kill switch on or off |
+| GET, PUT | `/api/v1/settings` | Risk limits, active broker, paper mode (trading settings from P-32) |
+| GET, POST | `/api/v1/killswitch` | Read the kill switch; turn it on or off |
 | POST | `/api/v1/replay` | Start, play, pause, step, set speed, stop (from P-12) |
 | GET | `/api/v1/replay` | How the replay stands, and the days an instrument can be replayed on |
 | POST | `/api/v1/login/{broker}` | Start a broker's login: record the pending login, answer with the login page (Nuvama from P-07) |
@@ -479,9 +479,20 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | POST | `/api/v1/login/{broker}/confirm` | Use the account you were shown, or decline it |
 | GET | `/{broker}/callback` | Login redirect target (Nuvama from P-07) |
 
+**Order requests** (P-19)
+
+- Quantities and prices may be JSON numbers, as OpenAlgo sends them, or strings. A quantity that is not a whole number is refused, never cut down.
+- `modifyorder` needs `orderid`, `broker` and at least one of `price`, `trigger_price` and `quantity`; one left out keeps its value. A price of 0 means "does not apply", as in OpenAlgo, and is refused where the order type needs that price; so is a price the order type does not have. The other OpenAlgo fields (`symbol`, `exchange`, `action`, `product`, `pricetype`) are optional, but one that differs from the order is refused with `invalid_request`: only price, trigger price and quantity can change.
+- A modify checks the kill switch again after reading the order book, just before it is sent.
+- An order that is no longer open cannot be cancelled again: `order_not_open`. (OpenAlgo's docs call that a success.)
+
+**Trade book:** one row per order with a fill: instrument, side, product, filled quantity, average price, trade value (to the paisa) and the time, newest first. OpenAlgo has one row per fill; the MVP has no partial fills, so for paper it is the same. The rows come from the order book, whose orders now say when they last changed (`updated_at`), so Dhan needs no second request. Dhan's times come with P-14.
+
+**Settings:** `GET` answers with `risk` (the four limits) and `broker` (`active`, `paper_mode`, and `orders_to`, where orders go now, replay aside: paper while the active broker is logged out). `PUT` takes any part of those, except `orders_to`, plus `confirm`. Everything is checked before anything changes; an unknown field and a limit that is not above zero are refused. A new limit is saved first and applies from the next order or modify, without a restart.
+
 **WebSocket** at `/ws`: the client subscribes to instruments and receives `tick`, `candle` (each finished 1m), `order` (every order update), `position`, `risk` (limit breach or kill switch change) and `status` (feed and broker health) messages, all JSON with a `type` field.
 
-**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`.
+**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `invalid_request` (also for a body that cannot be read), `order_not_found`, `order_not_open`, `open_orders`, `not_logged_in`, `unknown_broker`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`.
 
 **Acceptance:** unit tests cover request parsing, the API key check and the error codes for each endpoint.
 
