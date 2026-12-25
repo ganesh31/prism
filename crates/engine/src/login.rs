@@ -215,7 +215,7 @@ pub async fn nuvama_callback(
 /// What the browser shows after the redirect.
 fn page(status: StatusCode, message: &str) -> (StatusCode, Html<String>) {
     let title = match status {
-        StatusCode::ACCEPTED => "Confirm this login in Prism",
+        StatusCode::ACCEPTED => "Confirm this login",
         s if s.is_success() => "Logged in to Nuvama",
         _ => "Nuvama login not completed",
     };
@@ -329,9 +329,9 @@ fn settle(
 }
 
 /// The account itself is shown only where you confirm it.
-const CONFIRM: &str = "This is not the Nuvama account Prism used last. Go back to Prism, or to the \
-     terminal where you started this login, and confirm the account there. Nothing is stored until \
-     you do.";
+const CONFIRM: &str = "This is not the Nuvama account Prism used last. Go back to where you \
+     started this login, in Prism or in the terminal, and confirm the account there. Nothing is \
+     stored until you do.";
 
 /// Stores the session, then starts using it.
 fn publish(st: &crate::AppState, session: &NuvamaSession) -> prism_secrets::SecretResult<()> {
@@ -628,17 +628,14 @@ mod tests {
     }
 
     #[test]
-    fn the_callback_page_sends_you_back_to_the_app() {
+    fn the_callback_page_sends_you_back_to_where_you_started() {
         let st = crate::tests::state("k");
         let (a, _) = st.pending.start(NUVAMA_ID, Utc::now);
         let (status, message) = settle(&st, a, session("ACC1"));
         let (_, Html(shown)) = page(status, &message);
+        assert!(shown.contains("<h1>Confirm this login</h1>"), "{shown}");
         assert!(
-            shown.contains("<h1>Confirm this login in Prism</h1>"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("Go back to Prism, or to the terminal where you started this login, and confirm the account there."),
+            shown.contains("Go back to where you started this login, in Prism or in the terminal, and confirm the account there."),
             "{shown}"
         );
         assert!(!shown.contains("ACC1"));
