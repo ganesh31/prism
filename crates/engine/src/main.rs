@@ -64,6 +64,9 @@ struct AppState {
     replay: replay::Replay,
     /// What the app hears at `/ws`.
     live: live::Live,
+    /// Every broker, to report its session.
+    brokers: Registry,
+    symbol_health: symbol_master::Health,
 }
 
 type Shared = Arc<AppState>;
@@ -210,9 +213,10 @@ async fn main() -> anyhow::Result<()> {
     // orders and search work from the start.
     let (symbols, mut downloaded_at) = symbol_master::load(&store)?;
     let http = reqwest::Client::new();
+    let symbol_health = symbol_master::Health::default();
     let mut startup_failed = false;
     if downloaded_at.is_none() {
-        match symbol_master::download(&store, &symbols, &http).await {
+        match symbol_master::download(&store, &symbols, &http, &symbol_health).await {
             Ok(at) => downloaded_at = Some(at),
             Err(e) => {
                 startup_failed = true;
@@ -227,6 +231,7 @@ async fn main() -> anyhow::Result<()> {
         store.clone(),
         symbols.clone(),
         http,
+        symbol_health.clone(),
         downloaded_at,
         symbol_master::first_wait(startup_failed),
     ));
@@ -294,7 +299,7 @@ async fn main() -> anyhow::Result<()> {
     // row keeps your choice until you change it.
     let saved: BrokerSettings = store.load_settings()?;
     let saver = store.clone();
-    let active = ActiveBroker::restore(registry, saved, &oms)
+    let active = ActiveBroker::restore(registry.clone(), saved, &oms)
         .with_saver(move |s| saver.save_settings(s).map_err(|e| e.to_string()));
     tracing::info!(
         orders_to = oms.broker().id(),
@@ -316,6 +321,8 @@ async fn main() -> anyhow::Result<()> {
         history,
         replay,
         live: hub.clone(),
+        brokers: registry.clone(),
+        symbol_health,
     });
     let st = state.clone();
     let paper_book = paper.clone();
@@ -700,7 +707,7 @@ mod tests {
         let oms = Oms::new(paper.clone(), RiskLimits::default());
         let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
         let active = tokio::sync::Mutex::new(ActiveBroker::restore(
-            registry,
+            registry.clone(),
             BrokerSettings::default(),
             &oms,
         ));
@@ -717,6 +724,8 @@ mod tests {
             history: history::tests::nothing(),
             replay: replay::tests::nothing(),
             live: live::Live::new(Arc::default()),
+            brokers: registry,
+            symbol_health: Default::default(),
         }
     }
 

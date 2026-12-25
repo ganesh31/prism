@@ -6,7 +6,7 @@ use crate::api::{self, Headers};
 use crate::history::{HistoryRecorder, NuvamaHistory};
 use crate::login::{self, Credentials, LoginError, Recorder, RequestId};
 use crate::session::NuvamaSession;
-use crate::stream::{NuvamaFeed, QuoteRecorder};
+use crate::stream::{FeedStatus, NuvamaFeed, QuoteRecorder};
 use chrono::{DateTime, Utc};
 use prism_broker::{
     BrokerError, BrokerPlugin, BrokerResult, Capabilities, HistorySource, MarketData,
@@ -112,6 +112,13 @@ impl NuvamaPlugin {
         } else {
             SessionStatus::Expired
         }
+    }
+
+    /// How the live feed's connection stands; idle without a feed.
+    pub fn feed_status(&self) -> FeedStatus {
+        let account = self.account.read();
+        let feed = account.feed.as_ref();
+        feed.map_or(FeedStatus::Idle, |f| *f.status().borrow())
     }
 
     /// The login page to open, or `None` when Nuvama is not set up.

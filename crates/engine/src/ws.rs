@@ -63,15 +63,32 @@ pub async fn upgrade(
 pub async fn serve(mut socket: impl Socket, st: &AppState) {
     let mut feeds = st.live.subscribe();
     let mut hold = st.live.hold();
+    // Read after subscribing, so no change is missed.
+    let mut out: Vec<_> = st
+        .live
+        .last_status()
+        .map(Message::Text)
+        .into_iter()
+        .collect();
     let mut ping = interval(PING);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        let out = tokio::select! {
+        for message in out {
+            match timeout(SEND_LIMIT, socket.send(message)).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(_) => {
+                    tracing::warn!("an app connection stopped reading; closing it");
+                    return;
+                }
+            }
+        }
+        out = tokio::select! {
             // Ticks last: a flood of them must not hold up the rest.
             biased;
             message = feeds.account.recv() => match message {
                 Ok(m) if hears(&hold, &m) => vec![Message::Text(m.text.clone())],
-                Ok(_) => continue,
+                Ok(_) => vec![],
                 Err(RecvError::Lagged(missed)) => {
                     tracing::warn!(missed, "an app connection fell behind; closing it");
                     let close = Message::Close(Some(CloseFrame {
@@ -87,29 +104,19 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
             message = socket.next() => match message {
                 Some(Message::Text(text)) => answer(&text, st, &mut hold),
                 Some(Message::Binary(_)) => vec![unreadable("send text, not binary")],
-                Some(Message::Ping(_) | Message::Pong(_)) => continue,
+                Some(Message::Ping(_) | Message::Pong(_)) => vec![],
                 Some(Message::Close(_)) | None => return,
             },
             tick = feeds.ticks.recv() => match tick {
                 Ok(m) if hears(&hold, &m) => vec![Message::Text(m.text.clone())],
-                Ok(_) => continue,
+                Ok(_) => vec![],
                 Err(RecvError::Lagged(missed)) => {
                     tracing::debug!(missed, "an app connection missed old ticks");
-                    continue;
+                    vec![]
                 }
                 Err(RecvError::Closed) => return,
             },
         };
-        for message in out {
-            match timeout(SEND_LIMIT, socket.send(message)).await {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(_) => {
-                    tracing::warn!("an app connection stopped reading; closing it");
-                    return;
-                }
-            }
-        }
     }
 }
 
@@ -335,6 +342,20 @@ pub(crate) mod tests {
         st.live.tick(&tick("INFY", dec!(1501)));
         assert_eq!(b.hear().await["ltp"], "1501");
         assert!(a.message().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_gets_the_status_first() {
+        let st = engine();
+        for halted in [true, false] {
+            st.live
+                .status(&json!({ "type": "status", "halted": halted }));
+        }
+        let mut app = App::connect(&st, 16);
+        app.say(request("subscribe", &["INFY"]));
+        let first = app.hear().await;
+        assert_eq!(first, json!({ "type": "status", "halted": false }));
+        assert_eq!(app.hear().await["type"], "subscribe");
     }
 
     #[tokio::test(start_paused = true)]

@@ -111,6 +111,19 @@ struct Route {
     replay: Option<ReplayRoute>,
 }
 
+/// Something the app should show at once.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RiskEvent {
+    /// The kill switch went on or off.
+    KillSwitch { halted: bool },
+    /// A new order or a modify was refused for going over a limit.
+    Limit {
+        exceeded: Exceeded,
+        instrument: InstrumentKey,
+        message: String,
+    },
+}
+
 /// Held while no place, modify or cancel is on its way to a broker; new ones
 /// wait until it is dropped. See [`Oms::quiesce`].
 pub struct Quiet<'a>(#[allow(dead_code)] RwLockWriteGuard<'a, ()>);
@@ -127,6 +140,7 @@ pub struct Oms {
     /// Values MARKET and SL-M orders for the order-value limit.
     prices: Arc<dyn LastPrice>,
     halted: AtomicBool,
+    risks: broadcast::Sender<RiskEvent>,
     read_deadline: Duration,
     /// The symbol master's check; without one every instrument may be
     /// ordered (unit tests of other rules).
@@ -145,6 +159,7 @@ impl Oms {
             limits: RwLock::new(limits),
             prices: Arc::new(NoPrices),
             halted: AtomicBool::new(false),
+            risks: broadcast::channel(64).0,
             read_deadline: READ_DEADLINE,
             tradability: None,
         }
@@ -167,7 +182,18 @@ impl Oms {
         };
         let listed = self.tradability.as_ref();
         let lot_size = listed.and_then(|t| t.lot_size(&req.instrument));
-        self.limits().check(req, last_price, lot_size)
+        let checked = self.limits().check(req, last_price, lot_size);
+        if let Err(e) = &checked
+            && let Some(exceeded) = e.exceeded()
+        {
+            // No receiver is not an error.
+            let _ = self.risks.send(RiskEvent::Limit {
+                exceeded,
+                instrument: req.instrument.clone(),
+                message: e.to_string(),
+            });
+        }
+        checked
     }
 
     pub fn limits(&self) -> RiskLimits {
@@ -485,13 +511,24 @@ impl Oms {
         (route.id(), route.order_updates())
     }
 
+    /// Kill switch changes and refusals by a limit, from now on.
+    pub fn risk_events(&self) -> broadcast::Receiver<RiskEvent> {
+        self.risks.subscribe()
+    }
+
     pub fn halt(&self) {
-        self.halted.store(true, Ordering::SeqCst);
+        self.set_halted(true);
         tracing::warn!("kill switch on");
     }
 
     pub fn resume(&self) {
-        self.halted.store(false, Ordering::SeqCst);
+        self.set_halted(false);
+    }
+
+    fn set_halted(&self, halted: bool) {
+        if self.halted.swap(halted, Ordering::SeqCst) != halted {
+            let _ = self.risks.send(RiskEvent::KillSwitch { halted });
+        }
     }
 
     pub fn is_halted(&self) -> bool {
@@ -1465,5 +1502,57 @@ mod tests {
 
         oms.set_route(Resting::new("other"));
         assert_eq!(oms.revalue(&read), None);
+    }
+
+    #[tokio::test]
+    async fn the_kill_switch_and_limits_raise_events() {
+        let limits = RiskLimits {
+            max_quantity: 10,
+            ..RiskLimits::default()
+        };
+        let oms = Oms::new(Resting::new("first"), limits);
+        let mut events = oms.risk_events();
+        let mut raised = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+        oms.halt();
+        oms.halt();
+        assert_eq!(raised(), [RiskEvent::KillSwitch { halted: true }]);
+        oms.resume();
+        oms.resume();
+        assert_eq!(raised(), [RiskEvent::KillSwitch { halted: false }]);
+
+        let over = |qty: u32, message: String| RiskEvent::Limit {
+            exceeded: Exceeded {
+                limit: "max_quantity",
+                value: qty.into(),
+                cap: dec!(10),
+            },
+            instrument: limit_buy(1, dec!(1)).instrument,
+            message,
+        };
+        let refused = oms.submit(&limit_buy(11, dec!(100)), None).await;
+        let message = refused.unwrap_err().to_string();
+        assert_eq!(raised(), [over(11, message)]);
+
+        let placed = oms.submit(&limit_buy(5, dec!(100)), None).await;
+        let (broker, id) = accepted(placed.unwrap());
+        let more = OrderModify {
+            quantity: Some(12),
+            ..OrderModify::default()
+        };
+        let refused = oms.modify(broker, &id, &more).await;
+        let message = refused.unwrap_err().to_string();
+        assert_eq!(raised(), [over(12, message)]);
+
+        // Refused, but by no limit.
+        let market = OrderRequest {
+            order_type: OrderType::Market,
+            price: None,
+            ..limit_buy(1, dec!(1))
+        };
+        assert!(matches!(
+            oms.submit(&market, None).await,
+            Err(OmsError::Risk(RiskError::NoPrice))
+        ));
+        assert_eq!(raised(), []);
     }
 }

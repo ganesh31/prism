@@ -338,6 +338,21 @@ impl Replay {
         Ok(())
     }
 
+    /// The replay without its progress, which changes with every tick.
+    pub fn summary(&self) -> serde_json::Value {
+        let running = self.running();
+        let Some(run) = running.as_ref().map(|r| &r.run) else {
+            return json!({ "state": "off" });
+        };
+        let status = run.status();
+        json!({
+            "state": status["state"],
+            "instrument": run.instrument,
+            "date": status["date"],
+            "speed": status["speed"],
+        })
+    }
+
     fn status(&self) -> serde_json::Value {
         match self.running().as_ref() {
             Some(r) => r.run.status(),
@@ -553,7 +568,7 @@ pub(crate) mod tests {
     }
 
     /// Tue 22 and Wed 23 Dec 2026, and Fri 25 Dec, a holiday.
-    async fn stored() -> Replay {
+    pub(crate) async fn stored() -> Replay {
         stored_for(Live::new(Arc::default())).await
     }
 

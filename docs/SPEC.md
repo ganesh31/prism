@@ -503,7 +503,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | `order` | An order changes, at the broker orders go to | `data`: the whole order, as a row of the order book |
 | `position` | Positions or P&L change, at most once a second | `broker`, `data` and `total`, as the position book |
 | `risk` | The kill switch changes, or an order or modify goes over a limit | `event` of `kill_switch` with `halted`, or `limit` with `limit`, `value`, `cap`, `instrument` and `message` |
-| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `books`, `halted`, `replay` (`state`, instrument, date, speed), each broker's `session`, and `symbols` (how many, and the last download's error) |
+| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `books`, `halted`, `replay` (`state`, `instrument`, `date`, `speed`), `brokers` (each `broker` and its `session`: `logged_in`, `expired` or `not_set_up`), and `symbols` (`count`, and the last download's `error`) |
 
 - `order`, `position`, `risk` and `status` go to every connection. `books` is a number that changes when orders go to another broker or another replay starts or ends. The client then reads the books again: changes made before that `status` are not sent.
 - While a replay runs, its instrument's ticks and candles come from the replay only, with `replay` true. The others stay live.

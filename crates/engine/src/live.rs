@@ -40,6 +40,7 @@ struct Inner {
     bus: Arc<FeedBus>,
     ticks: broadcast::Sender<Arc<Message>>,
     account: broadcast::Sender<Arc<Message>>,
+    status: watch::Sender<Option<Utf8Bytes>>,
     /// How many connections want each symbol.
     wanted: Mutex<HashMap<InstrumentKey, usize>>,
     /// Raised when a symbol gets its first connection or loses its last.
@@ -69,6 +70,7 @@ impl Live {
             bus,
             ticks: broadcast::channel(TICKS_HELD).0,
             account: broadcast::channel(ACCOUNT_HELD).0,
+            status: watch::channel(None).0,
             wanted: Mutex::default(),
             changed: watch::channel(()).0,
             replay: Mutex::default(),
@@ -127,6 +129,18 @@ impl Live {
         }
         let text = message.to_string().into();
         let _ = self.0.account.send(Arc::new(Message { key: None, text }));
+    }
+
+    /// The engine's status, for every connection and those still to come.
+    pub fn status(&self, status: &Value) {
+        // Kept before it is sent, so a new connection has one or the other.
+        self.0.status.send_replace(Some(status.to_string().into()));
+        self.account(status);
+    }
+
+    /// What a new connection hears first.
+    pub fn last_status(&self) -> Option<Utf8Bytes> {
+        self.0.status.borrow().clone()
     }
 
     /// The last price known for `key`, as a tick: the replayed one while it

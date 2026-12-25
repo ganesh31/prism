@@ -1,17 +1,22 @@
 //! Tells the app what changes at the broker orders go to: orders, positions
-//! and their P&L (docs/SPEC.md, Engine API, WebSocket).
+//! and their P&L; and risk events and the engine's status (docs/SPEC.md,
+//! Engine API, WebSocket).
 //!
 //! The broker's order book is the record (docs/adr/0004), so a change is
 //! found by reading the book again and comparing it with the last one read.
 //! That one is kept in memory only.
 
-use crate::Shared;
+use crate::{AppState, Shared};
+use prism_broker::{BrokerPlugin, SessionStatus};
+use prism_broker_nuvama::FeedStatus;
 use prism_core::OrderUpdate;
-use prism_oms::{OrderRow, Positions};
-use serde_json::json;
+use prism_oms::{OrderRow, Positions, RiskEvent};
+use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
+use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 
 /// How often positions are read while nothing trades.
@@ -31,8 +36,97 @@ fn changed<'a>(last: Option<&[OrderRow]>, now: &'a [OrderRow]) -> Vec<&'a OrderR
         .collect()
 }
 
-/// Follows the broker orders go to, for the life of the engine.
+/// The broker being followed, and the number of its books.
+type Followed = (&'static str, u64);
+
+/// Runs for the life of the engine. The parts wait for each other only
+/// where they say so: a broker slow to answer does not hold up the rest.
 pub async fn run(st: Shared) {
+    let (followed, now_followed) = watch::channel(None);
+    let (events, status) = (st.oms.risk_events(), send_status(&st, now_followed));
+    tokio::join!(follow_route(&st, followed), send_risks(&st, events), status);
+}
+
+async fn send_risks(st: &AppState, mut events: broadcast::Receiver<RiskEvent>) {
+    loop {
+        let message = match events.recv().await {
+            Ok(RiskEvent::KillSwitch { halted }) => json!({
+                "type": "risk",
+                "event": "kill_switch",
+                "halted": halted,
+            }),
+            Ok(RiskEvent::Limit {
+                exceeded,
+                instrument,
+                message,
+            }) => json!({
+                "type": "risk",
+                "event": "limit",
+                "limit": exceeded.limit,
+                "value": exceeded.value.normalize().to_string(),
+                "cap": exceeded.cap.normalize().to_string(),
+                "instrument": instrument,
+                "message": message,
+            }),
+            Err(RecvError::Lagged(missed)) => {
+                tracing::warn!(missed, "risk events came faster than they could be sent");
+                continue;
+            }
+            Err(RecvError::Closed) => return,
+        };
+        st.live.account(&message);
+    }
+}
+
+fn status(st: &AppState, (broker, books): Followed) -> Value {
+    let feed = match st.nuvama.feed_status() {
+        FeedStatus::Idle => "idle",
+        FeedStatus::Connected => "connected",
+        FeedStatus::Reconnecting => "reconnecting",
+    };
+    let session = |plugin: &Arc<dyn BrokerPlugin>| {
+        let session = match plugin.session_status() {
+            SessionStatus::LoggedIn => "logged_in",
+            SessionStatus::Expired => "expired",
+            SessionStatus::NotSetUp => "not_set_up",
+        };
+        json!({ "broker": plugin.id(), "session": session })
+    };
+    json!({
+        "type": "status",
+        "feed": feed,
+        "orders_to": broker,
+        "books": books,
+        "halted": st.oms.is_halted(),
+        "replay": st.replay.summary(),
+        "brokers": st.brokers.all().iter().map(session).collect::<Vec<_>>(),
+        "symbols": {
+            "count": st.symbols.current().len(),
+            "error": st.symbol_health.error(),
+        },
+    })
+}
+
+/// Looks at everything each second, and at once after a switch.
+async fn send_status(st: &AppState, mut followed: watch::Receiver<Option<Followed>>) {
+    let mut second = interval(Duration::from_secs(1));
+    second.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last = None;
+    loop {
+        tokio::select! {
+            _ = second.tick() => {}
+            changed = followed.changed() => if changed.is_err() { return },
+        }
+        let now = followed.borrow_and_update().map(|f| status(st, f));
+        if now.is_some() && now != last {
+            now.iter().for_each(|now| st.live.status(now));
+            last = now;
+        }
+    }
+}
+
+/// Follows the broker orders go to.
+async fn follow_route(st: &AppState, followed: watch::Sender<Option<Followed>>) {
     let mut routes = st.oms.route_changes();
     loop {
         let books = *routes.borrow_and_update();
@@ -42,27 +136,24 @@ pub async fn run(st: Shared) {
             biased;
             // Ends a read the old broker has not answered, too.
             _ = routes.changed() => {}
-            () = follow(&st, broker, books, updates) => {}
+            () = follow(st, (broker, books), updates, &followed) => {}
         }
     }
 }
 
 /// Follows one broker, or one replay, until dropped.
 async fn follow(
-    st: &Shared,
-    broker: &'static str,
-    books: u64,
+    st: &AppState,
+    (broker, books): Followed,
     mut updates: broadcast::Receiver<OrderUpdate>,
+    followed: &watch::Sender<Option<Followed>>,
 ) {
     // Without it the next change sends the whole book.
     let first = timeout(FIRST_READ, st.oms.orders()).await;
     let mut last = first.ok().and_then(Result::ok).map(|book| book.rows);
-    // The app reads the books after this, so it has all of `last`.
-    st.live.account(&json!({
-        "type": "status",
-        "orders_to": broker,
-        "books": books,
-    }));
+    // The app reads the books after the status this sends, so it has all of
+    // `last`.
+    followed.send_replace(Some((broker, books)));
 
     let mut open = true;
     // When to read the order book, if something changed.
@@ -144,6 +235,7 @@ mod tests {
     use crate::live::Feeds;
     use crate::live::tests::account;
     use crate::tests::state;
+    use prism_broker::{BrokerPlugin, Registry, SessionStatus};
     use prism_core::{BrokerOrder, BrokerOrderId, InstrumentKey, OrderStatus, OrderUpdate};
     use prism_feed::LastPrice;
     use prism_oms::{Oms, ReplayRoute, RiskLimits};
@@ -427,5 +519,120 @@ mod tests {
         desk.feeds = desk.st.live.subscribe();
         sleep(Duration::from_secs(1)).await;
         assert_eq!(desk.heard("position").len(), 1);
+    }
+
+    /// A broker whose session the test sets.
+    struct Login(prism_broker::SessionFlag);
+
+    impl BrokerPlugin for Login {
+        fn id(&self) -> &'static str {
+            "login"
+        }
+        fn display_name(&self) -> &'static str {
+            "Login"
+        }
+        fn capabilities(&self) -> prism_broker::Capabilities {
+            Default::default()
+        }
+        fn session_status(&self) -> SessionStatus {
+            self.0.get()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn risk_events_reach_every_client() {
+        let mut desk = follow(Fake::new("first", vec![], vec![])).await;
+        let limits = RiskLimits {
+            max_order_value: dec!(1000.50),
+            ..RiskLimits::default()
+        };
+        desk.st.oms.set_limits(limits);
+        desk.st.oms.halt();
+        desk.st.oms.resume();
+        let over = open("INFY").request;
+        let over = prism_core::OrderRequest {
+            quantity: 11,
+            ..over
+        };
+        let refused = desk.st.oms.submit(&over, None).await.unwrap_err();
+        soon().await;
+        let kill = |on: bool| json!({ "type": "risk", "event": "kill_switch", "halted": on });
+        let limit = json!({
+            "type": "risk",
+            "event": "limit",
+            "limit": "max_order_value",
+            "value": "1100",
+            "cap": "1000.5",
+            "instrument": { "exchange": "NSE", "symbol": "INFY" },
+            "message": refused.to_string(),
+        });
+        assert_eq!(desk.heard("risk"), [kill(true), kill(false), limit]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_is_sent_only_when_it_changes() {
+        let broker = Fake::new("first", vec![], vec![]);
+        let session = prism_broker::SessionFlag::new(SessionStatus::LoggedIn);
+        let st = Arc::new(AppState {
+            oms: Oms::new(broker, RiskLimits::default()),
+            brokers: Registry::new(vec![Arc::new(Login(session.clone()))]),
+            replay: crate::replay::tests::stored().await,
+            ..state("key")
+        });
+        let mut feeds = st.live.subscribe();
+        tokio::spawn(run(st.clone()));
+        // All of them since the last call: two seconds is time enough.
+        let mut next = async || {
+            sleep(Duration::from_secs(2)).await;
+            let mut all = account(&mut feeds);
+            all.retain(|m| m["type"] == "status");
+            assert!(all.len() <= 1, "{all:?}");
+            all.pop()
+        };
+        let expected = json!({
+            "type": "status",
+            "feed": "idle",
+            "orders_to": "first",
+            "books": 0,
+            "halted": false,
+            "replay": { "state": "off" },
+            "brokers": [{ "broker": "login", "session": "logged_in" }],
+            "symbols": { "count": 0, "error": null },
+        });
+        // Exactly these, so no session or key can slip in.
+        assert_eq!(next().await, Some(expected));
+        assert_eq!(next().await, None);
+
+        st.oms.halt();
+        assert_eq!(next().await.unwrap()["halted"], true);
+        session.set(SessionStatus::Expired);
+        assert_eq!(next().await.unwrap()["brokers"][0]["session"], "expired");
+        st.symbol_health
+            .note::<()>(&Err(anyhow::anyhow!("no answer")));
+        assert_eq!(next().await.unwrap()["symbols"]["error"], "no answer");
+
+        let infy = open("INFY").request.instrument;
+        let start = st.replay.start(&st.oms, infy, None, Default::default());
+        start.await.unwrap();
+        let playing = next().await.unwrap();
+        let replay = json!({
+            "state": "playing",
+            "instrument": { "exchange": "NSE", "symbol": "INFY" },
+            "date": "2026-12-23",
+            "speed": 1,
+        });
+        assert_eq!(playing["replay"], replay);
+        assert_eq!(playing["orders_to"], "replay");
+        // Its ticks change nothing here.
+        assert_eq!(next().await, None);
+        st.replay.step().await.unwrap();
+        assert_eq!(next().await.unwrap()["replay"]["state"], "paused");
+        st.replay.stop(&st.oms).unwrap();
+        let after = next().await.unwrap();
+        assert_eq!(
+            (&after["replay"]["state"], &after["orders_to"]),
+            (&json!("off"), &json!("first"))
+        );
+        assert!(st.live.last_status().is_some());
     }
 }
