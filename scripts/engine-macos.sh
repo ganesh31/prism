@@ -16,13 +16,18 @@ if [ "$(uname)" != Darwin ]; then
     exit 1
 fi
 
-# The checkout it is called from, which may be another worktree.
-cd "$(git rev-parse --show-toplevel)"
-
+# Builds the checkout it is called from, which may be another worktree. Only
+# the build moves there: relative paths in the arguments stay the caller's.
 # Cargo names the program it built, wherever the target directory is.
-engine=$(cargo build -p prism-engine --bin prism-engine \
-    --message-format=json-render-diagnostics |
-    sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+root=$(git rev-parse --show-toplevel)
+engine=$(
+    cd "$root" &&
+    cargo build -p prism-engine --bin prism-engine \
+        --message-format=json-render-diagnostics |
+        perl -CO -MJSON::PP -ne '
+            my $path = decode_json($_)->{executable};
+            print $path if defined $path;'
+)
 
 if [ -n "${PRISM_SIGN_IDENTITY:-}" ]; then
     # Only this one program: test programs keep cargo's signature.
