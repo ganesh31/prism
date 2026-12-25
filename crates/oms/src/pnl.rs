@@ -1,13 +1,19 @@
 //! The P&L of a broker's positions, before charges (docs/SPEC.md, P&L).
 
 use prism_core::Position;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
+
+/// To the paisa: an average rarely divides evenly.
+fn paise(amount: Decimal) -> Decimal {
+    amount.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+}
 
 /// One position, with the broker that holds it and its P&L.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct PositionRow {
     pub broker: &'static str,
-    /// Its `last_price` is the one it is valued at.
+    /// Its `last_price` is the one it is valued at, its `realized_pnl` in
+    /// whole paise.
     #[serde(flatten)]
     pub position: Position,
     /// From the average price; `None` while an open position has no price.
@@ -21,11 +27,12 @@ impl PositionRow {
     /// counts.
     pub fn new(broker: &'static str, mut position: Position, price: Option<Decimal>) -> Self {
         position.last_price = price.or(position.last_price);
+        position.realized_pnl = paise(position.realized_pnl);
         let unrealized_pnl = if position.net_quantity == 0 {
             Some(Decimal::ZERO)
         } else {
             let per_unit = position.last_price.map(|p| p - position.average_price);
-            per_unit.map(|p| p * Decimal::from(position.net_quantity))
+            per_unit.map(|p| paise(p * Decimal::from(position.net_quantity)))
         };
         Self {
             broker,
@@ -135,6 +142,22 @@ mod tests {
         assert_eq!(flat.pnl, Some(dec!(-700)));
         let day = DayPnl::of(&[flat]);
         assert_eq!((day.pnl, day.complete), (dec!(-700), true));
+    }
+
+    #[test]
+    fn pnl_is_in_whole_paise() {
+        // Bought at 100, 100 and 101: the average does not divide evenly.
+        let average = dec!(301) / dec!(3);
+        let open = row(position(3, average, dec!(0)), Some(dec!(101)));
+        assert_eq!(open.pnl, Some(dec!(2)));
+        let realized = (dec!(101) - average) * dec!(3);
+        let closed = row(position(0, dec!(0), realized), None);
+        assert_eq!(closed.position.realized_pnl, dec!(2));
+        assert_eq!(closed.pnl, Some(dec!(2)));
+        assert_eq!(DayPnl::of(&[open, closed]).pnl, dec!(4));
+        // Half a paisa rounds away from zero, for a loss too.
+        let half = row(position(-1, dec!(100), dec!(-0.005)), Some(dec!(100.005)));
+        assert_eq!(half.pnl, Some(dec!(-0.02)));
     }
 
     #[test]

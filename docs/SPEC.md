@@ -380,7 +380,7 @@ Prism shows gross P&L and calculates no charges: the broker works out its own br
 - Position P&L uses weighted average price, as brokers show it.
 - Realised P&L books on each closing fill and is today's only. Unrealised P&L counts from the average price at the last price, also for a position held overnight.
 - The last price is the feed's, however old: only orders need a fresh one. When the feed has none, paper's saved last price counts. A replay's positions are valued at the replayed price.
-- P&L is shown per position and as a day total, per broker.
+- P&L is shown per position and as a day total, per broker, rounded to the paisa.
 - A position with no price yet shows no P&L, never 0. The day total then counts only what it realised, and says it is not complete.
 - **Phase 2, before live orders:** every fill is stored in SQLite, with its broker, so the tax ledger can rebuild FIFO lots. A broker's trade book only covers today. Paper and sandbox trades are not taxed, so the MVP stores none (moved on 25 Dec 2026).
 
