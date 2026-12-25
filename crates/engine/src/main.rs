@@ -27,8 +27,8 @@ use prism_broker_dhan::{DhanConfig, DhanPlugin};
 use prism_broker_nuvama::NuvamaPlugin;
 use prism_core::*;
 use prism_oms::{
-    ActiveBroker, BrokerSettings, Oms, OmsError, PAPER_ID, PaperBroker, PaperHours, PaperPlugin,
-    Placed, RiskError, RiskLimits,
+    ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperHours, PaperPlugin, Placed,
+    RiskError, RiskLimits,
 };
 use prism_secrets::{ExposeSecret, KeychainStore, SecretName, SecretStore, SecretString, names};
 use prism_symbols::Symbols;
@@ -314,19 +314,7 @@ async fn main() -> anyhow::Result<()> {
         )
     }));
 
-    // Each broker's loss is its own (docs/adr/0005). Paper always counts;
-    // a replay's paper broker is not among these.
-    for broker in order_brokers {
-        let (id, using, checking) = (broker.id(), state.clone(), state.clone());
-        tokio::spawn(loss::watch(
-            broker,
-            bus.clone(),
-            move || id == PAPER_ID || using.oms.usual_broker().id() == id,
-            move |id, pnl| {
-                checking.oms.check_loss(id, pnl);
-            },
-        ));
-    }
+    loss::watch_all(&state, order_brokers, &bus);
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))

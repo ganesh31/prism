@@ -355,7 +355,7 @@ The order limits are checked on every new order and every modify, before anythin
 | Max daily loss | ₹5,000 | Every fill and every tick | Today's realised P&L + all unrealised P&L at that broker, from its own positions; net of charges once P-18 adds them |
 
 - Limits are set in the app’s settings and stored by the engine; changing one while the kill switch is on does not turn it off.
-- **Whole lots:** an F&O quantity that is not a multiple of the lot size is refused with `invalid_request`, as in OpenAlgo's sandbox. A contract the symbol master no longer lists, which only a replay can trade, has no known lot size: 5,000 units is its quantity limit.
+- **Whole lots:** an F&O quantity that is not a multiple of the lot size is refused with `invalid_request`, as in OpenAlgo's sandbox. A contract the symbol master does not list (traded in a replay, or placed outside Prism and modified in it) has no known lot size: 5,000 units is its quantity limit.
 - **Unrealised P&L** counts from the average price, as in OpenAlgo, also for a position held overnight: an old loss counts again each day. A position with no price yet counts only its realised P&L until its first tick.
 - **When the daily loss is read:** the active broker's and paper's positions are each read at every order update and every 15 s, and valued at every tick. A broker that cannot be read keeps the positions it last had.
 - **Reaching the limit** means a loss equal to it or larger. Turning the kill switch off while the loss is still that large turns it on again at the next check, so raise the limit first.

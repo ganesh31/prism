@@ -1,10 +1,11 @@
 //! Watches each order broker's P&L of the day for the daily loss limit
 //! (docs/SPEC.md, Risk limits and kill switch).
 
+use crate::Shared;
 use prism_broker::{BrokerError, ExecutionBroker};
 use prism_core::Position;
 use prism_feed::FeedBus;
-use prism_oms::{READ_DEADLINE, day_pnl};
+use prism_oms::{PAPER_ID, READ_DEADLINE, day_pnl};
 use rust_decimal::Decimal;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,11 +15,29 @@ use tokio::time::MissedTickBehavior;
 /// How often positions are read when no order update asks for it.
 const REFRESH: Duration = Duration::from_secs(15);
 
+/// Starts a watcher for each of `brokers`, each counting its own loss
+/// (docs/adr/0005). Paper always counts, another broker only while it is the
+/// usual one. A replay's paper broker must not be among them.
+pub fn watch_all(state: &Shared, brokers: Vec<Arc<dyn ExecutionBroker>>, bus: &Arc<FeedBus>) {
+    for broker in brokers {
+        let (id, using, checking) = (broker.id(), state.clone(), state.clone());
+        tokio::spawn(watch(
+            broker,
+            bus.clone(),
+            move || id == PAPER_ID || using.oms.usual_broker().id() == id,
+            move |id, pnl| {
+                checking.oms.check_loss(id, pnl);
+            },
+        ));
+    }
+}
+
 /// While `in_use`, gives `check` the broker's id and its P&L of the day at
 /// every tick of what it holds, every order update and every 15 s. Prices
 /// are the feed's last, however old: better than counting no loss at all.
-/// A broker that cannot be read keeps the positions it last had.
-pub async fn watch(
+/// A broker that cannot be read keeps the positions it last had, and they
+/// are what counts while a read is waiting.
+async fn watch(
     broker: Arc<dyn ExecutionBroker>,
     bus: Arc<FeedBus>,
     in_use: impl Fn() -> bool,
@@ -30,15 +49,19 @@ pub async fn watch(
     let mut every = tokio::time::interval(REFRESH);
     every.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut held: Vec<Position> = vec![];
+    let read = || Box::pin(tokio::time::timeout(READ_DEADLINE, broker.positions()));
+    let mut reading = None;
+    // An update came after the read under way began, which may miss it.
+    let mut read_again = false;
     loop {
-        let read = tokio::select! {
+        let counts = tokio::select! {
             tick = ticks.recv() => {
                 let Some(tick) = tick else { return };
                 let holds = |p: &Position| p.net_quantity != 0 && p.instrument == tick.instrument;
                 if !held.iter().any(holds) {
                     continue;
                 }
-                false
+                true
             }
             update = updates.recv(), if updating => {
                 if matches!(update, Err(RecvError::Closed)) {
@@ -48,29 +71,37 @@ pub async fn watch(
                 // Missed updates change positions too, and one read takes in
                 // every update that came before it.
                 while matches!(updates.try_recv(), Ok(_) | Err(TryRecvError::Lagged(_))) {}
+                read_again = reading.is_some();
+                reading.get_or_insert_with(read);
+                false
+            }
+            _ = every.tick() => {
+                reading.get_or_insert_with(read);
+                false
+            }
+            positions = async { reading.as_mut().expect("checked below").await }, if reading.is_some() => {
+                reading = std::mem::take(&mut read_again).then(read);
+                let late = |_| {
+                    let late = format!("no answer within {READ_DEADLINE:?}");
+                    Err(BrokerError::Network(late))
+                };
+                match positions.unwrap_or_else(late) {
+                    Ok(positions) => held = positions,
+                    Err(e) => {
+                        tracing::debug!(broker = broker.id(), error = %e, "positions not read for the daily loss");
+                    }
+                }
                 true
             }
-            _ = every.tick() => true,
         };
         if !in_use() {
             held.clear();
-            continue;
+            reading = None;
+            read_again = false;
+        } else if counts {
+            let price = |key: &_| bus.latest(key).map(|latest| latest.price);
+            check(broker.id(), day_pnl(&held, price));
         }
-        if read {
-            let positions = tokio::time::timeout(READ_DEADLINE, broker.positions());
-            let late = |_| {
-                let late = format!("no answer within {READ_DEADLINE:?}");
-                Err(BrokerError::Network(late))
-            };
-            match positions.await.unwrap_or_else(late) {
-                Ok(positions) => held = positions,
-                Err(e) => {
-                    tracing::debug!(broker = broker.id(), error = %e, "positions not read for the daily loss");
-                }
-            }
-        }
-        let price = |key: &_| bus.latest(key).map(|latest| latest.price);
-        check(broker.id(), day_pnl(&held, price));
     }
 }
 
@@ -284,6 +315,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn ticks_count_while_a_read_is_waiting() {
+        let dhan = Fake::new("dhan_sandbox", vec![long("INFY", 100)]);
+        let rig = Rig::new(std::slice::from_ref(&dhan)).await;
+        *dhan.reads.lock().unwrap() = Reads::Stall;
+        // The read at 15 s waits until 20 s.
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert_eq!(rig.tick("INFY", dec!(1450)).await, [dec!(-5000)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broker_left_during_a_read_is_not_checked() {
+        let dhan = Fake::new("dhan_sandbox", vec![long("INFY", 100)]);
+        let rig = Rig::new(std::slice::from_ref(&dhan)).await;
+        rig.tick("INFY", dec!(1450)).await;
+        *dhan.reads.lock().unwrap() = Reads::Stall;
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        rig.in_use.store(false, Ordering::Relaxed);
+        rig.settle().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(rig.settle().await, []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_update_during_a_read_is_read_after_it() {
+        let dhan = Fake::new("dhan_sandbox", vec![]);
+        let rig = Rig::new(std::slice::from_ref(&dhan)).await;
+        rig.tick("INFY", dec!(1450)).await;
+        *dhan.reads.lock().unwrap() = Reads::Stall;
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        *dhan.reads.lock().unwrap() = Reads::Answer;
+        dhan.hold(vec![long("INFY", 10)]);
+        dhan.update();
+        // Long before the next read at 30 s.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(rig.settle().await.last(), Some(&dec!(-500)));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_broker_not_in_use_is_not_read_or_checked() {
         let dhan = Fake::new("dhan_sandbox", vec![long("INFY", 100)]);
         let rig = Rig::new(std::slice::from_ref(&dhan)).await;
@@ -312,5 +381,38 @@ mod tests {
             rig.tick("INFY", dec!(1450)).await,
             [dec!(-3000), dec!(-3000)]
         );
+    }
+
+    /// An engine whose usual broker is `usual`, watching `brokers`; one tick
+    /// takes 100 INFY to a loss of 5,000. True if the kill switch went on.
+    async fn halted_by_a_tick(usual: &Arc<Fake>, brokers: [&Arc<Fake>; 2]) -> bool {
+        let oms = prism_oms::Oms::new(usual.clone(), prism_oms::RiskLimits::default());
+        let state = Arc::new(crate::AppState {
+            oms,
+            ..crate::tests::state("key")
+        });
+        let bus = Arc::default();
+        watch_all(&state, brokers.map(|b| b.clone() as _).into(), &bus);
+        let rig = Rig {
+            bus,
+            checks: Checks::default(),
+            in_use: Arc::default(),
+        };
+        rig.settle().await;
+        rig.tick("INFY", dec!(1450)).await;
+        state.oms.is_halted()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paper_and_the_usual_broker_turn_the_kill_switch_on() {
+        let flat = |id| Fake::new(id, vec![]);
+        let losing = |id| Fake::new(id, vec![long("INFY", 100)]);
+        let (paper, dhan) = (losing(PAPER_ID), flat("dhan_sandbox"));
+        assert!(halted_by_a_tick(&dhan, [&paper, &dhan]).await);
+        let (paper, dhan) = (flat(PAPER_ID), losing("dhan_sandbox"));
+        assert!(halted_by_a_tick(&dhan, [&paper, &dhan]).await);
+        // Paper mode: what is still held at Dhan does not count.
+        let (paper, dhan) = (flat(PAPER_ID), losing("dhan_sandbox"));
+        assert!(!halted_by_a_tick(&paper, [&paper, &dhan]).await);
     }
 }
