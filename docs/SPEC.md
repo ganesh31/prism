@@ -305,7 +305,7 @@ The rules for what closes by itself are ported from OpenAlgo's sandbox (`sandbox
 
 *Fills*
 
-- Orders rest on a book until prices from the feed bus reach them. Only ticks published after an order was placed, or last modified, count for it, and only trades from inside the session: a pre-open print, a tick stamped at or after the close, or an old trade repeated on subscribing (over 60 s before the order) fills nothing.
+- Orders rest on a book until prices from the feed bus reach them. Only ticks published after an order was placed, or last modified, count for it, and only trades from inside the session: a pre-open print, a tick stamped at or after the close, or an old trade repeated on subscribing (over 60 s before the order was placed, last modified or loaded at a restart) fills nothing.
 - Buy limit fills when a trade prints below the limit; sell limit when one prints above it. Fill price is the limit.
 - SL triggers when price trades at or through the trigger, then behaves as a limit from the next tick; SL-M triggers the same way and fills at the next tick's last price. A triggered order stays triggered, also across a restart.
 - Market orders fill at the next tick's last price.
@@ -318,6 +318,7 @@ The rules for what closes by itself are ported from OpenAlgo's sandbox (`sandbox
 - A new order carrying the tag of an order paper holds gets that order back, before any other check, the kill switch included, since nothing new is placed.
 - From the instrument's session close until 09:00 on its next trading day, new orders are refused with `market_closed`, whose message points to replay. From 09:00 they wait for the open.
 - From the square-off time to the close, an MIS order is accepted only if it reduces an open MIS position.
+- Cash equity takes CNC and MIS, F&O takes NRML and MIS, as in OpenAlgo; any other pair is refused.
 - A CNC sell for more than the CNC shares held, less those in open CNC sells, is refused.
 
 *What closes by itself*

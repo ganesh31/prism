@@ -184,9 +184,10 @@ impl PaperBroker {
         store: Arc<dyn PaperStore>,
         clock: Clock,
     ) -> StoreResult<Arc<Self>> {
-        let since = day_start(paper_day(clock.now()));
+        let now = clock.now();
+        let since = day_start(paper_day(now));
         let (orders, positions) = store.load_paper(since).await?;
-        let book = Book::new(hours, orders, positions);
+        let book = Book::new(hours, orders, positions, now);
         let paper = Self::build(PAPER_ID, bus, book, clock, Some(store), None);
         paper.on_clock(false).await;
         Ok(paper)
@@ -196,7 +197,7 @@ impl PaperBroker {
     /// saved. It has another id, so a modify or cancel meant for one of the
     /// two never reaches the other.
     pub fn for_replay(bus: Arc<FeedBus>, hours: PaperHours, day: ReplayDay) -> Arc<Self> {
-        let book = Book::new(hours, vec![], vec![]);
+        let book = Book::new(hours, vec![], vec![], day.open);
         let clock = Clock::at(day.open);
         let paper = Self::build(REPLAY_ID, bus, book, clock, None, Some(day));
         paper.follow_ticks();
@@ -205,7 +206,7 @@ impl PaperBroker {
 
     /// For tests: no tasks and no storage, with the time stopped at `now`.
     pub fn detached(hours: PaperHours, now: DateTime<Utc>) -> Arc<Self> {
-        let book = Book::new(hours, vec![], vec![]);
+        let book = Book::new(hours, vec![], vec![], now);
         Self::build(PAPER_ID, Arc::default(), book, Clock::at(now), None, None)
     }
 
@@ -547,9 +548,9 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let paper = saved_in(store.clone(), t(10, 0, 0)).await;
         let (bought, stop) = (OrderTag::new(), OrderTag::new());
-        let mut nrml = buy(75, dec!(101));
-        nrml.product = Product::Nrml;
-        let first = paper.place_order(&bought, &nrml).await.unwrap();
+        let mut cnc = buy(75, dec!(101));
+        cnc.product = Product::Cnc;
+        let first = paper.place_order(&bought, &cnc).await.unwrap();
         trade(&paper, dec!(100), t(10, 0, 1)).await;
         let sl = OrderRequest {
             order_type: OrderType::StopLoss,
@@ -565,7 +566,7 @@ mod tests {
         let positions = again.positions().await.unwrap();
         assert_eq!(positions, paper.positions().await.unwrap());
         assert_eq!(positions[0].net_quantity, 75);
-        let key = (infy(), Product::Nrml);
+        let key = (infy(), Product::Cnc);
         let last = again.state.lock().await.book.position(&key).cloned();
         assert_eq!(last.unwrap().last_price, Some(dec!(104)));
         // Already triggered: the limit alone decides now.
@@ -577,10 +578,27 @@ mod tests {
         // Days later the book is empty and the tags are still known.
         let later = saved_in(store, at(28, 10, 0, 0)).await;
         assert_eq!(later.find_tag(&bought).await.unwrap(), Some(first.clone()));
-        assert_eq!(later.place_order(&bought, &nrml).await.unwrap(), first);
+        assert_eq!(later.place_order(&bought, &cnc).await.unwrap(), first);
         assert_eq!(later.find_tag(&OrderTag::new()).await.unwrap(), None);
         let shown = later.orders().await.unwrap();
         assert!(shown.iter().all(|o| o.tag.is_none()), "{shown:?}");
+    }
+
+    #[tokio::test]
+    async fn a_price_crossed_while_the_engine_was_off_fills_nothing() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let paper = saved_in(store.clone(), t(10, 0, 0)).await;
+        let req = buy(5, dec!(100));
+        paper.place_order(&OrderTag::new(), &req).await.unwrap();
+
+        // Back at 13:00, and told of the last trade, at 11:30.
+        let again = saved_in(store, t(13, 0, 0)).await;
+        trade(&again, dec!(95), t(11, 30, 0)).await;
+        let shown = again.orders().await.unwrap();
+        assert_eq!(shown[0].status, OrderStatus::Open);
+        trade(&again, dec!(95), t(13, 0, 1)).await;
+        let shown = again.orders().await.unwrap();
+        assert_eq!(shown[0].status, OrderStatus::Complete);
     }
 
     #[tokio::test]

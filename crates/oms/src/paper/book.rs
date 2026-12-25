@@ -13,8 +13,8 @@ use super::hours::{DayTimes, PaperHours, paper_day};
 use chrono::{DateTime, NaiveDate, Utc};
 use prism_broker::{BrokerError, BrokerResult};
 use prism_core::{
-    BrokerOrder, BrokerOrderId, InstrumentKey, OrderRequest, OrderStatus, OrderTag, OrderType,
-    Position, Product, Side, Tick, Validity, ist_date,
+    BrokerOrder, BrokerOrderId, Exchange, InstrumentKey, OrderRequest, OrderStatus, OrderTag,
+    OrderType, Position, Product, Side, Tick, Validity, ist_date,
 };
 use prism_feed::{FRESH_FOR, GRACE};
 use prism_store::{PaperOrder, PaperPosition};
@@ -35,6 +35,9 @@ struct Entry {
     /// The last tick published when it was placed, modified or triggered:
     /// only later ones count for it.
     after: u64,
+    /// When it was placed, modified or loaded. Subscribing repeats the last
+    /// trade, however old: one from well before this does not count.
+    since: DateTime<Utc>,
 }
 
 impl Entry {
@@ -100,14 +103,24 @@ fn reaches_trigger(side: Side, trigger: Decimal, ltp: Decimal) -> bool {
 }
 
 impl Book {
-    /// `orders` oldest first, as saved.
-    pub fn new(hours: PaperHours, orders: Vec<PaperOrder>, positions: Vec<PaperPosition>) -> Self {
+    /// `orders` oldest first, as saved. They carry on from `now`: what traded
+    /// while the engine was off fills none of them.
+    pub fn new(
+        hours: PaperHours,
+        orders: Vec<PaperOrder>,
+        positions: Vec<PaperPosition>,
+        now: DateTime<Utc>,
+    ) -> Self {
         let key = |p: &PaperPosition| (p.position.instrument.clone(), p.position.product);
         Self {
             hours,
             orders: orders
                 .into_iter()
-                .map(|row| Entry { row, after: 0 })
+                .map(|row| Entry {
+                    row,
+                    after: 0,
+                    since: now,
+                })
                 .collect(),
             positions: positions.into_iter().map(|p| (key(&p), p)).collect(),
             priced: HashSet::new(),
@@ -156,6 +169,7 @@ impl Book {
                 changed: now,
             },
             after,
+            since: now,
         });
     }
 
@@ -198,6 +212,7 @@ impl Book {
         entry.row.order.request = request;
         entry.row.changed = now;
         entry.after = after;
+        entry.since = now;
         Ok(Changed {
             orders: vec![id.clone()],
             positions: vec![],
@@ -230,8 +245,7 @@ impl Book {
             if !entry.is_open()
                 || entry.req().instrument != *key
                 || number <= entry.after
-                // Subscribing repeats the last trade, however old.
-                || tick.time <= entry.row.placed - FRESH_FOR
+                || tick.time <= entry.since - FRESH_FOR
             {
                 continue;
             }
@@ -450,6 +464,15 @@ impl Book {
         req.validate().map_err(BrokerError::Rejected)?;
         if req.validity == Validity::Ioc {
             return rejected("paper takes DAY orders only");
+        }
+        match (req.instrument.exchange, req.product) {
+            (Exchange::Nse | Exchange::Bse, Product::Nrml) => {
+                return rejected("NRML is for F&O: use CNC or MIS for shares");
+            }
+            (Exchange::Nse | Exchange::Bse, _) | (_, Product::Mis | Product::Nrml) => {}
+            (_, Product::Cnc) => {
+                return rejected("CNC is for shares: use NRML or MIS for F&O");
+            }
         }
         if !self.hours.takes_orders(&req.instrument, now) {
             return Err(BrokerError::MarketClosed(req.instrument.clone()));
@@ -672,7 +695,7 @@ mod tests {
     impl Desk {
         fn new() -> Self {
             Self {
-                book: Book::new(hours(), vec![], vec![]),
+                book: Book::new(hours(), vec![], vec![], t(9, 0, 0)),
                 number: 0,
                 orders: 0,
             }
@@ -935,11 +958,43 @@ mod tests {
     }
 
     #[test]
+    fn each_segment_takes_its_own_products() {
+        let mut d = Desk::new();
+        for (key, product, ok) in [
+            (infy(), Product::Mis, true),
+            (infy(), Product::Cnc, true),
+            (infy(), Product::Nrml, false),
+            (nfo(NEAR), Product::Mis, true),
+            (nfo(NEAR), Product::Nrml, true),
+            (nfo(NEAR), Product::Cnc, false),
+        ] {
+            let mut buy = market(Side::Buy, 75, product);
+            buy.instrument = key.clone();
+            let placed = d.try_place(&buy, t(10, 0, 0));
+            assert_eq!(rejected(placed), !ok, "{key} {product:?}");
+        }
+    }
+
+    #[test]
+    fn an_old_trade_repeated_after_a_modify_fills_nothing() {
+        let mut d = Desk::new();
+        let id = d.place(&limit(Side::Buy, dec!(100)), t(10, 0, 0));
+        d.tick(dec!(101), t(10, 5, 0));
+        let (raised, n) = (limit(Side::Buy, dec!(102)), d.number);
+        d.book.modify(&id, &raised, t(11, 0, 0), n).unwrap();
+        // The feed reconnects, and says again what it last said.
+        d.tick(dec!(101), t(10, 5, 0));
+        assert_eq!(d.filled(&id), None);
+        d.tick(dec!(101), t(11, 0, 1));
+        assert_eq!(d.filled(&id), Some(dec!(102)));
+    }
+
+    #[test]
     fn a_fill_can_flip_a_position() {
         let mut d = Desk::new();
-        d.place(&market(Side::Buy, 5, Product::Nrml), t(10, 0, 0));
+        d.place(&market(Side::Buy, 5, Product::Mis), t(10, 0, 0));
         d.tick(dec!(200), t(10, 0, 1));
-        d.place(&market(Side::Sell, 8, Product::Nrml), t(10, 0, 2));
+        d.place(&market(Side::Sell, 8, Product::Mis), t(10, 0, 2));
         d.tick(dec!(190), t(10, 0, 3));
         let flipped = &d.book.positions(day(24))[0];
         assert_eq!(flipped.net_quantity, -3);
@@ -968,7 +1023,7 @@ mod tests {
             held("BANKNIFTY29DEC26FUT", 0, dec!(0), dec!(300)),
         ];
         let mut d = Desk::new();
-        d.book = Book::new(hours(), vec![], rows);
+        d.book = Book::new(hours(), vec![], rows, t(9, 0, 0));
         assert_eq!(d.book.positions(day(23)).len(), 2);
         let today = d.book.positions(day(24));
         assert_eq!(today.len(), 1);
@@ -1035,7 +1090,7 @@ mod tests {
     impl Desk {
         fn with(hours: PaperHours, positions: Vec<PaperPosition>) -> Self {
             Self {
-                book: Book::new(hours, vec![], positions),
+                book: Book::new(hours, vec![], positions, t(9, 0, 0)),
                 ..Self::new()
             }
         }
