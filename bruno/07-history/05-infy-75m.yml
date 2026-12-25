@@ -1,0 +1,48 @@
+info:
+  name: INFY 75m candles count from 09:15
+  type: http
+  seq: 5
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/history?symbol=INFY&exchange=NSE&interval=75m"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("75-minute candles in order, or the stored ones with a warning", () => {
+          const { data, warning, filling } = res.body;
+          if (warning) {
+            expect(warning).to.equal("History unavailable, showing stored data");
+          } else if (!filling) {
+            // A slow first page can leave an empty answer.
+            expect(data).to.not.be.empty;
+          }
+          data.forEach((c, i) => {
+            expect(c.close).to.be.a("string");
+            // 09:15 IST is 03:45 UTC. Muhurat trading opens at another time.
+            if (new Date(c.timestamp * 1000).getUTCDay() !== 0) {
+              expect((c.timestamp % 86400 - 13500) % 4500).to.equal(0);
+            }
+            if (i > 0) expect(c.timestamp).to.be.above(data[i - 1].timestamp);
+          });
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.status
+      operator: eq
+      value: success
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
