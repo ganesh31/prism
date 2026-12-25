@@ -1,16 +1,16 @@
 //! `GET` and `PUT /api/v1/settings` (docs/SPEC.md, Engine API): the risk
 //! limits, the active broker and paper mode.
 
-use crate::orders::{Answer, invalid, number_or_null, read_body};
+use crate::orders::{Answer, Body, invalid, number_or_null, read_body};
 use crate::{AppState, Shared, authorized, error, unauthorized};
 use axum::Json;
-use axum::extract::{State, rejection::JsonRejection};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use prism_oms::{ActiveBroker, ActiveError, BrokerChange, RiskLimits};
 use rust_decimal::Decimal;
 use serde::{Deserialize, de::IgnoredAny};
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// The body of a `PUT`: what is left out stays as it is.
 #[derive(Deserialize)]
@@ -90,11 +90,7 @@ pub async fn read(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResp
     current(&st, &active)
 }
 
-pub async fn change(
-    State(st): State<Shared>,
-    headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
-) -> impl IntoResponse {
+pub async fn change(State(st): State<Shared>, headers: HeaderMap, body: Body) -> impl IntoResponse {
     match read_body(&st, &headers, body) {
         Ok(change) => make(&st, change).await.unwrap_or_else(|refused| refused),
         Err(refused) => refused,
@@ -180,6 +176,7 @@ mod tests {
     use prism_oms::{BrokerSettings, Oms, PaperPlugin};
     use prism_store::Store;
     use rust_decimal_macros::dec;
+    use serde_json::Value;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::broadcast;
@@ -379,6 +376,21 @@ mod tests {
         assert_eq!(st.store.load_settings::<RiskLimits>().unwrap(), expected);
         assert_eq!(body["data"], get(&st).await);
         assert_eq!(body["data"]["risk"]["max_lots"], 5);
+    }
+
+    #[tokio::test]
+    async fn a_value_limit_is_kept_to_the_last_digit() {
+        let (st, _) = engine(None);
+        let body = r#"{ "risk": { "max_order_value": 9007199254740992.5 } }"#;
+        let body = parsed(body).await;
+        let (status, body) = answered(change(State(st.clone()), keyed("key"), body).await).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["data"]["risk"]["max_order_value"],
+            "9007199254740992.5"
+        );
+        let saved = st.store.load_settings::<RiskLimits>().unwrap();
+        assert_eq!(saved.max_order_value, dec!(9007199254740992.5));
     }
 
     #[tokio::test]
