@@ -65,6 +65,24 @@ curl -X POST localhost:5005/api/v1/placeorder -H 'content-type: application/json
 curl localhost:5005/api/v1/positionbook -H "x-api-key: $KEY"
 ```
 
+On macOS, the keychain asks for your password again after every rebuild,
+because each build looks like a new program. To stop that, sign the engine with
+an Apple Development certificate. A free Apple Account is enough: in Xcode, open
+Settings > Accounts > Manage Certificates and add one. Then use the script in
+place of `cargo run -p prism-engine --`:
+
+```sh
+security find-identity -v -p codesigning     # lists the certificate's hash
+export PRISM_SIGN_IDENTITY=<hash>
+scripts/engine-macos.sh --port 5005
+```
+
+Click **Always Allow** for each entry the first time. macOS may ask again when
+the certificate is renewed, after a year. If no valid identity is listed, install
+the "Worldwide Developer Relations" certificate that yours was issued by, from
+[Apple](https://www.apple.com/certificateauthority/). Without
+`PRISM_SIGN_IDENTITY` the script runs the engine unsigned.
+
 Broker credentials go into the keychain with the `secrets` subcommand, which
 reads the value from stdin with echo off and never takes it as an argument:
 

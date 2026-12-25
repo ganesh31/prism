@@ -496,21 +496,21 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 
 **WebSocket** at `/ws` (P-20), on the engine's port with the `x-api-key` header, so a web page can't open it (a browser cannot send the header). All messages are JSON with a `type`. OpenAlgo's separate port, login message and price modes are not copied.
 
-- The client sends `{"action":"subscribe","symbols":[{"exchange":"NSE","symbol":"INFY"}]}`, or `unsubscribe`. The answer lists the symbols now subscribed and those `refused` with a code, so one expired contract doesn't stop a watchlist. A connection may hold 500 symbols. A message that can't be read gets a `type` of `error`, and the connection stays open.
+- The client sends `{"action":"subscribe","symbols":[{"exchange":"NSE","symbol":"INFY"}]}`, or `unsubscribe`. The answer lists the symbols now subscribed and those `refused` with a code, so one expired contract doesn't stop a watchlist. A connection may hold 500 symbols. A message that can't be read gets the error shape below with a `type` of `error`, and the connection stays open.
 - Subscribing asks Nuvama for the symbol at once, not at the next 15 s check, and answers with its last known price if there is one.
 
 | `type` | Sent | Holds |
 | --- | --- | --- |
-| `tick` | A subscribed symbol trades | `instrument`, `ltp`, `volume` (the day's), `time`, `replay` |
-| `candle` | A 1m candle of a subscribed symbol finishes | `instrument`, `replay`, and `candle` as a history row |
+| `tick` | A subscribed symbol trades | `instrument`, `ltp`, `volume` (the day's; null if not known, as in the last known price after subscribing), `time`, `replay` |
+| `candle` | A 1m candle of a subscribed symbol finishes, after its ticks | `instrument`, `replay`, and `candle` as a history row |
 | `order` | An order changes, at the broker orders go to | `data`: the whole order, as a row of the order book |
 | `position` | Positions or P&L change, at most once a second | `broker`, `data` and `total`, as the position book |
 | `risk` | The kill switch changes, or an order or modify goes over a limit | `event` of `kill_switch` with `halted`, or `limit` with `limit`, `value`, `cap`, `instrument` and `message` |
-| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `books`, `halted`, `replay` (`state`, `instrument`, `date`, `speed`), `brokers` (each `broker` and its `session`: `logged_in`, `expired` or `not_set_up`), and `symbols` (`count`, and the last download's `error`) |
+| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `books`, `halted`, `replay` (`state`, `instrument`, `date`, `speed`; only `state`, `off`, without one), `brokers` (each `broker` and its `session`: `logged_in`, `expired` or `not_set_up`), and `symbols` (`count`, and the last download's `error`) |
 
-- `order`, `position`, `risk` and `status` go to every connection. `books` is a number that changes when orders go to another broker or another replay starts or ends. The client then reads the books again: changes made before that `status` are not sent.
+- `order`, `position`, `risk` and `status` go to every connection. `books` is a number that changes when orders go to another broker or another replay starts or ends. The client then reads the books again: changes made before that `status` are not sent, and nothing of the new broker comes before it.
 - While a replay runs, its instrument's ticks and candles come from the replay only, with `replay` true. The others stay live.
-- The engine never waits for a client. One that falls behind misses old ticks. If it misses any other message, or takes over 10 s to accept one, the engine closes the connection; the client connects again, subscribes and reads the books.
+- The engine never waits for a client. One that falls behind misses old ticks. If it misses any other message, or takes over 10 s to accept one, the engine closes the connection. It closes every connection if it loses a risk event itself. Either way the client connects again, subscribes and reads the books.
 - Positions are read after an order change and every 15 s, only while a client is connected. In between they are valued at new prices without asking the broker.
 
 **Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `invalid_request` (also for a body that cannot be read), `order_not_found`, `order_not_open`, `open_orders`, `not_logged_in`, `unknown_broker`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`.
