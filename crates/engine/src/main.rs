@@ -342,7 +342,9 @@ async fn main() -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         })
         .await?;
-    paper.flush().await;
+    if !paper.shut_down().await {
+        anyhow::bail!("the paper book may be missing its last fills and prices: see the log");
+    }
     Ok(())
 }
 
