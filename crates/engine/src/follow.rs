@@ -7,7 +7,7 @@
 //! That one is kept in memory only.
 
 use crate::{AppState, Shared};
-use prism_broker::{BrokerPlugin, SessionStatus};
+use prism_broker::BrokerPlugin;
 use prism_broker_nuvama::FeedStatus;
 use prism_core::OrderUpdate;
 use prism_oms::{OrderRow, Positions, RiskEvent};
@@ -85,11 +85,7 @@ fn status(st: &AppState, (broker, books): Followed) -> Value {
         FeedStatus::Reconnecting => "reconnecting",
     };
     let session = |plugin: &Arc<dyn BrokerPlugin>| {
-        let session = match plugin.session_status() {
-            SessionStatus::LoggedIn => "logged_in",
-            SessionStatus::Expired => "expired",
-            SessionStatus::NotSetUp => "not_set_up",
-        };
+        let session = crate::brokers::session(plugin.session_status());
         json!({ "broker": plugin.id(), "session": session })
     };
     json!({

@@ -12,7 +12,7 @@
 //!    last used is stored in `nuvama.session_token` and used at once.
 //! 4. Any other session is held in memory until you confirm its account,
 //!    since another website or an older tab could have sent the callback.
-//!    The command asks you in the terminal, over endpoints that need the
+//!    The app or the command asks you, over endpoints that need the
 //!    engine's API key.
 
 use crate::{Shared, error, unauthorized};
@@ -47,7 +47,7 @@ pub async fn start(
     if !crate::authorized(&st, &headers, None) {
         return unauthorized();
     }
-    if broker != NUVAMA_ID {
+    if !in_browser(&broker) {
         return unknown_broker(&broker);
     }
     let Some(login_url) = st.nuvama.login_page_url() else {
@@ -69,6 +69,11 @@ pub async fn start(
             "expires_at": expires_at,
         })),
     )
+}
+
+/// Whether you log in to `broker` in the browser, through these endpoints.
+pub fn in_browser(broker: &str) -> bool {
+    broker == NUVAMA_ID
 }
 
 fn unknown_broker(broker: &str) -> (StatusCode, Json<Value>) {
@@ -96,7 +101,7 @@ pub async fn progress(
     if !crate::authorized(&st, &headers, None) {
         return unauthorized();
     }
-    if broker != NUVAMA_ID {
+    if !in_browser(&broker) {
         return unknown_broker(&broker);
     }
     let attempt = match query {
@@ -139,7 +144,7 @@ pub async fn confirm(
     if !crate::authorized(&st, &headers, None) {
         return unauthorized();
     }
-    if broker != NUVAMA_ID {
+    if !in_browser(&broker) {
         return unknown_broker(&broker);
     }
     match body {
@@ -204,8 +209,13 @@ pub async fn nuvama_callback(
             "The login callback opens only as a page in your browser.".into(),
         )
     };
+    page(status, &message)
+}
+
+/// What the browser shows after the redirect.
+fn page(status: StatusCode, message: &str) -> (StatusCode, Html<String>) {
     let title = match status {
-        StatusCode::ACCEPTED => "Confirm this login in your terminal",
+        StatusCode::ACCEPTED => "Confirm this login in Prism",
         s if s.is_success() => "Logged in to Nuvama",
         _ => "Nuvama login not completed",
     };
@@ -318,10 +328,10 @@ fn settle(
     }
 }
 
-/// The account itself is shown in the terminal only.
-const CONFIRM: &str = "This is not the Nuvama account Prism used last. Go back to the \
-     terminal where you ran `prism-engine login nuvama` and confirm the account there. Nothing \
-     is stored until you do.";
+/// The account itself is shown only where you confirm it.
+const CONFIRM: &str = "This is not the Nuvama account Prism used last. Go back to Prism, or to the \
+     terminal where you started this login, and confirm the account there. Nothing is stored until \
+     you do.";
 
 /// Stores the session, then starts using it.
 fn publish(st: &crate::AppState, session: &NuvamaSession) -> prism_secrets::SecretResult<()> {
@@ -615,6 +625,23 @@ mod tests {
         assert_eq!(accounts(&st), (None, None));
         assert_eq!(answer(&st, a, "ACC1", true).0, StatusCode::OK);
         assert_eq!(accounts(&st), both("ACC1"));
+    }
+
+    #[test]
+    fn the_callback_page_sends_you_back_to_the_app() {
+        let st = crate::tests::state("k");
+        let (a, _) = st.pending.start(NUVAMA_ID, Utc::now);
+        let (status, message) = settle(&st, a, session("ACC1"));
+        let (_, Html(shown)) = page(status, &message);
+        assert!(
+            shown.contains("<h1>Confirm this login in Prism</h1>"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Go back to Prism, or to the terminal where you started this login, and confirm the account there."),
+            "{shown}"
+        );
+        assert!(!shown.contains("ACC1"));
     }
 
     #[test]
