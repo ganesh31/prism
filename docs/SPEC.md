@@ -45,7 +45,7 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Paper MIS | Squared off at 15:15 as in OpenAlgo's sandbox (25 Dec 2026); this replaced "closing nothing automatically" |
 | Paper expiry | Settled when the contract stops trading, at its last price, as in OpenAlgo's sandbox (25 Dec 2026) |
 | P&L | Gross and net after charges; paper uses Dhan’s charges |
-| Risk limits | Max order value, max quantity, max daily loss |
+| Risk limits | Max order value (a separate one for futures), max quantity, max daily loss, counted from the average price as in OpenAlgo (25 Dec 2026) |
 | Kill switch | Blocks new orders only; open orders and positions stay |
 | Login | Guided manual login each morning; no stored TOTP secrets |
 | Secrets | OS keychain |
@@ -345,16 +345,22 @@ The rules for what closes by itself are ported from OpenAlgo's sandbox (`sandbox
 
 ## Risk limits and kill switch
 
-Three limits are checked on every new order and every modify, before anything reaches a broker; breaching the daily loss limit turns on the kill switch.
+The order limits are checked on every new order and every modify, before anything reaches a broker; reaching the daily loss limit turns on the kill switch. OpenAlgo has no account-wide limits; where one of its features has the same rule, Prism follows it (25 Dec 2026).
 
 | Limit | Default | Checked on | Value used |
 | --- | --- | --- | --- |
-| Max order value | ₹2,00,000 | New order, modify | Quantity × limit price; for market and SL-M, quantity × last price |
-| Max quantity | 5,000 shares or 20 lots | New order, modify | Order quantity |
-| Max daily loss | ₹5,000 | Every fill and every tick | Realised + unrealised net P&L for the day at that broker, from its own positions |
+| Max order value | ₹2,00,000 | New order, modify, except futures | Quantity × limit price; for market and SL-M, quantity × last price |
+| Max futures order value | ₹20,00,000 | New order, modify, futures only | The same; one NIFTY lot is worth ₹15,60,000 at 24,000 |
+| Max quantity | 5,000 shares or 20 lots | New order, modify | Order quantity; F&O in lots |
+| Max daily loss | ₹5,000 | Every fill and every tick | Today's realised P&L + all unrealised P&L at that broker, from its own positions; net of charges once P-18 adds them |
 
 - Limits are set in the app’s settings and stored by the engine; changing one while the kill switch is on does not turn it off.
-- A rejected order returns the limit name, the value and the cap, shown in the app’s toast.
+- **Whole lots:** an F&O quantity that is not a multiple of the lot size is refused with `invalid_request`, as in OpenAlgo's sandbox. A contract the symbol master no longer lists, which only a replay can trade, has no known lot size: 5,000 units is its quantity limit.
+- **Unrealised P&L** counts from the average price, as in OpenAlgo, also for a position held overnight: an old loss counts again each day. A position with no price yet counts only its realised P&L until its first tick.
+- **When the daily loss is read:** the active broker's and paper's positions are each read at every order update and every 15 s, and valued at every tick. A broker that cannot be read keeps the positions it last had.
+- **Reaching the limit** means a loss equal to it or larger. Turning the kill switch off while the loss is still that large turns it on again at the next check, so raise the limit first.
+- A replay's P&L never counts towards the daily loss.
+- A rejected order returns the limit's name, the value and the cap (`limit`, `value` and `cap` beside `code`), shown in the app’s toast.
 - Market and SL-M orders with no known last price are rejected.
 
 **Kill switch**
@@ -366,7 +372,7 @@ Three limits are checked on every new order and every modify, before anything re
 - Stays on until turned off by hand; resets with the trading day at 09:00 IST.
 - Shown as a red banner in the app with the reason and the time it turned on.
 
-**Acceptance:** unit tests cover each limit at, below and above its cap; the daily loss trigger fires on an unrealised loss; cancels pass while the switch is on.
+**Acceptance:** unit tests cover each limit at, below and above its cap; a part lot is refused; the daily loss trigger fires on an unrealised loss, and a loss at one broker is never added to another's; cancels pass while the switch is on.
 
 ## Charges and P&L
 
