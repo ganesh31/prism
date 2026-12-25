@@ -1,7 +1,7 @@
 info:
   name: Play on
   type: http
-  seq: 10
+  seq: 11
 
 http:
   method: POST

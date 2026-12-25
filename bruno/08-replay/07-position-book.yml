@@ -1,0 +1,40 @@
+info:
+  name: The replay has its own P&L
+  type: http
+  seq: 7
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/positionbook"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("the replay's one position, valued at the replayed price", () => {
+          expect(res.status).to.equal(200);
+          if (!bru.getVar("canReplay")) return;
+          const { broker, data, total } = res.body;
+          expect(broker).to.equal("replay");
+          expect(total.complete).to.equal(true);
+          if (bru.getVar("replayOver")) return;
+          expect(data.length).to.equal(1);
+          expect(data[0].broker).to.equal("replay");
+          expect(data[0].instrument.symbol).to.equal("INFY");
+          expect(Number(data[0].last_price)).to.equal(Number(bru.getVar("replayLtp")));
+          // One share.
+          const pnl = Number(data[0].last_price) - Number(bru.getVar("replayFill"));
+          expect(Math.abs(Number(data[0].pnl) - pnl) < 0.005).to.equal(true);
+          expect(total.pnl).to.equal(data[0].pnl);
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

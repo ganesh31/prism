@@ -1,7 +1,7 @@
 info:
   name: The chart ends at the replayed minute
   type: http
-  seq: 8
+  seq: 9
 
 http:
   method: GET

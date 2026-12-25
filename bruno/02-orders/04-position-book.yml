@@ -13,6 +13,22 @@ http:
     placement: header
 
 runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("each position and the day show their P&L", () => {
+          const { data, total } = res.body;
+          expect(total.complete).to.be.a("boolean");
+          for (const field of ["realized_pnl", "unrealized_pnl", "pnl"]) {
+            expect(total[field]).to.be.a("string");
+          }
+          for (const row of data) {
+            // null while there is no price yet.
+            for (const field of ["last_price", "unrealized_pnl", "pnl"]) {
+              expect(row[field] === null || typeof row[field] === "string").to.equal(true);
+            }
+          }
+        });
   assertions:
     - expression: res.status
       operator: eq
