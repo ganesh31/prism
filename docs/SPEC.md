@@ -49,7 +49,9 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Login | Guided manual login each morning; no stored TOTP secrets |
 | Secrets | OS keychain |
 | Watchlists | Multiple named lists, up to 50 symbols each |
-| Charts on screen | One |
+| App layout | A workspace of widgets that can be moved, popped out and customized, under one fixed bar (25 Dec 2026, ADR-0006). This replaced one fixed layout |
+| Charts on screen | Many, linked to watchlists by colour (25 Dec 2026). This replaced one chart |
+| Order pad | One in the whole app, as in OpenAlgo (25 Dec 2026) |
 | Operating systems | Windows, macOS, Linux |
 | Testing | Unit tests |
 | Release | GitHub Releases installers built by CI on each tag |
@@ -222,7 +224,7 @@ Every tick flows through a feed bus, so the chart, the paper broker and the risk
 
 ## Chart
 
-One candlestick chart, drawn on a GPUI canvas, holds price, volume and up to two indicator panes, and stays smooth at 60 fps while ticks arrive.
+A chart widget, drawn on a GPUI canvas, holds one symbol’s price, volume and up to two indicator panes, and stays smooth at 60 fps while ticks arrive.
 
 **Display**
 
@@ -264,7 +266,7 @@ Every order can be placed, changed and cancelled on the chart, and every order a
 | Cancel | × on an order line | Cancels that order |
 | Exit position | × on the position line | Market order for the open quantity, after a confirm |
 
-**Mini ticket:** with one-click off (the default), each click opens a small ticket at the cursor, pre-filled with side, type, price and the symbol’s default quantity. Enter sends, Esc closes. With one-click on, the order goes at once; the setting shows a warning the first time it is turned on.
+**Mini ticket:** with one-click off (the default), each click opens a small ticket at the cursor (one in the whole app; a click on another chart moves it there), pre-filled with side, type, price and the symbol’s default quantity. Enter sends, Esc closes. With one-click on, the order goes at once; the setting shows a warning the first time it is turned on.
 
 **What is drawn**
 
@@ -359,7 +361,7 @@ The order limits are checked on every new order and every modify, before anythin
 
 **Kill switch**
 
-- Turned on and off by hand from the app’s toolbar.
+- Turned on and off by hand from the app’s bar.
 - Covers the active broker and paper.
 - While on: new orders and modifies are rejected, also an order that would close a position; cancels still go through. To close a position, turn the switch off first.
 - Open orders and positions are left as they are.
@@ -388,14 +390,29 @@ Prism shows gross P&L and calculates no charges: the broker works out its own br
 
 ## Desktop app and watchlists
 
-The app has one fixed layout in the MVP: watchlists on the left, the chart in the middle, orders and positions along the bottom, and a toolbar on top.
+The app is a workspace of widgets: every part of the screen except one thin bar is a widget you can move, resize, close, add again and pop out into its own window (ADR-0006).
 
-**Layout**
+**The bar** stays at the top of the main window, so what it shows can't be closed or lost: engine status, broker login status (Nuvama, Dhan), mode (Paper, Dhan sandbox, Replay), kill switch, one-click toggle, settings, and a menu to add a widget or reset the layout.
 
-- **Toolbar:** broker login status (Nuvama, Dhan), mode (Paper, Dhan sandbox, Replay), kill switch, one-click toggle, settings.
-- **Watchlists:** tabs of named lists, up to 50 symbols each; rows show symbol, last price, change and % change, updating live.
-- **Chart:** the symbol selected in the watchlist (Chart and Chart trading sections).
-- **Bottom panel:** tabs for open orders, positions with P&L, and today’s trades.
+**Widgets**
+
+| Widget | Open at once | Shows |
+| --- | --- | --- |
+| Watchlist | Many | One named list at a time, up to 50 symbols; symbol, last price, change and % change, updating live |
+| Chart | Many | One symbol (Chart and Chart trading sections) |
+| Orders | One | Open orders |
+| Positions | One | Positions with P&L |
+| Trades | One | Today’s trades |
+
+- **Default layout:** a watchlist on the left, a chart on the right, and orders, positions and trades as tabs below the chart.
+- **Arrange:** drag a widget by its title to the edge of another to split, or onto it to make tabs; drag a divider to resize.
+- **Add:** a new widget opens at the right edge. Adding one that may only be open once, and is, brings it to the front instead.
+- **Pop out:** a button on the title moves the widget into its own window, with its state kept. Closing that window puts it back where it was. Closing the main window closes the app.
+- **Link colours:** a watchlist or chart may carry one of four colours. Choosing a symbol in one changes every widget of that colour, in any window, and no other. A new one starts blue; a widget without a colour keeps its own symbol.
+- **Order pad:** at most one is open in the whole app, across all windows and charts, as in OpenAlgo; opening it again moves it to the new order. In the MVP it is the mini ticket, a pop-up and not a widget.
+- **One engine connection** serves every widget and window.
+- **Saved:** the layout, each widget’s colour and settings, and the pop-out windows are kept in `layout.json` in the OS data directory, so the workspace opens before the engine answers. A window whose screen is gone opens on the main one. A file that can’t be read is kept as `layout.old.json` and the default layout opens. A widget this version doesn’t know keeps its place and its settings.
+- Later: named layouts, a lock against accidental moves, and dragging a widget straight out of the window. Market depth and option chain widgets come after the MVP; many of each may be open.
 
 **Watchlists**
 
@@ -405,9 +422,13 @@ The app has one fixed layout in the MVP: watchlists on the left, the chart in th
 
 **Settings:** default quantity per symbol (F&O in lots), SL limit offset in ticks, risk limits, one-click trading, engine address.
 
-**Engine connection:** the app connects to `127.0.0.1` by default; if the engine is down it shows “Engine not running” with a Start button that launches the bundled engine.
+**Engine connection**
 
-**Acceptance:** unit tests cover watchlist storage and the 50-symbol cap; the app starts, connects to a local engine and renders the default layout on all three OSes in CI.
+- On launch the app uses the engine already running on `127.0.0.1`, or starts the bundled one. If something else holds the port it says so and starts nothing.
+- The bar shows the engine as starting, connected, reconnecting (tried every second) or not running. Not running gives the reason and a Start button; a crashed engine is not restarted by itself.
+- Closing the app stops the engine if the app started it, also when the app crashes. An engine started by hand keeps running. While it is off, paper orders don’t fill, and a square-off it missed is done at its next start.
+
+**Acceptance:** unit tests cover watchlist storage and the 50-symbol cap. App tests run without a screen on all three OSes in CI: the default layout is drawn, a widget pops out and returns with its state, a layout survives a restart, link colours change only their own widgets, and the app connects to a stand-in engine.
 
 ## Storage and settings
 
@@ -417,6 +438,7 @@ All engine state lives in one SQLite file in the OS data directory (for example 
 - **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, `history_coverage` in P-09, the paper broker's `paper_orders` and `paper_positions` in P-13, `watchlists` in P-24. Each is a new migration. There is no table of orders sent to other brokers (ADR-0004).
 - **Encoding:** money and prices are `TEXT` holding the `Decimal` string; timestamps are `INTEGER` Unix milliseconds in UTC.
 - **Settings:** `settings(key TEXT PRIMARY KEY, value TEXT)`, one JSON row per section (`risk`, `broker`, `trading`) read into a typed struct with defaults; a missing row means defaults, and new fields need no migration.
+- **App layout:** `layout.json` beside the database, written by the app only; it holds no secret and no account id.
 - **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`, plus the hidden development flags `--watch` and `--record-dir`.
 
 **Acceptance:** unit tests run migrations on a fresh database, round-trip `Decimal` and UTC values, and read defaults for a missing settings row.
@@ -427,11 +449,11 @@ You log in to each broker once each morning in your own browser; the engine catc
 
 **Guided login**
 
-1. The toolbar shows each broker as Logged in, Expired or Not set up.
+1. The bar shows each broker as Logged in, Expired or Not set up.
 2. Clicking Log in opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/<broker>/callback`, OpenAlgo's path) as the redirect. Starting the login records a one-time pending login for that broker, valid for 10 minutes; the callback is accepted only while it exists, and the first login whose session is stored uses it up, so a redirect that arrives with no pending login can never write any broker's token. Starting another login replaces it, and a callback still completing the earlier one is refused. Nuvama's redirect does not say which login it belongs to, so if you start a second login and then finish in the first one's tab, that tab completes the second login. A callback that fails (no request id, one the broker rejects, or a session the keychain does not store) leaves the pending login in place, so a junk request from another page cannot spoil the login. The callback is accepted only as a page load: a request the browser marks with a `Sec-Fetch-Dest` other than `document` (an image, script, frame or `fetch` from another page) is refused. (Nuvama does not echo a `state` parameter, so the binding lives in the engine.) The running engine starts the login (`POST /api/v1/login/{broker}`) and keeps the pending login in memory only; `prism-engine login nuvama` calls that endpoint, opens the page it answers with and follows the login to its end, so the engine must be running.
 3. You enter your user id, password and TOTP on the broker’s own page.
 4. The engine receives the request id or token, completes the broker’s session calls (Nuvama: vendor session from `nuvama.api_key` and `nuvama.api_secret`, then the session for the request id), and stores the session in `nuvama.session_token`. A session for the account last used is stored at once. **Any other account, a first login included, is confirmed first**, because an older tab or another website could have sent its own request id: the engine holds the session in memory, neither stored nor used, and the app, or `prism-engine login nuvama` if you started it there, shows the account and asks whether to use it. Only a yes stores it. A no, or no answer within the 10 minutes, drops it and leaves the current session as it was. If another callback replaces the held session while you are asked, your yes is refused and you are asked again. The confirmation needs the engine's API key, so no website can give it; the callback page only sends you back to the app or the terminal and never shows the account.
-5. The toolbar turns green; data and orders start. Logging in to an order broker makes it the active broker (Broker plugins and active broker).
+5. The bar turns green; data and orders start. Logging in to an order broker makes it the active broker (Broker plugins and active broker).
 
 **Dhan sandbox:** the sandbox client id and access token are pasted once into settings and kept until they expire. Until the app can take them (P-42), `prism-engine secrets set <owner>.<field>` stores them, and the engine reads them when it starts.
 
@@ -525,19 +547,19 @@ Every crate ships with unit tests that run in CI on each push, and each version 
 
 - Unit tests only, per the decision log; each spec section lists its acceptance tests.
 - Broker adapters are tested against recorded JSON responses saved under `testdata/`, never against live APIs in CI.
-- CI runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` for the workspace, and builds the app, on Linux, macOS and Windows, on latest stable Rust with no toolchain pin. `main` requires these checks to pass before a merge.
+- CI runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` for the workspace, and builds and tests the app, on Linux, macOS and Windows, on latest stable Rust with no toolchain pin. `main` requires these checks to pass before a merge.
 - Before each release, a manual checklist run on a trading day: log in, chart live, place and drag each order type on paper and in the Dhan sandbox.
 
 **Release**
 
 - A `v*` tag builds the engine and app together: `.dmg` for macOS, `.msi` for Windows, AppImage for Linux.
-- The app bundles the engine and starts it on launch.
+- The app bundles the engine and starts it on launch, unless one is running.
 - Installers are unsigned in the MVP, so macOS and Windows show a warning on first open; the README says how to allow it.
 - Each release lists its changes and the OpenAlgo commit its broker mappings come from.
 
 ## Out of scope and risks
 
-**Not in the MVP:** live orders, charges and net P&L, the daily loss limit and the automatic kill switch, the VPS and static IP, Kite, Nuvama orders, Dhan data, market depth, option chain, multiple charts, drawing tools, strategies, backtesting, webhooks, alerts, the tax ledger, partial fills, a merged order book across brokers, several accounts or one window per broker, signed installers, and the DuckDB candle store (added with backtesting in Phase 2, or once candles pass about 50 million rows).
+**Not in the MVP:** live orders, charges and net P&L, the daily loss limit and the automatic kill switch, the VPS and static IP, Kite, Nuvama orders, Dhan data, market depth, option chain, named layouts, drawing tools, strategies, backtesting, webhooks, alerts, the tax ledger, partial fills, a merged order book across brokers, several accounts or one window per broker, signed installers, and the DuckDB candle store (added with backtesting in Phase 2, or once candles pass about 50 million rows).
 
 **Risks**
 
