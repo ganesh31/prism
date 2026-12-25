@@ -1,0 +1,28 @@
+info:
+  name: Live updates need a WebSocket
+  type: http
+  seq: 2
+
+http:
+  method: GET
+  url: "{{baseUrl}}/ws"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "400"
+    - expression: res.body.code
+      operator: eq
+      value: invalid_request
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

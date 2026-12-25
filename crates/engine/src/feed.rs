@@ -1,6 +1,7 @@
-//! Feeds the bus: Nuvama's ticks in, and the symbol set Nuvama is asked for
+//! Feeds the bus and the app: Nuvama's ticks in, and the symbol set Nuvama is asked for
 //! (docs/SPEC.md, Nuvama data and history store, Live ticks).
 
+use crate::live::Live;
 use prism_broker::{BrokerError, BrokerResult, ExecutionBroker, MarketData, SessionStatus};
 use prism_core::{Exchange, InstrumentKey};
 use prism_feed::FeedBus;
@@ -11,17 +12,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::watch;
+use tokio::time::{MissedTickBehavior, interval};
 
-/// How often open orders and positions are read for the symbol set. A chart
-/// or watchlist change will not wait for it (P-19, P-20).
+/// How often open orders and positions are read for the symbol set.
 const REFRESH: Duration = Duration::from_secs(15);
 
 /// Publishes every tick to the bus. Ends when the source is gone.
-pub async fn publish(mut ticks: broadcast::Receiver<prism_core::Tick>, bus: Arc<FeedBus>) {
+pub async fn publish(
+    mut ticks: broadcast::Receiver<prism_core::Tick>,
+    bus: Arc<FeedBus>,
+    live: Live,
+) {
     loop {
         match ticks.recv().await {
             Ok(tick) => {
-                bus.publish(tick);
+                bus.publish(tick.clone());
+                live.tick(&tick);
             }
             Err(RecvError::Lagged(n)) => {
                 tracing::warn!(dropped = n, "the feed bus fell behind: dropped old ticks");
@@ -34,7 +41,7 @@ pub async fn publish(mut ticks: broadcast::Receiver<prism_core::Tick>, bus: Arc<
 /// The symbols with an open order or position at each broker. A broker that
 /// cannot be read keeps the symbols it last had, so a network error does not
 /// stop the prices of an open position.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Held(BTreeMap<&'static str, HashSet<InstrumentKey>>);
 
 impl Held {
@@ -79,28 +86,65 @@ async fn open_symbols(broker: &dyn ExecutionBroker) -> BrokerResult<HashSet<Inst
     Ok(orders.chain(positions).collect())
 }
 
-/// Keeps the subscription to `watch` plus every symbol with an open order or
-/// position at the active broker or paper. `state` is read each round, since
-/// the active broker can change; while logged out of Nuvama nothing is read.
+/// Keeps the subscription to `watch`, what the app asked for, and every symbol
+/// with an open order or position at the active broker or paper. A change by
+/// the app goes out at once, and everything within a second of a login.
+/// `state` is read each time, since the active broker can change; while logged
+/// out of Nuvama no broker is read.
 pub async fn keep_subscribed(
     data: Arc<dyn MarketData>,
     watch: Vec<InstrumentKey>,
+    live: Live,
     state: impl Fn() -> (SessionStatus, Vec<Arc<dyn ExecutionBroker>>),
 ) {
-    let mut held = Held::default();
-    let mut every = tokio::time::interval(REFRESH);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        every.tick().await;
-        let (session, brokers) = state();
-        if session != SessionStatus::LoggedIn {
-            continue;
+    let (login, mut logins) = watch::channel(());
+    let (read, mut reads) = watch::channel(Held::default());
+    let read_brokers = async {
+        let mut held = Held::default();
+        let mut every = interval(REFRESH);
+        every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        every.reset();
+        loop {
+            tokio::select! {
+                _ = every.tick() => {}
+                Ok(()) = logins.changed() => every.reset(),
+            }
+            let (session, brokers) = state();
+            if session == SessionStatus::LoggedIn {
+                held.refresh(&brokers).await;
+                read.send_replace(held.clone());
+            }
         }
-        held.refresh(&brokers).await;
-        if let Err(e) = data.subscribe(&held.with(&watch)).await {
-            tracing::warn!(error = %e, "could not change the live data symbols");
+    };
+    // Apart from the reads, so a broker slow to answer holds up no symbol.
+    let subscribe = async {
+        let mut wanted = live.wanted_changes();
+        let mut second = interval(Duration::from_secs(1));
+        second.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut was_logged_in = false;
+        loop {
+            let changed = tokio::select! {
+                Ok(()) = reads.changed() => true,
+                Ok(()) = wanted.changed() => true,
+                _ = second.tick() => false,
+            };
+            let logged_in = state().0 == SessionStatus::LoggedIn;
+            let new_login = logged_in && !was_logged_in;
+            was_logged_in = logged_in;
+            if new_login {
+                login.send_replace(());
+            }
+            if !(new_login || logged_in && changed) {
+                continue;
+            }
+            let watched = [watch.clone(), live.wanted()].concat();
+            let all = reads.borrow().with(&watched);
+            if let Err(e) = data.subscribe(&all).await {
+                tracing::warn!(error = %e, "could not change the live data symbols");
+            }
         }
-    }
+    };
+    tokio::join!(read_brokers, subscribe);
 }
 
 /// `active` and `paper`, once each when paper is the active one.
@@ -149,33 +193,43 @@ pub fn recorder(dir: &Path) -> anyhow::Result<impl FnMut(&str) + Send + 'static>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use prism_core::*;
     use rust_decimal_macros::dec;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn nse(symbol: &str) -> InstrumentKey {
         InstrumentKey::new(Exchange::Nse, symbol)
     }
 
-    struct Fake {
+    pub struct Fake {
         id: &'static str,
         /// `None`: cannot be read.
-        book: Mutex<Option<(Vec<BrokerOrder>, Vec<Position>)>>,
-        updates: broadcast::Sender<OrderUpdate>,
+        pub book: Mutex<Option<(Vec<BrokerOrder>, Vec<Position>)>>,
+        pub updates: broadcast::Sender<OrderUpdate>,
+        /// How long its orders take to arrive once they are read.
+        pub slow: Mutex<Duration>,
+        /// Reads of its orders, and of its positions.
+        pub reads: [AtomicUsize; 2],
         /// Accepts a read and never answers it.
-        stalled: AtomicBool,
+        pub stalled: AtomicBool,
     }
 
     impl Fake {
-        fn new(id: &'static str, orders: Vec<BrokerOrder>, positions: Vec<Position>) -> Arc<Self> {
+        pub fn new(
+            id: &'static str,
+            orders: Vec<BrokerOrder>,
+            positions: Vec<Position>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 id,
                 book: Mutex::new(Some((orders, positions))),
-                updates: broadcast::channel(1).0,
+                updates: broadcast::channel(16).0,
+                slow: Mutex::default(),
+                reads: Default::default(),
                 stalled: AtomicBool::new(false),
             })
         }
@@ -201,12 +255,18 @@ mod tests {
             unreachable!()
         }
         async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
+            self.reads[0].fetch_add(1, Ordering::Relaxed);
             if self.stalled.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await;
             }
-            Ok(self.read()?.0)
+            let (book, slow) = (self.read(), *self.slow.lock().unwrap());
+            if !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
+            Ok(book?.0)
         }
         async fn positions(&self) -> BrokerResult<Vec<Position>> {
+            self.reads[1].fetch_add(1, Ordering::Relaxed);
             Ok(self.read()?.1)
         }
         fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
@@ -214,7 +274,7 @@ mod tests {
         }
     }
 
-    fn order(symbol: &str, status: OrderStatus) -> BrokerOrder {
+    pub fn order(symbol: &str, status: OrderStatus) -> BrokerOrder {
         BrokerOrder {
             broker_order_id: BrokerOrderId(symbol.into()),
             tag: None,
@@ -237,7 +297,7 @@ mod tests {
         }
     }
 
-    fn position(symbol: &str, net_quantity: i64) -> Position {
+    pub fn position(symbol: &str, net_quantity: i64) -> Position {
         Position {
             instrument: nse(symbol),
             product: Product::Mis,
@@ -310,8 +370,96 @@ mod tests {
         })
         .unwrap();
         drop(tx);
-        publish(rx, bus.clone()).await;
+        let live = Live::new(bus.clone());
+        let mut feeds = live.subscribe();
+        publish(rx, bus.clone(), live).await;
+        assert!(feeds.ticks.try_recv().is_ok(), "and the app");
         assert_eq!(bus.latest(&nse("INFY")).unwrap().price, dec!(1512.35));
+    }
+
+    #[derive(Default)]
+    struct Asked(Mutex<Vec<Vec<String>>>);
+
+    #[async_trait]
+    impl MarketData for Asked {
+        fn id(&self) -> &'static str {
+            "asked"
+        }
+        async fn subscribe(&self, instruments: &[InstrumentKey]) -> BrokerResult<()> {
+            // The same set again changes nothing at Nuvama.
+            let (mut asked, new) = (self.0.lock().unwrap(), sorted(instruments.to_vec()));
+            if asked.last() != Some(&new) {
+                asked.push(new);
+            }
+            Ok(())
+        }
+        fn ticks(&self) -> broadcast::Receiver<Tick> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_subscription_reaches_the_feed_at_once() {
+        let paper = Fake::new("paper", vec![], vec![position("TCS", 5)]);
+        let (data, live) = (Arc::new(Asked::default()), Live::new(Arc::default()));
+        let brokers = order_brokers(paper.clone(), paper.clone());
+        let state = move || (SessionStatus::LoggedIn, brokers.clone());
+        let watch = vec![nse("SBIN")];
+        tokio::spawn(keep_subscribed(data.clone(), watch, live.clone(), state));
+        let soon = || tokio::time::sleep(Duration::from_millis(10));
+        soon().await;
+        // What it holds is not read again.
+        *paper.book.lock().unwrap() = Some((vec![], vec![]));
+        let mut app = live.hold();
+        app.add(nse("INFY"));
+        soon().await;
+        drop(app);
+        soon().await;
+        let held = vec!["NSE:SBIN", "NSE:TCS"];
+        let with = vec!["NSE:INFY", "NSE:SBIN", "NSE:TCS"];
+        // What needs no broker goes first.
+        let first = vec!["NSE:SBIN"];
+        assert_eq!(*data.0.lock().unwrap(), [first, held.clone(), with, held]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_broker_does_not_hold_up_a_new_subscription() {
+        let paper = Fake::new("paper", vec![], vec![]);
+        paper.stalled.store(true, Ordering::Relaxed);
+        let (data, live) = (Arc::new(Asked::default()), Live::new(Arc::default()));
+        let brokers = order_brokers(paper.clone(), paper);
+        let state = move || (SessionStatus::LoggedIn, brokers.clone());
+        tokio::spawn(keep_subscribed(data.clone(), vec![], live.clone(), state));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut app = live.hold();
+        app.add(nse("INFY"));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(data.0.lock().unwrap().last().unwrap(), &["NSE:INFY"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_brings_the_wanted_symbols_within_a_second() {
+        let paper = Fake::new("paper", vec![], vec![position("TCS", 5)]);
+        let (data, live) = (Arc::new(Asked::default()), Live::new(Arc::default()));
+        let brokers = order_brokers(paper.clone(), paper.clone());
+        let session = prism_broker::SessionFlag::new(SessionStatus::Expired);
+        let now = session.clone();
+        let state = move || (now.get(), brokers.clone());
+        tokio::spawn(keep_subscribed(data.clone(), vec![], live.clone(), state));
+        let mut app = live.hold();
+        app.add(nse("INFY"));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(data.0.lock().unwrap().is_empty());
+        assert_eq!(paper.reads[0].load(Ordering::Relaxed), 0);
+        for _ in 0..2 {
+            session.set(SessionStatus::LoggedIn);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let last = data.0.lock().unwrap().last().cloned();
+            assert_eq!(last.unwrap(), ["NSE:INFY", "NSE:TCS"]);
+            session.set(SessionStatus::Expired);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        assert_eq!(paper.reads[0].load(Ordering::Relaxed), 2, "one a login");
     }
 
     #[test]

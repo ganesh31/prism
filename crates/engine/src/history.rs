@@ -107,6 +107,8 @@ pub struct History {
 
 /// What ticks have built.
 struct Live {
+    /// Hears each finished minute once.
+    app: crate::live::Live,
     builder: CandleBuilder,
     /// Finished minutes not in the store yet.
     unsaved: VecDeque<(InstrumentKey, Candle)>,
@@ -115,8 +117,9 @@ struct Live {
 }
 
 impl Live {
-    fn new(hours: Arc<MarketHours>) -> Self {
+    fn new(hours: Arc<MarketHours>, app: crate::live::Live) -> Self {
         Self {
+            app,
             builder: CandleBuilder::new(hours),
             unsaved: VecDeque::new(),
             failing: false,
@@ -125,16 +128,20 @@ impl Live {
 
     /// Whether the tick finished a minute.
     fn push(&mut self, tick: &Tick, now: DateTime<Utc>) -> bool {
-        let done = self.builder.push(tick, now);
-        let finished = done.is_some();
-        self.unsaved
-            .extend(done.map(|c| (tick.instrument.clone(), c)));
-        finished
+        let Some(candle) = self.builder.push(tick, now) else {
+            return false;
+        };
+        self.app.candle(&tick.instrument, &candle);
+        self.unsaved.push_back((tick.instrument.clone(), candle));
+        true
     }
 
     /// Whether there is anything to store.
     fn take_finished(&mut self, now: DateTime<Utc>) -> bool {
-        self.unsaved.extend(self.builder.take_finished(now));
+        for (key, candle) in self.builder.take_finished(now) {
+            self.app.candle(&key, &candle);
+            self.unsaved.push_back((key, candle));
+        }
         !self.unsaved.is_empty()
     }
 
@@ -183,14 +190,16 @@ impl History {
         source: Arc<dyn HistorySource>,
         store: Arc<dyn CandleStore>,
         hours: Arc<MarketHours>,
+        app: crate::live::Live,
     ) -> Self {
-        Self::paced(source, store, hours, PACE, FIRST_BACKOFF)
+        Self::paced(source, store, hours, app, PACE, FIRST_BACKOFF)
     }
 
     fn paced(
         source: Arc<dyn HistorySource>,
         store: Arc<dyn CandleStore>,
         hours: Arc<MarketHours>,
+        app: crate::live::Live,
         pace: Wait,
         backoff: Wait,
     ) -> Self {
@@ -198,7 +207,7 @@ impl History {
             inner: Arc::new(Inner {
                 source,
                 store,
-                live: Mutex::new(Live::new(hours.clone())),
+                live: Mutex::new(Live::new(hours.clone(), app)),
                 hours,
                 known: Mutex::default(),
                 daily: tokio::sync::RwLock::default(),
@@ -799,7 +808,7 @@ impl Interval {
 
 /// One candle, in OpenAlgo's field names; `timestamp` is the bar's start in
 /// Unix seconds, prices are text like everywhere in this API.
-fn row(c: &Candle) -> serde_json::Value {
+pub(crate) fn row(c: &Candle) -> serde_json::Value {
     json!({
         "timestamp": c.time.timestamp(),
         "open": c.open,
@@ -1009,10 +1018,15 @@ pub(crate) mod tests {
     }
 
     fn service(source: Arc<Fake>, store: &Store) -> History {
+        heard_by(source, store, crate::live::Live::new(Arc::default()))
+    }
+
+    fn heard_by(source: Arc<Fake>, store: &Store, app: crate::live::Live) -> History {
         History::paced(
             source,
             Arc::new(store.clone()),
             Arc::new(MarketHours::new(Calendar::nse())),
+            app,
             Wait::ZERO,
             Wait::from_millis(1),
         )
@@ -1596,10 +1610,30 @@ pub(crate) mod tests {
         assert_eq!(c.volume, 100);
     }
 
+    #[test]
+    fn a_minute_the_clock_finishes_is_sent_once() {
+        let app = crate::live::Live::new(Arc::default());
+        let mut feeds = app.subscribe();
+        let mut live = Live::new(Arc::new(MarketHours::new(Calendar::nse())), app);
+        // The day's last minute: no tick follows it.
+        let t = tick("2026-12-18T09:59:30Z", dec!(100), 1);
+        assert!(!live.push(&t, t.time));
+        assert!(crate::live::tests::account(&mut feeds).is_empty());
+        for _ in 0..2 {
+            live.take_finished(utc("2026-12-18T10:01:00Z"));
+        }
+        let sent = crate::live::tests::account(&mut feeds);
+        assert_eq!(sent.len(), 1);
+        let start = utc("2026-12-18T09:59:00Z").timestamp();
+        assert_eq!(sent[0]["candle"]["timestamp"], start);
+    }
+
     #[tokio::test]
-    async fn finished_minutes_from_the_bus_are_stored() {
+    async fn finished_minutes_from_the_bus_are_stored_and_sent() {
         let store = Store::open_in_memory().unwrap();
-        let h = service(Fake::new(vec![], 1), &store);
+        let app = crate::live::Live::new(Arc::default());
+        let mut feeds = app.subscribe();
+        let h = heard_by(Fake::new(vec![], 1), &store, app);
         let bus = prism_feed::FeedBus::default();
         let builder = tokio::spawn(h.clone().build(bus.subscribe("candle builder")));
         let mut t = tick("2026-12-18T03:45:00Z", dec!(100), 1);
@@ -1629,6 +1663,10 @@ pub(crate) mod tests {
             (all[0].open, all[0].close, all[0].volume),
             (dec!(101), dec!(99), 5)
         );
+        let sent = crate::live::tests::account(&mut feeds);
+        assert_eq!(sent.len(), 1, "the forming one is not finished");
+        assert_eq!(sent[0]["candle"], row(&all[0]));
+        assert_eq!(sent[0]["replay"], false);
     }
 
     #[test]

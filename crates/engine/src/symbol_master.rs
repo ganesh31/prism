@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use prism_core::ist_date;
 use prism_store::Store;
 use prism_symbols::{SymbolMaster, Symbols, refresh};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 const RETRY: Duration = Duration::from_secs(15 * 60);
@@ -20,6 +21,25 @@ const TICK: Duration = Duration::from_secs(60);
 
 /// Mismatches past this many are named together in one warning.
 const LOGGED_MISMATCHES: usize = 50;
+
+/// Whether the symbol list is being kept fresh, for the app. Clones share it.
+#[derive(Clone, Default)]
+pub struct Health(Arc<Mutex<Option<String>>>);
+
+impl Health {
+    pub fn note<T>(&self, download: &anyhow::Result<T>) {
+        let error = download.as_ref().err().map(|e| e.to_string());
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = error;
+    }
+
+    /// Why the last download failed; `None` if it did not.
+    pub fn error(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
 
 /// The stored copy and when it was downloaded (`None` with no copy).
 pub fn load(store: &Store) -> anyhow::Result<(Symbols, Option<DateTime<Utc>>)> {
@@ -36,8 +56,20 @@ pub fn load(store: &Store) -> anyhow::Result<(Symbols, Option<DateTime<Utc>>)> {
 }
 
 /// Downloads both files, stores the joined table and swaps it in. Returns
-/// the time recorded as the download time: when it started.
+/// the time recorded as the download time: when it started. `health` keeps
+/// the outcome.
 pub async fn download(
+    store: &Store,
+    symbols: &Symbols,
+    client: &reqwest::Client,
+    health: &Health,
+) -> anyhow::Result<DateTime<Utc>> {
+    let done = try_download(store, symbols, client).await;
+    health.note(&done);
+    done
+}
+
+async fn try_download(
     store: &Store,
     symbols: &Symbols,
     client: &reqwest::Client,
@@ -77,9 +109,10 @@ async fn download_until_done(
     store: &Store,
     symbols: &Symbols,
     client: &reqwest::Client,
+    health: &Health,
 ) -> DateTime<Utc> {
     loop {
-        match download(store, symbols, client).await {
+        match download(store, symbols, client, health).await {
             Ok(at) => return at,
             Err(e) => {
                 tracing::warn!(
@@ -101,6 +134,7 @@ pub async fn keep_fresh(
     store: Store,
     symbols: Symbols,
     client: reqwest::Client,
+    health: Health,
     mut last: Option<DateTime<Utc>>,
     first_wait: Duration,
 ) {
@@ -108,7 +142,7 @@ pub async fn keep_fresh(
     loop {
         let wait = refresh::wait_for_next(last, Utc::now());
         if wait.is_zero() {
-            last = Some(download_until_done(&store, &symbols, &client).await);
+            last = Some(download_until_done(&store, &symbols, &client, &health).await);
         } else {
             tokio::time::sleep(wait.min(TICK)).await;
         }
@@ -122,5 +156,20 @@ pub fn first_wait(startup_attempt_failed: bool) -> Duration {
         RETRY
     } else {
         Duration::ZERO
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_download_shows_until_one_succeeds() {
+        let health = Health::default();
+        assert_eq!(health.error(), None);
+        health.note::<()>(&Err(anyhow::anyhow!("no answer")));
+        assert_eq!(health.clone().error().as_deref(), Some("no answer"));
+        health.note(&Ok(()));
+        assert_eq!(health.error(), None);
     }
 }

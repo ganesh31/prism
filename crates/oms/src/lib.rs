@@ -30,7 +30,7 @@ use prism_feed::{LastPrice, NoPrices};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
-use tokio::sync::{RwLock as AsyncRwLock, RwLockReadGuard, RwLockWriteGuard, broadcast};
+use tokio::sync::{RwLock as AsyncRwLock, RwLockReadGuard, RwLockWriteGuard, broadcast, watch};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OmsError {
@@ -115,6 +115,19 @@ struct Route {
     replay: Option<ReplayRoute>,
 }
 
+/// Something the app should show at once.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RiskEvent {
+    /// The kill switch went on or off.
+    KillSwitch { halted: bool },
+    /// A new order or a modify was refused for going over a limit.
+    Limit {
+        exceeded: Exceeded,
+        instrument: InstrumentKey,
+        message: String,
+    },
+}
+
 /// Holds back new places, modifies and cancels until it is dropped. See
 /// [`Oms::hold`].
 pub struct Hold<'a> {
@@ -136,6 +149,7 @@ pub struct Quiet<'a>(#[allow(dead_code)] Hold<'a>);
 pub struct Oms {
     /// Where orders go and are read from.
     route: RwLock<Route>,
+    routes: watch::Sender<u64>,
     /// Read by each place, modify and cancel from picking its broker to the
     /// broker's answer, retries included, so a replay cannot start midway.
     in_flight: AsyncRwLock<()>,
@@ -147,6 +161,7 @@ pub struct Oms {
     /// Values MARKET and SL-M orders for the order-value limit.
     prices: Arc<dyn LastPrice>,
     halted: AtomicBool,
+    risks: broadcast::Sender<RiskEvent>,
     read_deadline: Duration,
     /// The symbol master's check; without one every instrument may be
     /// ordered (unit tests of other rules).
@@ -160,11 +175,13 @@ impl Oms {
                 usual: route,
                 replay: None,
             }),
+            routes: watch::channel(0).0,
             in_flight: AsyncRwLock::default(),
             admission: AsyncRwLock::default(),
             limits: RwLock::new(limits),
             prices: Arc::new(NoPrices),
             halted: AtomicBool::new(false),
+            risks: broadcast::channel(64).0,
             read_deadline: READ_DEADLINE,
             tradability: None,
         }
@@ -187,7 +204,18 @@ impl Oms {
         };
         let listed = self.tradability.as_ref();
         let lot_size = listed.and_then(|t| t.lot_size(&req.instrument));
-        self.limits().check(req, last_price, lot_size)
+        let checked = self.limits().check(req, last_price, lot_size);
+        if let Err(e) = &checked
+            && let Some(exceeded) = e.exceeded()
+        {
+            // No receiver is not an error.
+            let _ = self.risks.send(RiskEvent::Limit {
+                exceeded,
+                instrument: req.instrument.clone(),
+                message: e.to_string(),
+            });
+        }
+        checked
     }
 
     pub fn limits(&self) -> RiskLimits {
@@ -289,14 +317,22 @@ impl Oms {
 
     fn set_replay(&self, replay: Option<ReplayRoute>) {
         let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
+        let changed = route.replay.is_some() || replay.is_some();
         route.replay = replay;
+        if changed {
+            self.routes.send_modify(|n| *n += 1);
+        }
     }
 
     /// Points the OMS at another broker; returns the previous one's id.
     fn set_route(&self, broker: Arc<dyn ExecutionBroker>) -> &'static str {
         let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
         let previous = route.usual.id();
+        let changed = route.replay.is_none() && !Arc::ptr_eq(&route.usual, &broker);
         route.usual = broker;
+        if changed {
+            self.routes.send_modify(|n| *n += 1);
+        }
         if previous != route.usual.id() {
             tracing::info!(
                 from = previous,
@@ -457,22 +493,46 @@ impl Oms {
         Ok(Book { broker, rows })
     }
 
+    /// The number of the route, raised each time orders go to another broker
+    /// or replay from then on.
+    pub fn route_changes(&self) -> watch::Receiver<u64> {
+        self.routes.subscribe()
+    }
+
+    /// `book` at the latest prices, without asking its broker. `None` once
+    /// orders go to another one.
+    pub fn revalue(&self, book: &Positions) -> Option<Positions> {
+        let (route, replay) = self.route();
+        (route.id() == book.broker).then(|| {
+            let positions = book.rows.iter().map(|row| row.position.clone());
+            self.value(book.broker, positions, replay.as_ref())
+        })
+    }
+
     /// The route's positions, each valued at the last price, and their total.
     pub async fn positions(&self) -> Result<Positions, OmsError> {
         let (route, replay) = self.route();
-        let prices = replay.as_ref().map_or(&self.prices, |r| &r.prices);
-        let broker = route.id();
         let positions = self.read(route.positions()).await?.into_iter();
+        Ok(self.value(route.id(), positions, replay.as_ref()))
+    }
+
+    fn value(
+        &self,
+        broker: &'static str,
+        positions: impl Iterator<Item = Position>,
+        replay: Option<&ReplayRoute>,
+    ) -> Positions {
+        let prices = replay.map_or(&self.prices, |r| &r.prices);
         let value = |position: Position| {
             let price = prices.latest(&position.instrument);
             PositionRow::new(broker, position, price)
         };
         let rows: Vec<_> = positions.map(value).collect();
-        Ok(Positions {
+        Positions {
             broker,
             total: DayPnl::of(&rows),
             rows,
-        })
+        }
     }
 
     /// Orders at the usual broker that may still change. The app warns before a
@@ -494,13 +554,24 @@ impl Oms {
         (route.id(), route.order_updates())
     }
 
+    /// Kill switch changes and refusals by a limit, from now on.
+    pub fn risk_events(&self) -> broadcast::Receiver<RiskEvent> {
+        self.risks.subscribe()
+    }
+
     pub fn halt(&self) {
-        self.halted.store(true, Ordering::SeqCst);
+        self.set_halted(true);
         tracing::warn!("kill switch on");
     }
 
     pub fn resume(&self) {
-        self.halted.store(false, Ordering::SeqCst);
+        self.set_halted(false);
+    }
+
+    fn set_halted(&self, halted: bool) {
+        if self.halted.swap(halted, Ordering::SeqCst) != halted {
+            let _ = self.risks.send(RiskEvent::KillSwitch { halted });
+        }
     }
 
     pub fn is_halted(&self) -> bool {
@@ -1442,5 +1513,124 @@ mod tests {
         assert_eq!(oms.open_orders().await.unwrap(), 2);
         broker.set_status(&a, OrderStatus::Complete);
         assert_eq!(oms.open_orders().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_route_change_is_seen() {
+        let (first, other) = (Resting::new("first"), Resting::new("other"));
+        let oms = Oms::new(first.clone(), RiskLimits::default());
+        let mut routes = oms.route_changes();
+        let mut raised = || {
+            let raised = routes.has_changed().unwrap();
+            routes.mark_unchanged();
+            raised
+        };
+        oms.set_route(first.clone());
+        assert!(!raised(), "the same broker");
+        oms.set_route(other.clone());
+        assert!(raised());
+        let infy = limit_buy(1, dec!(1)).instrument;
+        let replay = |broker: &Arc<Resting>| ReplayRoute {
+            broker: broker.clone(),
+            prices: Arc::new(NoPrices),
+            instrument: infy.clone(),
+        };
+        oms.set_replay(Some(replay(&Resting::new("replay"))));
+        assert!(raised());
+        oms.set_route(first.clone());
+        assert!(!raised(), "hidden behind the replay");
+        oms.set_replay(Some(replay(&Resting::new("replay"))));
+        assert!(raised(), "another replay has another book");
+        oms.set_replay(None);
+        assert!(raised());
+        oms.set_replay(None);
+        assert!(!raised());
+    }
+
+    #[tokio::test]
+    async fn revalue_changes_only_prices_and_pnl() {
+        struct Now(std::sync::Mutex<Option<Decimal>>);
+        impl LastPrice for Now {
+            fn last_price(&self, _: &InstrumentKey) -> Option<Decimal> {
+                *self.0.lock().unwrap()
+            }
+        }
+        let broker = Resting::new("first");
+        *broker.held.lock().unwrap() = vec![Position {
+            instrument: limit_buy(1, dec!(1)).instrument,
+            product: prism_core::Product::Mis,
+            net_quantity: 10,
+            average_price: dec!(100),
+            last_price: Some(dec!(101)),
+            realized_pnl: dec!(5),
+        }];
+        let prices = Arc::new(Now(None.into()));
+        let oms = Oms::new(broker.clone(), RiskLimits::default()).with_prices(prices.clone());
+        let read = oms.positions().await.unwrap();
+        assert_eq!(read.total.pnl, dec!(15));
+        assert_eq!(oms.revalue(&read), Some(read.clone()), "no newer price");
+
+        *prices.0.lock().unwrap() = Some(dec!(103));
+        // The broker is not asked again.
+        *broker.reads.lock().unwrap() = Reads::Fail;
+        let now = oms.revalue(&read).unwrap();
+        assert_eq!((now.total.pnl, now.rows[0].pnl), (dec!(35), Some(dec!(35))));
+        assert_eq!(now.rows[0].position.last_price, Some(dec!(103)));
+        assert_eq!(now.rows[0].position.net_quantity, 10);
+
+        oms.set_route(Resting::new("other"));
+        assert_eq!(oms.revalue(&read), None);
+    }
+
+    #[tokio::test]
+    async fn the_kill_switch_and_limits_raise_events() {
+        let limits = RiskLimits {
+            max_quantity: 10,
+            ..RiskLimits::default()
+        };
+        let oms = Oms::new(Resting::new("first"), limits);
+        let mut events = oms.risk_events();
+        let mut raised = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+        oms.halt();
+        oms.halt();
+        assert_eq!(raised(), [RiskEvent::KillSwitch { halted: true }]);
+        oms.resume();
+        oms.resume();
+        assert_eq!(raised(), [RiskEvent::KillSwitch { halted: false }]);
+
+        let over = |qty: u32, message: String| RiskEvent::Limit {
+            exceeded: Exceeded {
+                limit: "max_quantity",
+                value: qty.into(),
+                cap: dec!(10),
+            },
+            instrument: limit_buy(1, dec!(1)).instrument,
+            message,
+        };
+        let refused = oms.submit(&limit_buy(11, dec!(100)), None).await;
+        let message = refused.unwrap_err().to_string();
+        assert_eq!(raised(), [over(11, message)]);
+
+        let placed = oms.submit(&limit_buy(5, dec!(100)), None).await;
+        let (broker, id) = accepted(placed.unwrap());
+        let more = OrderModify {
+            quantity: Some(12),
+            ..OrderModify::default()
+        };
+        let refused = oms.modify(broker, &id, &more).await;
+        let message = refused.unwrap_err().to_string();
+        assert_eq!(raised(), [over(12, message)]);
+
+        // Refused, but by no limit.
+        let market = OrderRequest {
+            order_type: OrderType::Market,
+            price: None,
+            ..limit_buy(1, dec!(1))
+        };
+        assert!(matches!(
+            oms.submit(&market, None).await,
+            Err(OmsError::Risk(RiskError::NoPrice))
+        ));
+        assert_eq!(raised(), []);
     }
 }

@@ -8,13 +8,16 @@
 //! broker credentials come from the OS keychain.
 
 mod feed;
+mod follow;
 mod history;
+mod live;
 mod login;
 mod orders;
 mod replay;
 mod secrets_cmd;
 mod settings;
 mod symbol_master;
+mod ws;
 
 use axum::{
     Json, Router,
@@ -56,6 +59,11 @@ struct AppState {
     record_dir: Option<std::path::PathBuf>,
     history: history::History,
     replay: replay::Replay,
+    /// What the app hears at `/ws`.
+    live: live::Live,
+    /// Every broker, to report its session.
+    brokers: Registry,
+    symbol_health: symbol_master::Health,
 }
 
 type Shared = Arc<AppState>;
@@ -202,9 +210,10 @@ async fn main() -> anyhow::Result<()> {
     // orders and search work from the start.
     let (symbols, mut downloaded_at) = symbol_master::load(&store)?;
     let http = reqwest::Client::new();
+    let symbol_health = symbol_master::Health::default();
     let mut startup_failed = false;
     if downloaded_at.is_none() {
-        match symbol_master::download(&store, &symbols, &http).await {
+        match symbol_master::download(&store, &symbols, &http, &symbol_health).await {
             Ok(at) => downloaded_at = Some(at),
             Err(e) => {
                 startup_failed = true;
@@ -219,6 +228,7 @@ async fn main() -> anyhow::Result<()> {
         store.clone(),
         symbols.clone(),
         http,
+        symbol_health.clone(),
         downloaded_at,
         symbol_master::first_wait(startup_failed),
     ));
@@ -249,19 +259,26 @@ async fn main() -> anyhow::Result<()> {
             ),
     );
     tracing::info!(session = ?nuvama.session_status(), "nuvama");
+    // The live ticks' feed bus; a replay has one of its own.
+    let bus = Arc::new(prism_feed::FeedBus::default());
+    let hub = live::Live::new(bus.clone());
     let history = history::History::new(
         nuvama.history().expect("Nuvama was given history"),
         Arc::new(store.clone()),
         hours.clone(),
+        hub.clone(),
     );
     let paper_hours = PaperHours::new(hours.clone(), |key| {
         prism_symbols::expiry_in_symbol(&key.symbol)
     });
-    let replay = replay::Replay::new(Arc::new(store.clone()), hours.clone(), paper_hours.clone());
-    // The live ticks' feed bus; a replay has one of its own.
-    let bus = Arc::new(prism_feed::FeedBus::default());
+    let replay = replay::Replay::new(
+        Arc::new(store.clone()),
+        hours.clone(),
+        paper_hours.clone(),
+        hub.clone(),
+    );
     let live = nuvama.market_data().expect("Nuvama was given a feed");
-    tokio::spawn(feed::publish(live.ticks(), bus.clone()));
+    tokio::spawn(feed::publish(live.ticks(), bus.clone(), hub.clone()));
     tokio::spawn(history.clone().build(bus.subscribe("candle builder")));
     let paper = PaperBroker::open(bus.clone(), paper_hours, Arc::new(store.clone())).await?;
     let prices = Arc::new(prism_feed::OrderPrices::new(bus, move |key, now| {
@@ -279,7 +296,7 @@ async fn main() -> anyhow::Result<()> {
     // row keeps your choice until you change it.
     let saved: BrokerSettings = store.load_settings()?;
     let saver = store.clone();
-    let active = ActiveBroker::restore(registry, saved, &oms)
+    let active = ActiveBroker::restore(registry.clone(), saved, &oms)
         .with_saver(move |s| saver.save_settings(s).map_err(|e| e.to_string()));
     tracing::info!(
         orders_to = oms.broker().id(),
@@ -300,10 +317,13 @@ async fn main() -> anyhow::Result<()> {
         record_dir: args.record_dir,
         history,
         replay,
+        live: hub.clone(),
+        brokers: registry.clone(),
+        symbol_health,
     });
     let st = state.clone();
     let paper_book = paper.clone();
-    tokio::spawn(feed::keep_subscribed(live, args.watch, move || {
+    tokio::spawn(feed::keep_subscribed(live, args.watch, hub, move || {
         (
             st.nuvama.session_status(),
             // Live prices go on for these while a replay runs.
@@ -311,7 +331,10 @@ async fn main() -> anyhow::Result<()> {
         )
     }));
 
+    tokio::spawn(follow::run(state.clone()));
+
     let app = Router::new()
+        .route("/ws", get(ws::upgrade))
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/placeorder", post(place_order))
         .route("/api/v1/modifyorder", post(orders::modify))
@@ -684,7 +707,7 @@ mod tests {
         let oms = Oms::new(paper.clone(), RiskLimits::default());
         let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
         let active = tokio::sync::Mutex::new(ActiveBroker::restore(
-            registry,
+            registry.clone(),
             BrokerSettings::default(),
             &oms,
         ));
@@ -700,6 +723,9 @@ mod tests {
             record_dir: None,
             history: history::tests::nothing(),
             replay: replay::tests::nothing(),
+            live: live::Live::new(Arc::default()),
+            brokers: registry,
+            symbol_health: Default::default(),
         }
     }
 

@@ -7,6 +7,7 @@
 //! OMS sends every order to that paper broker, and history for its
 //! instrument ends at the minute being played.
 
+use crate::live::{Live, Replayed};
 use crate::{Shared, authorized, error, unauthorized};
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -81,6 +82,7 @@ pub struct Replay {
     store: Arc<dyn CandleStore>,
     hours: Arc<MarketHours>,
     paper_hours: PaperHours,
+    app: Live,
     running: Mutex<Option<Running>>,
 }
 
@@ -96,6 +98,7 @@ struct Run {
     instrument: InstrumentKey,
     date: NaiveDate,
     bus: Arc<FeedBus>,
+    app: Replayed,
     play: Mutex<Play>,
 }
 
@@ -117,9 +120,26 @@ impl Run {
     /// Publishes a tick. The lock on `play` keeps ticks in order.
     fn publish(&self, play: &mut Play, tick: Tick) {
         // Replayed ticks arrive when they say they do.
-        play.built.extend(play.builder.push(&tick, tick.time));
+        if let Some(candle) = play.builder.push(&tick, tick.time) {
+            self.app.candle(&candle);
+            play.built.push(candle);
+        }
+        self.app.tick(&tick);
         play.last = Some(tick.clone());
         self.bus.publish(tick);
+    }
+
+    /// Finishes the last minute once all of it has played: no tick follows.
+    fn finish(&self, play: &mut Play) {
+        if play.playback.is_finished()
+            && let Some(last) = &play.last
+        {
+            let over = last.time + chrono::Duration::minutes(2);
+            for (_, candle) in play.builder.take_finished(over) {
+                self.app.candle(&candle);
+                play.built.push(candle);
+            }
+        }
     }
 
     /// The gap to the next tick, or `None` while there is none to wait for.
@@ -135,6 +155,7 @@ impl Run {
             && let Some(tick) = play.playback.next_tick()
         {
             self.publish(&mut play, tick);
+            self.finish(&mut play);
         }
     }
 
@@ -145,6 +166,7 @@ impl Run {
         for tick in play.playback.step() {
             self.publish(&mut play, tick);
         }
+        self.finish(&mut play);
     }
 
     fn status(&self) -> serde_json::Value {
@@ -195,11 +217,13 @@ impl Replay {
         store: Arc<dyn CandleStore>,
         hours: Arc<MarketHours>,
         paper_hours: PaperHours,
+        app: Live,
     ) -> Self {
         Self {
             store,
             hours,
             paper_hours,
+            app,
             running: Mutex::default(),
         }
     }
@@ -253,6 +277,7 @@ impl Replay {
             instrument: key.clone(),
             date,
             bus,
+            app: self.app.replayed(key.clone()),
             play: Mutex::new(Play {
                 playback: Playback::new(key.clone(), minutes),
                 playing: true,
@@ -273,6 +298,7 @@ impl Replay {
             instrument: key.clone(),
         };
         oms.start_replay(&quiet, route);
+        run.app.start();
         tokio::spawn(clock(run.clone(), woken));
         *running = Some(Running { run, paper, wake });
         tracing::info!(instrument = %key, %date, speed = speed.0, "replay started");
@@ -285,6 +311,7 @@ impl Replay {
         let mut running = self.running();
         let ended = running.take().ok_or(ReplayError::NotRunning)?;
         oms.end_replay();
+        ended.run.app.end();
         tracing::info!(instrument = %ended.run.instrument, "replay stopped");
         Ok(())
     }
@@ -309,6 +336,21 @@ impl Replay {
         };
         paper.caught_up(played).await;
         Ok(())
+    }
+
+    /// The replay without its progress, which changes with every tick.
+    pub fn summary(&self) -> serde_json::Value {
+        let running = self.running();
+        let Some(run) = running.as_ref().map(|r| &r.run) else {
+            return json!({ "state": "off" });
+        };
+        let status = run.status();
+        json!({
+            "state": status["state"],
+            "instrument": run.instrument,
+            "date": status["date"],
+            "speed": status["speed"],
+        })
     }
 
     fn status(&self) -> serde_json::Value {
@@ -467,6 +509,7 @@ impl Replay {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::live::tests::{account, heard, tick, ticks};
     use prism_broker::BrokerError;
     use prism_calendar::Calendar;
     use prism_core::{OrderRequest, OrderStatus, OrderType, Product, Side, Validity};
@@ -508,9 +551,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn on(store: &Store) -> Replay {
+        heard_by(store, Live::new(Arc::default()))
+    }
+
+    fn heard_by(store: &Store, app: Live) -> Replay {
         let hours = Arc::new(MarketHours::new(Calendar::nse()));
         let paper_hours = PaperHours::new(hours.clone(), |_| None);
-        Replay::new(Arc::new(store.clone()), hours, paper_hours)
+        Replay::new(Arc::new(store.clone()), hours, paper_hours, app)
     }
 
     /// Paper on Thursday 24 December 2026 at 11:00 IST, with no feed.
@@ -521,7 +568,11 @@ pub(crate) mod tests {
     }
 
     /// Tue 22 and Wed 23 Dec 2026, and Fri 25 Dec, a holiday.
-    async fn stored() -> Replay {
+    pub(crate) async fn stored() -> Replay {
+        stored_for(Live::new(Arc::default())).await
+    }
+
+    async fn stored_for(app: Live) -> Replay {
         let store = Store::open_in_memory().unwrap();
         for (d, n) in [(22, 2), (23, 3), (25, 1)] {
             store
@@ -529,7 +580,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
-        on(&store)
+        heard_by(&store, app)
     }
 
     fn oms() -> Oms {
@@ -591,6 +642,90 @@ pub(crate) mod tests {
         sleep(Duration::from_secs(1)).await;
         assert_eq!(r.status()["state"], "finished");
         assert_eq!(r.shown(&infy()).unwrap().minutes, minutes(day(23), 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_replaces_the_live_prices_of_its_symbol() {
+        let bus = Arc::new(FeedBus::default());
+        let app = Live::new(bus.clone());
+        let mut feeds = app.subscribe();
+        let live = |symbol, ltp| {
+            bus.publish(tick(symbol, ltp));
+            app.tick(&tick(symbol, ltp));
+        };
+        let (r, oms) = (stored_for(app.clone()).await, oms());
+        live("INFY", dec!(1500));
+        r.start(&oms, infy(), Some(day(23)), Speed(1))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(1)).await;
+        live("INFY", dec!(1501));
+        app.candle(&infy(), &minutes(day(24), 1)[0]);
+        live("TCS", dec!(3000));
+        let infy_at = |ltp| heard("INFY", ltp, true);
+        assert_eq!(
+            ticks(&mut feeds),
+            [
+                heard("INFY", "1500", false),
+                infy_at("100"),
+                heard("TCS", "3000", false)
+            ]
+        );
+        r.step().await.unwrap();
+        r.step().await.unwrap();
+        let played = ["99", "104", "103", "110", "109", "114", "113"].map(infy_at);
+        assert_eq!(ticks(&mut feeds), played);
+        let candle = |i: usize| {
+            json!({
+                "type": "candle",
+                "instrument": infy(),
+                "replay": true,
+                "candle": crate::history::row(&minutes(day(23), 3)[i]),
+            })
+        };
+        assert_eq!(account(&mut feeds), [candle(0)]);
+        // The last minute has no later tick to finish it.
+        r.step().await.unwrap();
+        assert_eq!(account(&mut feeds), [candle(1), candle(2)]);
+        assert_eq!(r.shown(&infy()).unwrap().minutes, minutes(day(23), 3));
+        ticks(&mut feeds);
+
+        r.stop(&oms).unwrap();
+        live("INFY", dec!(1502));
+        assert_eq!(
+            ticks(&mut feeds),
+            [heard("INFY", "1501", false), heard("INFY", "1502", false)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_of_another_symbol_gives_the_first_its_live_price_back() {
+        let bus = Arc::new(FeedBus::default());
+        let app = Live::new(bus.clone());
+        let mut feeds = app.subscribe();
+        let store = Store::open_in_memory().unwrap();
+        let tcs = InstrumentKey::new(Exchange::Nse, "TCS");
+        for key in [infy(), tcs.clone()] {
+            let played = minutes(day(23), 2);
+            let saved = store.upsert_candles(&key, Timeframe::Minute1, &played);
+            saved.await.unwrap();
+        }
+        let (r, oms) = (heard_by(&store, app), oms());
+        bus.publish(tick("INFY", dec!(1500)));
+        for key in [infy(), infy(), tcs] {
+            r.start(&oms, key, None, Speed(1)).await.unwrap();
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            ticks(&mut feeds),
+            [
+                heard("INFY", "100", true),
+                // Again: still replayed, so no live price between.
+                heard("INFY", "100", true),
+                heard("INFY", "1500", false),
+                heard("TCS", "100", true),
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]
