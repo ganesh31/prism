@@ -12,5 +12,5 @@ Prism keeps no order book of its own: orders, positions and trades are read from
 - To turn polls into `order` events, the engine keeps the last poll of each broker's book in memory only. It is never saved and is fetched again after a restart or reconnect.
 - Fills are saved to SQLite for the tax ledger, because a broker's trade book only covers today.
 - The paper broker is a broker: it keeps its own book, saved to SQLite from P-13.
-- Risk limits on order value and quantity are checked on each order and modify; the daily loss limit uses the broker's own positions.
+- Risk limits on order value and quantity are checked on each order and modify; the daily loss limit (Phase 2) uses the broker's own positions.
 - Prism shows one broker's book at a time (ADR-0005); a merged book across brokers is Phase 2.

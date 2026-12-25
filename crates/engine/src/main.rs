@@ -10,7 +10,6 @@
 mod feed;
 mod history;
 mod login;
-mod loss;
 mod replay;
 mod secrets_cmd;
 mod symbol_master;
@@ -262,20 +261,14 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(feed::publish(live.ticks(), bus.clone()));
     tokio::spawn(history.clone().build(bus.subscribe("candle builder")));
     let paper = PaperBroker::open(bus.clone(), paper_hours, Arc::new(store.clone())).await?;
-    let prices = Arc::new(prism_feed::OrderPrices::new(
-        bus.clone(),
-        move |key, now| hours.in_session(key, now),
-    ));
+    let prices = Arc::new(prism_feed::OrderPrices::new(bus, move |key, now| {
+        hours.in_session(key, now)
+    }));
     let registry = Registry::new(vec![
         Arc::new(PaperPlugin::new(paper.clone())),
         Arc::new(dhan),
         nuvama.clone(),
     ]);
-    let order_brokers: Vec<_> = registry
-        .all()
-        .iter()
-        .filter_map(|p| p.execution())
-        .collect();
     let oms = Oms::new(paper.clone(), limits)
         .with_prices(prices)
         .with_tradability(Arc::new(symbols.clone()));
@@ -313,8 +306,6 @@ async fn main() -> anyhow::Result<()> {
             feed::order_brokers(st.oms.usual_broker(), paper_book.clone()),
         )
     }));
-
-    loss::watch_all(&state, order_brokers, &bus);
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))

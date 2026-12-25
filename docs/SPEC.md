@@ -18,7 +18,6 @@ Prism MVP is a desktop app for NSE equity and index F&O where you trade from the
 - [ ] On a trading day, logging in to Nuvama and the Dhan sandbox takes under 2 minutes and live ticks move the chart.
 - [ ] Limit, SL, SL-M and market orders placed from the chart work on paper and in the Dhan sandbox: each open order shows as a line, moves when dragged, and clears when filled or cancelled.
 - [ ] Net P&L after Dhan charges matches a hand calculation for 10 sample trades.
-- [ ] Hitting the daily loss limit blocks new orders.
 - [ ] After market hours, a past session replays and paper chart trading works on it.
 - [ ] Tagging a release builds installers for Windows, macOS and Linux.
 
@@ -45,8 +44,8 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Paper MIS | Squared off at 15:15 as in OpenAlgo's sandbox (25 Dec 2026); this replaced "closing nothing automatically" |
 | Paper expiry | Settled when the contract stops trading, at its last price, as in OpenAlgo's sandbox (25 Dec 2026) |
 | P&L | Gross and net after charges; paper uses Dhan’s charges |
-| Risk limits | Max order value (a separate one for futures), max quantity, max daily loss, counted from the average price as in OpenAlgo (25 Dec 2026) |
-| Kill switch | Blocks new orders only; open orders and positions stay |
+| Risk limits | Max order value (a separate one for futures), max quantity. The daily loss limit moved to Phase 2 (25 Dec 2026) |
+| Kill switch | By hand only; blocks new orders and modifies; open orders and positions stay. Its automatic trigger, exits while it is on and the 09:00 reset moved to Phase 2 (25 Dec 2026) |
 | Login | Guided manual login each morning; no stored TOTP secrets |
 | Secrets | OS keychain |
 | Watchlists | Multiple named lists, up to 50 symbols each |
@@ -109,7 +108,7 @@ Every broker is a plugin that declares what it can do. Prism is logged in to one
 - The engine hands each adapter only its own keychain entries; adapters never read the keychain. Live Dhan (Phase 2) gets `dhan.*` names, separate from `dhan_sandbox.*`.
 - Each adapter owns its HTTP client, cookie jar and rate-limit state.
 - A login callback is accepted only against a one-time pending login for that broker (Broker login and secrets).
-- The daily loss limit and day P&L are per broker.
+- Day P&L is per broker, and so is the daily loss limit in Phase 2.
 - Candles carry no source column in the MVP, since only Nuvama supplies them; revisit when Dhan data arrives.
 
 **Plugin shape:** one crate per broker (`prism-broker-<name>`) implementing `MarketData`, `HistorySource` and `ExecutionBroker` as far as it can, plus its own login flow and symbol-file loader for the symbol master.
@@ -345,34 +344,34 @@ The rules for what closes by itself are ported from OpenAlgo's sandbox (`sandbox
 
 ## Risk limits and kill switch
 
-The order limits are checked on every new order and every modify, before anything reaches a broker; reaching the daily loss limit turns on the kill switch. OpenAlgo has no account-wide limits; where one of its features has the same rule, Prism follows it (25 Dec 2026).
+The order limits are checked on every new order and every modify, before anything reaches a broker. OpenAlgo has no account-wide limits; where one of its features has the same rule, Prism follows it (25 Dec 2026).
 
 | Limit | Default | Checked on | Value used |
 | --- | --- | --- | --- |
 | Max order value | ₹2,00,000 | New order, modify, except futures | Quantity × limit price; for market and SL-M, quantity × last price |
 | Max futures order value | ₹20,00,000 | New order, modify, futures only | The same; one NIFTY lot is worth ₹15,60,000 at 24,000 |
 | Max quantity | 5,000 shares or 20 lots | New order, modify | Order quantity; F&O in lots |
-| Max daily loss | ₹5,000 | Every fill and every tick | Today's realised P&L + all unrealised P&L at that broker, from its own positions; net of charges once P-18 adds them |
 
 - Limits are set in the app’s settings and stored by the engine; changing one while the kill switch is on does not turn it off.
 - **Whole lots:** an F&O quantity that is not a multiple of the lot size is refused with `invalid_request`, as in OpenAlgo's sandbox. A contract the symbol master does not list (traded in a replay, or placed outside Prism and modified in it) has no known lot size: 5,000 units is its quantity limit.
-- **Unrealised P&L** counts from the average price, as in OpenAlgo, also for a position held overnight: an old loss counts again each day. A position with no price yet counts only its realised P&L until its first tick.
-- **When the daily loss is read:** the active broker's and paper's positions are each read at every order update and every 15 s, and valued at every tick. A broker that cannot be read keeps the positions it last had.
-- **Reaching the limit** means a loss equal to it or larger. Turning the kill switch off while the loss is still that large turns it on again at the next check, so raise the limit first.
-- A replay's P&L never counts towards the daily loss.
 - A rejected order returns the limit's name, the value and the cap (`limit`, `value` and `cap` beside `code`), shown in the app’s toast.
 - Market and SL-M orders with no known last price are rejected.
 
 **Kill switch**
 
-- Turned on by hand from the app’s toolbar, or automatically when the day’s net loss at a broker reaches the daily limit.
-- Covers the active broker and paper, whichever the loss came from.
-- While on: new orders and modifies are rejected; cancels and exits still go through, so you can always reduce risk.
+- Turned on and off by hand from the app’s toolbar.
+- Covers the active broker and paper.
+- While on: new orders and modifies are rejected, also an order that would close a position; cancels still go through. To close a position, turn the switch off first.
 - Open orders and positions are left as they are.
-- Stays on until turned off by hand; resets with the trading day at 09:00 IST.
-- Shown as a red banner in the app with the reason and the time it turned on.
+- Stays on until turned off by hand or the engine restarts.
+- Shown as a red banner in the app.
 
-**Acceptance:** unit tests cover each limit at, below and above its cap; a part lot is refused; the daily loss trigger fires on an unrealised loss, and a loss at one broker is never added to another's; cancels pass while the switch is on.
+**Phase 2, before live orders** (moved out of the MVP on 25 Dec 2026)
+
+- **Daily loss limit:** a day's loss at one broker (default ₹5,000) turns the kill switch on. It counts today's realised P&L plus all unrealised P&L from the average price, as in OpenAlgo, and never a replay's. It was built in P-15 and taken out before merging; commit 26c8409 in pull request #44 has it, with its tests.
+- **The switch it needs (P-16):** exits go through while the switch is on and skip the order limits, or a loss would block the orders that close the losing position; the switch says why and when it turned on; it survives a restart; it resets at 09:00 on a trading day, after reading the positions again, so yesterday's loss cannot turn it back on.
+
+**Acceptance:** unit tests cover each limit at, below and above its cap; a part lot is refused; cancels pass while the switch is on.
 
 ## Charges and P&L
 
@@ -515,7 +514,7 @@ Every crate ships with unit tests that run in CI on each push, and each version 
 
 ## Out of scope and risks
 
-**Not in the MVP:** live orders, the VPS and static IP, Kite, Nuvama orders, Dhan data, market depth, option chain, multiple charts, drawing tools, strategies, backtesting, webhooks, alerts, the tax ledger, partial fills, a merged order book across brokers, several accounts or one window per broker, signed installers, and the DuckDB candle store (added with backtesting in Phase 2, or once candles pass about 50 million rows).
+**Not in the MVP:** live orders, the daily loss limit and the automatic kill switch, the VPS and static IP, Kite, Nuvama orders, Dhan data, market depth, option chain, multiple charts, drawing tools, strategies, backtesting, webhooks, alerts, the tax ledger, partial fills, a merged order book across brokers, several accounts or one window per broker, signed installers, and the DuckDB candle store (added with backtesting in Phase 2, or once candles pass about 50 million rows).
 
 **Risks**
 

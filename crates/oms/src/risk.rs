@@ -22,9 +22,6 @@ pub struct RiskLimits {
     pub max_order_value: Decimal,
     /// Largest contract value of one futures order, in rupees.
     pub max_futures_value: Decimal,
-    /// The loss in a day at one broker, in rupees, that turns the kill
-    /// switch on.
-    pub max_daily_loss: Decimal,
 }
 
 impl Default for RiskLimits {
@@ -34,7 +31,6 @@ impl Default for RiskLimits {
             max_lots: 20,
             max_order_value: Decimal::from(200_000),
             max_futures_value: Decimal::from(2_000_000),
-            max_daily_loss: Decimal::from(5_000),
         }
     }
 }
@@ -268,7 +264,6 @@ mod tests {
         assert_eq!(partial.max_order_value, dec!(200000));
         assert_eq!(partial.max_lots, 20);
         assert_eq!(partial.max_futures_value, dec!(2000000));
-        assert_eq!(partial.max_daily_loss, dec!(5000));
         let json = serde_json::to_string(&RiskLimits::default()).unwrap();
         assert_eq!(
             serde_json::from_str::<RiskLimits>(&json).unwrap(),

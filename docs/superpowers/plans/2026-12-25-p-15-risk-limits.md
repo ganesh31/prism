@@ -1,5 +1,7 @@
 # P-15 Risk Limits Implementation Plan
 
+> **Changed after building (25 Dec 2026):** the daily loss limit moved to Phase 2 and was removed before merging. The parts below about it are in commit 26c8409.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** An order that is too large is refused with the limit it broke, and a broker whose loss for the day reaches the limit turns on the kill switch.
