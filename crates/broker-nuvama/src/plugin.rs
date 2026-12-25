@@ -1,16 +1,20 @@
 //! The Nuvama plugin: whether you are logged in, the stored session, and
-//! the 401 that ends it. Live ticks (P-08) and history (P-09) build on it.
+//! the 401 that ends it. Live ticks use the session; history (P-09) will.
 
 use crate::NUVAMA_ID;
 use crate::api::{self, Headers};
 use crate::login::{self, Credentials, LoginError, Recorder, RequestId};
 use crate::session::NuvamaSession;
+use crate::stream::{NuvamaFeed, QuoteRecorder};
 use chrono::{DateTime, Utc};
-use prism_broker::{BrokerError, BrokerPlugin, BrokerResult, Capabilities, SessionStatus};
+use prism_broker::{
+    BrokerError, BrokerPlugin, BrokerResult, Capabilities, MarketData, SessionStatus, SymbolMap,
+};
+use prism_core::InstrumentKey;
 use reqwest::header::HeaderMap;
 use secrecy::ExposeSecret;
 use serde_json::Value;
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The session in use. One lock holds all of it, so a 401 and a new login
 /// cannot mix.
@@ -19,6 +23,8 @@ struct Current {
     /// Set by a 401, until the next login.
     expired: bool,
     id: SessionId,
+    /// Here, so a login or a 401 reaches the feed under the same lock.
+    feed: Option<Arc<NuvamaFeed>>,
 }
 
 /// Which login a call was sent with, so a late 401 ends only that session.
@@ -45,9 +51,30 @@ impl NuvamaPlugin {
                 session,
                 expired: false,
                 id: SessionId(0),
+                feed: None,
             }),
             http: reqwest::Client::new(),
         }
+    }
+
+    /// Adds live ticks, connected while there is a current session and a
+    /// symbol to subscribe to. `tokens` gives Nuvama's streaming symbols;
+    /// `in_session` says whether an instrument's market is open, when
+    /// silence means a broken feed. Needs a tokio runtime.
+    pub fn with_feed(
+        self,
+        tokens: Arc<dyn SymbolMap>,
+        in_session: impl Fn(&InstrumentKey, DateTime<Utc>) -> bool + Send + Sync + 'static,
+        record: Option<QuoteRecorder>,
+    ) -> Self {
+        let feed = NuvamaFeed::start(tokens, in_session, record);
+        let mut current = self.write();
+        if let (Some(_), Some(s)) = (&self.creds, &current.session) {
+            feed.use_session(s);
+        }
+        current.feed = Some(Arc::new(feed));
+        drop(current);
+        self
     }
 
     /// The status at `now`: Not set up without an API key and secret,
@@ -91,11 +118,12 @@ impl NuvamaPlugin {
     /// Starts using a new session.
     pub fn install(&self, session: NuvamaSession) {
         let mut current = self.write();
-        *current = Current {
-            session: Some(session),
-            expired: false,
-            id: SessionId(current.id.0 + 1),
-        };
+        if let Some(feed) = &current.feed {
+            feed.use_session(&session);
+        }
+        current.session = Some(session);
+        current.expired = false;
+        current.id.0 += 1;
     }
 
     /// The headers an authenticated call sends, or `Unauthorized` without a
@@ -135,6 +163,9 @@ impl NuvamaPlugin {
             let mut current = self.write();
             if current.id == sent_with {
                 current.expired = true;
+                if let Some(feed) = &current.feed {
+                    feed.end_session();
+                }
                 tracing::warn!("Nuvama answered 401: the session has expired, log in again");
             }
         }
@@ -192,10 +223,17 @@ impl BrokerPlugin for NuvamaPlugin {
         "Nuvama"
     }
 
-    /// Data only in the MVP (no Nuvama orders). Live data and history are
-    /// turned on as P-08 and P-09 add their adapters.
+    /// Data only in the MVP (no Nuvama orders). History is turned on when
+    /// P-09 adds it.
     fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+        Capabilities {
+            live_data: self.read().feed.is_some(),
+            ..Capabilities::default()
+        }
+    }
+
+    fn market_data(&self) -> Option<Arc<dyn MarketData>> {
+        self.read().feed.clone().map(|f| f as _)
     }
 
     fn session_status(&self) -> SessionStatus {
@@ -270,6 +308,16 @@ mod tests {
         assert_eq!(p.status_at(now), SessionStatus::LoggedIn);
     }
 
+    #[tokio::test]
+    async fn live_data_comes_with_the_feed() {
+        let p = NuvamaPlugin::new(Some(creds()), None);
+        assert!(!p.capabilities().live_data && p.market_data().is_none());
+        let tokens = Arc::new(std::collections::HashMap::<InstrumentKey, String>::new());
+        let p = p.with_feed(tokens, |_, _| false, None);
+        assert!(p.capabilities().live_data && !p.capabilities().orders);
+        assert_eq!(p.market_data().unwrap().id(), NUVAMA_ID);
+    }
+
     #[test]
     fn a_late_401_leaves_the_new_session_alone() {
         let p = NuvamaPlugin::new(Some(creds()), None);
@@ -281,6 +329,26 @@ mod tests {
         let err = p.read_response(old, 401, Value::Null);
         assert!(matches!(err, Err(BrokerError::Unauthorized)));
         assert_eq!(p.status_at(now), SessionStatus::LoggedIn);
+    }
+
+    #[tokio::test]
+    async fn a_401_stops_the_feed_until_the_next_login() {
+        let tokens = Arc::new(std::collections::HashMap::<InstrumentKey, String>::new());
+        let p = NuvamaPlugin::new(Some(creds()), None).with_feed(tokens, |_, _| false, None);
+        let feed_on = || p.read().feed.as_ref().unwrap().has_session();
+        let now = utc("2026-12-21T04:00:00Z");
+        p.install(session("2026-12-21T03:15:00Z"));
+        let (old, _) = p.auth_headers(now).unwrap();
+        p.install(session("2026-12-21T03:20:00Z"));
+
+        // A late 401 for the older session leaves the feed alone.
+        let _ = p.read_response(old, 401, Value::Null);
+        assert!(feed_on());
+        let (id, _) = p.auth_headers(now).unwrap();
+        let _ = p.read_response(id, 401, Value::Null);
+        assert!(!feed_on());
+        p.install(session("2026-12-21T03:25:00Z"));
+        assert!(feed_on());
     }
 
     #[test]

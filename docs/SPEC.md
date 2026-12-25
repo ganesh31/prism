@@ -66,7 +66,7 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Replay | The chart's symbol against its own fresh paper broker, in forced paper mode; live candles keep recording |
 | Parked for Phase 2 | A merged order book across brokers; several accounts or one window per broker |
 | Storage library | `prism-store` crate on rusqlite with bundled SQLite and rusqlite_migration (ADR-0002) |
-| Config | No config file: settings live in SQLite; the engine takes only `--port` (default 5005) and `--data-dir` |
+| Config | No config file: settings live in SQLite; the engine takes only `--port` (default 5005) and `--data-dir`, plus the hidden development flags `--watch` and `--record-dir` |
 | Keychain scope | The keychain is the laptop's own; a headless VPS needs another secret store in Phase 2 (ADR-0003) |
 
 ## Architecture
@@ -156,10 +156,11 @@ A `prism-broker-nuvama` crate implements `MarketData` for live ticks and a `Hist
 
 - Nuvama's feed is a plain TCP socket (`ncst.nuvamawealth.com:9443`) carrying one JSON message per line, not a WebSocket.
 - A subscribe replaces the whole symbol set, and requests sent back to back can be dropped, so the engine sends the full set in one batched request whenever it changes, as OpenAlgo does.
-- The set is the union of the open chart's symbol, the visible watchlist tab, and every symbol with an open order or position (so paper fills and the loss limit keep working). One subscription per symbol, however many views use it.
-- Each tick carries last price, volume, timestamp, and best bid and ask where Nuvama sends them. Ticks are kept in memory only; nothing stores raw ticks.
-- A heartbeat goes out every 30 s. With nothing at all received for 180 s, the engine reconnects (OpenAlgo's rule; 30 s of quiet is normal on illiquid symbols).
-- On disconnect, reconnect with backoff (1, 2, 4 … 30 s) and resubscribe; the app shows "Feed reconnecting" while down.
+- The set is the union of the open chart's symbol, the visible watchlist tab, and every symbol with an open order or position (so paper fills and the loss limit keep working). One subscription per symbol, however many views use it. If two wanted instruments share a Nuvama streaming symbol, neither gets live prices, and the log says so. Open orders and positions are read every 15 s from the active broker and paper; if a broker can't be read within 5 s, its last symbols stay subscribed. Until the app sends the chart and watchlist symbols (P-19, P-20), the engine's hidden `--watch EXCHANGE:SYMBOL` flag stands in for them.
+- Each tick carries last price, volume, timestamp, and best bid and ask where Nuvama sends them. A quote without a readable time is skipped, since its price could be hours old. Ticks are kept in memory only; nothing stores raw ticks (the hidden `--record-dir` flag, for test data, is the one exception). The engine subscribes to Nuvama's `quote` type, from which OpenAlgo maps no best bid and ask (it takes those from the `quote2` depth type), so ticks have no bid and ask for now. Real quotes do carry them for a stock (`bPr`, `aPr`, seen 24 Dec 2026; zero for an index), so P-41 can add them without `quote2`.
+- A heartbeat goes out every 30 s. With nothing at all received for 180 s while a subscribed symbol's market is open, the engine reconnects (OpenAlgo's rule plus the market calendar; 30 s of quiet is normal on illiquid symbols). Quiet before the open does not count, to within one heartbeat. Changing the symbol set does not restart the 180 s, as it does in OpenAlgo, unless nothing was subscribed before.
+- On disconnect, reconnect with backoff (1, 2, 4 … 30 s, starting over once a quote arrives, not an error) and resubscribe; the app shows "Feed reconnecting" while down.
+- The feed disconnects when its session ends, at 03:00 IST (noticed within 30 s) or on a 401 to a Nuvama call made with the current session, and connects again after the next login.
 
 **History**
 
@@ -183,7 +184,7 @@ Every tick, live or replayed, flows through one feed bus, so the chart, the pape
 - A tokio broadcast channel of ticks, plus a latest-price map per instrument.
 - Consumers: candle builder, paper broker, risk checks, the app's WebSocket.
 - A slow consumer drops old ticks rather than blocking the feed, and logs how many it dropped.
-- The latest price values MARKET and SL-M orders for the order-value limit, on new orders and modifies; it counts only if under 60 s old during a session, and at any age outside one (no ticks are expected then). Without one, such orders are still refused; an SL-M's trigger price never stands in for it. Until P-13, the paper broker fills MARKET and SL-M orders at once at this latest price, never at a price in the request. The market calendar says when the order's segment is in session, so an F&O price goes stale until 15:45, not 15:30.
+- The latest price values MARKET and SL-M orders for the order-value limit, on new orders and modifies; it counts only if under 60 s old during a session (or under 60 s ahead, for clocks that differ), and at any age outside one (no ticks are expected then). Without one, such orders are still refused; an SL-M's trigger price never stands in for it. Until P-13, the paper broker fills MARKET and SL-M orders at once at this latest price, never at a price in the request. The market calendar says when the order's segment is in session, so an F&O price goes stale until 15:45, not 15:30.
 - The bus lives in `prism-feed`; the OMS asks it for prices through a `LastPrice` trait, so the OMS needs no feed of its own.
 
 **Market calendar**
@@ -382,7 +383,7 @@ All engine state lives in one SQLite file in the OS data directory (for example 
 - **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, the paper broker's `paper_orders` in P-13, `fills` in P-18, `watchlists` in P-24. Each is a new migration. There is no table of orders sent to other brokers (ADR-0004).
 - **Encoding:** money and prices are `TEXT` holding the `Decimal` string; timestamps are `INTEGER` Unix milliseconds in UTC.
 - **Settings:** `settings(key TEXT PRIMARY KEY, value TEXT)`, one JSON row per section (`risk`, `broker`, `trading`) read into a typed struct with defaults; a missing row means defaults, and new fields need no migration.
-- **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`.
+- **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`, plus the hidden development flags `--watch` and `--record-dir`.
 
 **Acceptance:** unit tests run migrations on a fresh database, round-trip `Decimal` and UTC values, and read defaults for a missing settings row.
 
@@ -482,4 +483,4 @@ Every crate ships with unit tests that run in CI on each push, and each version 
 | Charge rates change (STT, exchange fees) | Net P&L drifts | Dated rate blocks with source links, reviewed each release |
 | Unsigned installers | OS warnings scare users | README steps; signing in Phase 2 |
 
-The work is broken into 36 tickets: Tickets
+The work is broken into tickets: Tickets

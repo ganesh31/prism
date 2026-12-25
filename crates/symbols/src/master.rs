@@ -166,6 +166,10 @@ impl Symbols {
             .clone()
     }
 
+    pub fn nuvama_tokens(&self) -> NuvamaTokens {
+        NuvamaTokens(self.clone())
+    }
+
     pub fn replace(&self, master: SymbolMaster) {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(master);
     }
@@ -199,6 +203,16 @@ impl Tradability for Symbols {
 impl SymbolMap for Symbols {
     fn broker_symbol(&self, key: &InstrumentKey) -> Option<String> {
         self.current().get(key)?.dhan_security_id.clone()
+    }
+}
+
+/// Nuvama's streaming symbol for each instrument, indices included. Follows
+/// each refresh of the [`Symbols`] it came from.
+pub struct NuvamaTokens(Symbols);
+
+impl SymbolMap for NuvamaTokens {
+    fn broker_symbol(&self, key: &InstrumentKey) -> Option<String> {
+        self.0.current().get(key)?.nuvama_token.clone()
     }
 }
 

@@ -19,7 +19,7 @@ pub mod refresh;
 
 pub use download::fetch;
 pub use join::{Mismatch, complete, join};
-pub use master::{SymbolMaster, Symbols};
+pub use master::{NuvamaTokens, SymbolMaster, Symbols};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;

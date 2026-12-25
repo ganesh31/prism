@@ -11,7 +11,9 @@ This project adapts broker field mappings and API conventions from:
   Used in: crates/broker-dhan (prism-broker-dhan, from broker/dhan and
   broker/dhan_sandbox), crates/broker-nuvama (prism-broker-nuvama, the
   login flow, hosts and headers from broker/nuvama/api/auth_api.py,
-  broker/nuvama/api/baseurl.py and blueprints/brlogin.py), the /api/v1
+  broker/nuvama/api/baseurl.py and blueprints/brlogin.py, and the live
+  feed from broker/nuvama/streaming (nuvama_socket.py,
+  nuvama_adapter.py and nuvama_mapping.py)), the /api/v1
   request shapes in crates/engine (prism-engine), crates/symbols
   (prism-symbols: the Nuvama and Dhan contract-file rules from
   broker/nuvama/database/master_contract_db.py,
@@ -22,7 +24,8 @@ This project adapts broker field mappings and API conventions from:
   and the F&O close dates from database/market_calendar_db.py).
   Reference commits: 166c16a (order, segment and product mappings) and
   701f303 (modify-order payload, from
-  broker/dhan_sandbox/mapping/transform_data.py; the Nuvama login; the
+  broker/dhan_sandbox/mapping/transform_data.py; the Nuvama login and
+  live feed; the
   symbol master; the market calendar).
 
 Third-party libraries keep their own licenses, including GPUI and GPUI Kit

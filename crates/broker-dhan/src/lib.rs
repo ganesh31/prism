@@ -76,7 +76,6 @@ impl Dhan {
 
     async fn send(&self, req: reqwest::RequestBuilder) -> BrokerResult<Value> {
         let (status, body) = self.send_raw(req).await?;
-        self.note_session(status);
         read_response(status, body)
     }
 
@@ -89,6 +88,8 @@ impl Dhan {
             .await
             .map_err(|e| BrokerError::Network(e.to_string()))?;
         let status = resp.status().as_u16();
+        // Before the body, which a caller's deadline may cut off.
+        self.note_session(status);
         Ok((status, resp.json().await.unwrap_or(Value::Null)))
     }
 
@@ -397,7 +398,6 @@ impl Dhan {
     async fn order_by_correlation(&self, correlation: &str) -> BrokerResult<Option<BrokerOrder>> {
         let path = format!("/v2/orders/external/{correlation}");
         let (status, body) = self.send_raw(self.http.get(self.url(&path))).await?;
-        self.note_session(status);
         read_lookup(status, body)
     }
 }
@@ -558,6 +558,37 @@ mod tests {
             trigger_price: trigger,
             validity: Validity::Day,
             strategy: Some("ema-cross".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_401_counts_even_if_its_body_never_arrives() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let head = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 10\r\n\r\n";
+            socket.write_all(head).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let cfg = DhanConfig {
+            client_id: SecretString::from("1"),
+            access_token: SecretString::from("t"),
+        };
+        let session = SessionFlag::new(SessionStatus::LoggedIn);
+        let ids = Arc::new(std::collections::HashMap::<InstrumentKey, String>::new());
+        let dhan = Dhan::new(cfg, ids, session.clone());
+        let expired = async {
+            while session.get() != SessionStatus::Expired {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(10);
+        tokio::select! {
+            _ = dhan.send_raw(dhan.http.get(url)) => panic!("the body never arrives"),
+            r = tokio::time::timeout(limit, expired) => r.unwrap(),
         }
     }
 

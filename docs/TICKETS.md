@@ -1,6 +1,6 @@
 # Prism MVP tickets
 
-37 tickets in six milestones, in build order; each names the spec section it implements and the tickets it waits on.
+41 tickets in six milestones, in build order; each names the spec section it implements and the tickets it waits on.
 
 ## M1 · Foundations
 
@@ -36,7 +36,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-06 | Symbol master: Nuvama and Dhan loaders in OpenAlgo's symbol format, join on exchange token (Dhan wins on lot and tick size), NIFTY and BANKNIFTY indices as data only, 08:00 IST refresh, search and `GET /api/v1/search` | Symbol master | P-03 | Done |
 | P-38 | Market calendar: `calendar/nse.toml` of holidays and special sessions, seeded from OpenAlgo's 2026 data; trading day and session times | Feed bus, candles and replay | P-03 | Done |
 | P-07 | Nuvama guided login: `nuvama.api_key` and `nuvama.api_secret`, vendor session, request id, session in keychain, `prism-engine login nuvama`, `/nuvama/callback` bound to a one-time pending login (10 min) | Broker login and secrets | P-04 | Done |
-| P-08 | Nuvama live ticks: TCP feed, whole symbol set in one batched request, 30 s heartbeat, reconnect after 180 s of silence with backoff | Nuvama data | P-02, P-07, P-38 | To do |
+| P-08 | Nuvama live ticks: TCP feed, whole symbol set in one batched request, 30 s heartbeat, reconnect after 180 s of silence with backoff | Nuvama data | P-02, P-07, P-38 | Done |
 | P-09 | Nuvama history: up to 60 days 1m and 5 years daily, newest first, bar-close to bar-start, gap fill, fallback warning, `GET /api/v1/history` | Nuvama data | P-03, P-06, P-07 | To do |
 | P-10 | Feed bus and latest-price map; latest price values MARKET and SL-M orders in the risk checks | Feed bus, candles and replay | P-02 | Done |
 | P-11 | Candle builder: 1m from ticks (history wins for finished minutes), N from 1 minute to a full session (375 cash, 390 F&O) from 1m, daily | Feed bus, candles and replay | P-10, P-03, P-38 | To do |
@@ -60,11 +60,13 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | --- | --- | --- | --- | --- |
 | P-37 | Broker's order book is the record (ADR-0004, ADR-0005): remove the OMS order book; orders named `(broker, orderid)`; order tag sent as `correlationId` and looked up before a retry; `unknown` answer; the slot picker becomes the active broker plus paper mode, saved as the `broker` row; an update applies only to its own broker's orders | Orders; Broker plugins and active broker | P-05 | Done |
 | P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery of paper's own book with each order's tag, so dedupe survives a restart; day reset; MARKET and SL-M fill at the next tick's last price, as the spec says, instead of at once at the latest price; how a paper position in an expired or delisted contract is closed, since new orders for it are refused | Orders | P-10, P-03, P-37 | To do |
-| P-14 | Dhan sandbox adapter: modify, order-book polling for updates (in-memory last poll only), lookup by order tag, orders placed outside Prism shown, security id from the symbol master | Orders | P-06, P-37 | To do |
+| P-14 | Dhan sandbox adapter: modify, order-book polling for updates (in-memory last poll only), lookup by order tag, orders placed outside Prism shown, security id from the symbol master; order and position rows named through Dhan's `securityId`, as OpenAlgo does, since its F&O names differ from ours and those contracts get no live prices; an order that fills between the separate reads of orders and positions keeps its live prices | Orders | P-06, P-37 | To do |
 | P-15 | Risk limits: order value, quantity in shares or lots, daily loss per broker from its own positions | Risk limits and kill switch | P-13 | To do |
 | P-16 | Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset | Risk limits and kill switch | P-15 | To do |
 | P-17 | Charges: dated Dhan rate file, per-fill breakdown for four segments | Charges and P&L | P-13 | To do |
 | P-18 | P&L per broker: realised, unrealised, gross, charges, net, day total; fills stored for the tax ledger | Charges and P&L | P-17 | To do |
+| P-40 | Exact prices from JSON numbers: broker prices sent as numbers become `Decimal` without passing through `f64` (for example `serde_json`'s `arbitrary_precision`, which changes numbers in every crate, so check them all) | Charges and P&L | P-08 | To do |
+| P-41 | Best bid and ask on ticks where Nuvama sends them: `bPr` and `aPr` in the `quote` type, zero for an index | Nuvama data | P-08 | To do |
 
 **Build order:** P-37 first: it replaces the M1 OMS order book and slot picker (ADR-0004, ADR-0005) before the paper broker and Dhan adapter build on them.
 
@@ -84,6 +86,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | --- | --- | --- | --- | --- |
 | P-22 | App shell: fixed layout, engine connection, start the bundled engine | Desktop app and watchlists | P-19 | To do |
 | P-23 | Toolbar: broker status, mode, kill switch, one-click toggle | Desktop app and watchlists | P-22 | To do |
+| P-39 | Feed status shown: Nuvama's feed state (idle, connected, reconnecting), which nothing reads yet, reaches `/health` and the `/ws` `status` message, and the app shows "Feed reconnecting" while the feed is down | Nuvama data; Engine API | P-08, P-20, P-23 | To do |
 | P-24 | Watchlists: named tabs, 50-symbol cap, search to add, reorder | Desktop app and watchlists | P-22, P-06 | To do |
 | P-25 | Chart core: candles, axes, crosshair, pan and zoom, live updates, load more history | Chart | P-22, P-20 | To do |
 | P-26 | Timeframe picker with custom minutes | Chart | P-25, P-11 | To do |
