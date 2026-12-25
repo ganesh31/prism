@@ -86,6 +86,7 @@ pub struct Replay {
 
 struct Running {
     run: Arc<Run>,
+    paper: Arc<PaperBroker>,
     /// Wakes the clock after a change. Dropping it ends the clock.
     wake: watch::Sender<()>,
 }
@@ -267,13 +268,13 @@ impl Replay {
         // Held over both, so two starts at once leave one replay.
         let mut running = self.running();
         let route = ReplayRoute {
-            broker: paper,
+            broker: paper.clone(),
             prices,
             instrument: key.clone(),
         };
         oms.start_replay(&quiet, route);
         tokio::spawn(clock(run.clone(), woken));
-        *running = Some(Running { run, wake });
+        *running = Some(Running { run, paper, wake });
         tracing::info!(instrument = %key, %date, speed = speed.0, "replay started");
         Ok(())
     }
@@ -296,9 +297,18 @@ impl Replay {
         Ok(())
     }
 
-    /// Pauses, and plays to the next candle's close.
-    pub fn step(&self) -> Result<(), ReplayError> {
-        self.change(Run::step)
+    /// Pauses, and plays to the next candle's close. Returns once paper has
+    /// filled what the candle reached.
+    pub async fn step(&self) -> Result<(), ReplayError> {
+        let (paper, played) = {
+            let running = self.running();
+            let r = running.as_ref().ok_or(ReplayError::NotRunning)?;
+            r.run.step();
+            r.wake.send_replace(());
+            (r.paper.clone(), r.run.bus.published())
+        };
+        paper.caught_up(played).await;
+        Ok(())
     }
 
     fn status(&self) -> serde_json::Value {
@@ -399,7 +409,7 @@ pub async fn control(
         }
         Action::Play => st.replay.change(|s| s.play().playing = true),
         Action::Pause => st.replay.change(|s| s.play().playing = false),
-        Action::Step => st.replay.step(),
+        Action::Step => st.replay.step().await,
         Action::Speed { speed } => st.replay.change(|s| s.play().speed = speed),
         Action::Stop => st.replay.stop(&st.oms),
     };
@@ -457,6 +467,7 @@ impl Replay {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use prism_broker::BrokerError;
     use prism_calendar::Calendar;
     use prism_core::{OrderRequest, OrderStatus, OrderType, Product, Side, Validity};
     use prism_oms::{OmsError, PAPER_ID, REPLAY_ID, RiskError, RiskLimits};
@@ -568,9 +579,9 @@ pub(crate) mod tests {
             (json!("104"), json!("paused"))
         );
         // The rest of the first candle, then all of the second.
-        r.change(Run::step).unwrap();
+        r.step().await.unwrap();
         assert_eq!(price(&r), "103");
-        r.change(Run::step).unwrap();
+        r.step().await.unwrap();
         assert_eq!(price(&r), "113");
         assert_eq!(r.status()["candles_played"], 2);
 
@@ -592,14 +603,15 @@ pub(crate) mod tests {
         r.start(&oms, infy(), Some(day(23)), Speed(1))
             .await
             .unwrap();
-        r.change(Run::step).unwrap();
+        r.step().await.unwrap();
         // Flat, and filled at the next price played.
         assert_eq!(oms.orders().await.unwrap(), []);
         oms.submit(&order("INFY", OrderType::Market), None)
             .await
             .unwrap();
-        r.change(Run::step).unwrap();
-        sleep(Duration::from_millis(1)).await;
+        let waiting = oms.orders().await.unwrap();
+        assert_eq!(waiting[0].order.status, OrderStatus::Open);
+        r.step().await.unwrap();
         let rows = oms.orders().await.unwrap();
         assert_eq!((rows.len(), rows[0].broker), (1, REPLAY_ID));
         assert_eq!(rows[0].order.status, OrderStatus::Complete);
@@ -622,6 +634,95 @@ pub(crate) mod tests {
         let after = oms.submit(&order("INFY", OrderType::Market), None).await;
         assert!(matches!(after, Err(OmsError::Risk(RiskError::NoPrice))));
         assert!(matches!(r.stop(&oms), Err(ReplayError::NotRunning)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_limit_fills_on_the_right_candle() {
+        let (r, oms) = (stored().await, oms());
+        let day = Some(day(23));
+        r.start(&oms, infy(), day, Speed(1)).await.unwrap();
+        r.step().await.unwrap();
+        let sell = OrderRequest {
+            side: Side::Sell,
+            price: Some(dec!(122)),
+            ..order("INFY", OrderType::Limit)
+        };
+        oms.submit(&sell, None).await.unwrap();
+        // The second candle's high is 114, the third's 124.
+        r.step().await.unwrap();
+        let rows = oms.orders().await.unwrap();
+        assert_eq!(rows[0].order.status, OrderStatus::Open);
+        r.step().await.unwrap();
+        let rows = oms.orders().await.unwrap();
+        assert_eq!(rows[0].order.status, OrderStatus::Complete);
+        assert_eq!(rows[0].order.average_price, Some(dec!(122)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_replay_is_a_closed_market() {
+        let (r, oms) = (stored().await, oms());
+        let day = Some(day(22));
+        r.start(&oms, infy(), day, Speed(1)).await.unwrap();
+        r.step().await.unwrap();
+        let low = OrderRequest {
+            product: Product::Cnc,
+            price: Some(dec!(50)),
+            ..order("INFY", OrderType::Limit)
+        };
+        oms.submit(&low, None).await.unwrap();
+        r.step().await.unwrap();
+        assert_eq!(r.status()["state"], "finished");
+        let ended = &oms.orders().await.unwrap()[0].order;
+        assert_eq!(ended.status, OrderStatus::Cancelled);
+        assert_eq!(ended.reason.as_deref(), Some("session closed"));
+        let late = oms.submit(&low, None).await;
+        let Err(OmsError::Broker(BrokerError::MarketClosed(key))) = late else {
+            panic!("{late:?}");
+        };
+        assert_eq!(key, infy());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_day_squares_off_too() {
+        let store = Store::open_in_memory().unwrap();
+        let whole = minutes(day(23), 375);
+        store
+            .upsert_candles(&infy(), Timeframe::Minute1, &whole)
+            .await
+            .unwrap();
+        let (r, oms) = (on(&store), oms());
+        r.start(&oms, infy(), None, Speed(1)).await.unwrap();
+        r.step().await.unwrap();
+        let buy = order("INFY", OrderType::Market);
+        oms.submit(&buy, None).await.unwrap();
+        for _ in 1..375 {
+            r.step().await.unwrap();
+        }
+        assert_eq!(r.status()["state"], "finished");
+        let held = oms.positions().await.unwrap();
+        assert_eq!(held[0].position.net_quantity, 0);
+        let rows = oms.orders().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        let own = &rows[1].order;
+        assert_eq!(own.request.strategy.as_deref(), Some("AUTO_SQUARE_OFF"));
+        // 15:15 is the 361st candle: it opens at 3700, then dips to 3699.
+        assert_eq!(own.average_price, Some(dec!(3699)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_replay_is_freed() {
+        let (r, oms) = (stored().await, oms());
+        r.start(&oms, infy(), None, Speed(1)).await.unwrap();
+        r.step().await.unwrap();
+        let (paper, bus) = {
+            let running = r.running();
+            let running = running.as_ref().unwrap();
+            let bus = Arc::downgrade(&running.run.bus);
+            (Arc::downgrade(&running.paper), bus)
+        };
+        r.stop(&oms).unwrap();
+        sleep(Duration::from_millis(1)).await;
+        assert!(paper.upgrade().is_none() && bus.upgrade().is_none());
     }
 
     #[tokio::test]
