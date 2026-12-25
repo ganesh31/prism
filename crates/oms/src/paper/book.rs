@@ -245,7 +245,7 @@ impl Book {
             if !entry.is_open()
                 || entry.req().instrument != *key
                 || number <= entry.after
-                || tick.time <= entry.since - FRESH_FOR
+                || tick.time < entry.since - FRESH_FOR
             {
                 continue;
             }
@@ -844,8 +844,8 @@ mod tests {
         let id = d.place(&market(Side::Buy, 10, Product::Mis), t(11, 0, 0));
         d.tick(dec!(90), t(10, 58, 59));
         assert_eq!(d.filled(&id), None);
-        // Within what two clocks may differ by.
-        d.tick(dec!(100), t(10, 59, 30));
+        // Within what two clocks may differ by, which is 60 s.
+        d.tick(dec!(100), t(10, 59, 0));
         assert_eq!(d.filled(&id), Some(dec!(100)));
     }
 

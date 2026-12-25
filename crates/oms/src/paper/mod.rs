@@ -31,6 +31,11 @@ use tokio::time::MissedTickBehavior;
 const CLOCK_TICK: Duration = Duration::from_secs(1);
 /// Last prices alone are saved once in this many clock ticks.
 const PRICES_EVERY: u32 = 30;
+/// How long a shutdown waits for the ticks already published.
+const DRAIN: Duration = Duration::from_secs(2);
+/// How often a shutdown tries to save, and how long it waits in between.
+const LAST_SAVES: u32 = 5;
+const SAVE_AGAIN: Duration = Duration::from_millis(200);
 
 /// The time the broker goes by: the wall clock, or one that is set.
 struct Clock(Option<SyncMutex<DateTime<Utc>>>);
@@ -278,11 +283,28 @@ impl PaperBroker {
         let _ = handled.wait_for(|n| *n >= number).await;
     }
 
-    /// Saves what is not saved yet, last prices included.
-    pub async fn flush(&self) {
+    /// Handles the ticks published so far, then saves everything. `false` if
+    /// it could not be saved: what is missing is lost once the engine stops.
+    #[must_use]
+    pub async fn shut_down(&self) -> bool {
+        let ticks = self.caught_up(self.bus.published());
+        if tokio::time::timeout(DRAIN, ticks).await.is_err() {
+            tracing::warn!("the last ticks were not handled in time");
+        }
+        for _ in 1..LAST_SAVES {
+            if self.flush().await {
+                return true;
+            }
+            tokio::time::sleep(SAVE_AGAIN).await;
+        }
+        self.flush().await
+    }
+
+    /// Saves what is not saved yet, last prices included. Whether it could.
+    async fn flush(&self) -> bool {
         let mut state = self.state.lock().await;
         state.note_prices();
-        self.save(&mut state).await;
+        self.save(&mut state).await
     }
 
     /// Saves what waits, then sends its updates. After a failure all of it
@@ -307,7 +329,8 @@ impl PaperBroker {
     }
 
     /// Runs a request on a copy of the book, which takes its place once it
-    /// is saved. In a task of its own, so a caller that goes away midway
+    /// is saved. What is due by now is done first, so the request meets the
+    /// book as it should be. In a task of its own, so a caller that goes away midway
     /// cannot leave the store and the book apart.
     async fn change<T: Send + 'static>(
         &self,
@@ -319,7 +342,10 @@ impl PaperBroker {
         let task = tokio::spawn(async move {
             let mut state = me.state.lock().await;
             let mut next = state.clone();
-            let (out, changed) = change(&mut next.book, me.clock.now(), me.bus.published())?;
+            let (now, after) = (me.clock.now(), me.bus.published());
+            let due = next.book.advance(now, after);
+            next.note(&due);
+            let (out, changed) = change(&mut next.book, now, after)?;
             next.note(&changed);
             if !me.save(&mut next).await {
                 return Err(BrokerError::Rejected("could not save the order".into()));
@@ -559,7 +585,7 @@ mod tests {
         };
         let second = paper.place_order(&stop, &sl).await.unwrap();
         trade(&paper, dec!(104), t(10, 0, 2)).await;
-        paper.flush().await;
+        assert!(paper.flush().await);
 
         let again = saved_in(store.clone(), t(10, 5, 0)).await;
         assert_eq!(again.orders().await.unwrap(), paper.orders().await.unwrap());
@@ -615,8 +641,65 @@ mod tests {
         };
         // A price alone is not worth a write per tick.
         assert_eq!(last().await, Some(dec!(99)));
-        paper.flush().await;
+        assert!(paper.flush().await);
         assert_eq!(last().await, Some(dec!(97)));
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_handles_and_saves_the_last_tick() {
+        let bus = Arc::new(FeedBus::default());
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let clock = Clock::at(t(10, 0, 0));
+        let paper = PaperBroker::load(bus.clone(), hours(), store.clone(), clock);
+        let paper = paper.await.unwrap();
+        paper.follow_ticks();
+        let req = buy(5, dec!(100));
+        paper.place_order(&OrderTag::new(), &req).await.unwrap();
+        // Published, and not handled yet.
+        bus.publish(tick(dec!(99), t(10, 0, 1)));
+        assert!(paper.shut_down().await);
+        let (orders, positions) = store.load_paper(t(9, 0, 0)).await.unwrap();
+        assert_eq!(orders[0].order.status, OrderStatus::Complete);
+        assert_eq!(positions[0].last_price, Some(dec!(99)));
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_tries_to_save_again_and_says_if_it_could_not() {
+        for (failures, saves) in [(2, true), (100, false)] {
+            let store = Flaky::new(0, Duration::ZERO);
+            let paper = saved_in(store.clone(), t(10, 0, 0)).await;
+            let req = buy(5, dec!(100));
+            paper.place_order(&OrderTag::new(), &req).await.unwrap();
+            store.failures.store(failures, Ordering::SeqCst);
+            trade(&paper, dec!(99), t(10, 0, 1)).await;
+            assert_eq!(paper.shut_down().await, saves);
+            let (orders, _) = store.load_paper(t(9, 0, 0)).await.unwrap();
+            assert_eq!(orders[0].order.status == OrderStatus::Complete, saves);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_meets_the_book_after_what_was_due() {
+        let paper = PaperBroker::detached(hours(), t(15, 0, 0));
+        let market = |side, quantity| OrderRequest {
+            order_type: OrderType::Market,
+            price: None,
+            side,
+            ..buy(quantity, dec!(0))
+        };
+        let bought = market(Side::Buy, 10);
+        paper.place_order(&OrderTag::new(), &bought).await.unwrap();
+        trade(&paper, dec!(100), t(15, 0, 1)).await;
+        // Square-off is due, and the clock has not looked yet: the order
+        // that closes all ten comes first.
+        paper.clock.set(t(15, 15, 0));
+        let sold = market(Side::Sell, 5);
+        let refused = paper.place_order(&OrderTag::new(), &sold).await;
+        assert!(matches!(refused, Err(BrokerError::Rejected(_))));
+        paper.on_clock(false).await;
+        trade(&paper, dec!(101), t(15, 15, 1)).await;
+        let sells: Vec<_> = paper.orders().await.unwrap().split_off(1);
+        assert_eq!((sells.len(), sells[0].filled_quantity), (1, 10));
     }
 
     #[tokio::test]

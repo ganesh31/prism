@@ -15,7 +15,7 @@ http:
         "exchange": "NSE",
         "action": "BUY",
         "pricetype": "MARKET",
-        "product": "MIS",
+        "product": "CNC",
         "quantity": "1"
       }
   auth:
