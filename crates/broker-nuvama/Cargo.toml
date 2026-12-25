@@ -1,6 +1,6 @@
 [package]
 name = "prism-broker-nuvama"
-description = "Nuvama (API Connect) plugin: guided login now; live ticks and history in P-08 and P-09"
+description = "Nuvama (API Connect) plugin: guided login, live ticks and candle history"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

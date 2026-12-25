@@ -10,7 +10,7 @@
 //! its [`Subscriber`] logs how many and carries on from the oldest tick
 //! still held.
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
 use prism_calendar::{Calendar, Day, Segment};
 use prism_core::{Exchange, InstrumentKey, Tick};
 use rust_decimal::Decimal;
@@ -209,14 +209,9 @@ impl MarketHours {
     /// that refuses an order for want of a fresh price rather than valuing
     /// it at an old one.
     pub fn in_session(&self, key: &InstrumentKey, now: DateTime<Utc>) -> bool {
-        let segment = match key.exchange {
-            Exchange::Nfo => Segment::Fno,
-            Exchange::Nse | Exchange::NseIndex => Segment::Cash,
-            // Not in the calendar (nor in the MVP): always ask for a fresh
-            // price.
-            Exchange::Bse | Exchange::Bfo | Exchange::Cds | Exchange::Bcd | Exchange::Mcx => {
-                return true;
-            }
+        // Not in the calendar (nor in the MVP): always ask for a fresh price.
+        let Some(segment) = segment(key) else {
+            return true;
         };
         let local = now.with_timezone(&ist());
         let (day, assumed) = self.calendar.day_or_regular(local.date_naive(), segment);
@@ -227,6 +222,34 @@ impl MarketHours {
             );
         }
         matches!(day, Day::Open { session, .. } if session.contains(local.time()))
+    }
+
+    /// When `key`'s session on `date` (IST) opens and closes; `None` on a
+    /// day without one, or for an exchange the calendar does not have. A
+    /// year it does not cover is taken as normal weekdays.
+    pub fn session_on(
+        &self,
+        key: &InstrumentKey,
+        date: NaiveDate,
+    ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let (day, _) = self.calendar.day_or_regular(date, segment(key)?);
+        let Day::Open { session, .. } = day else {
+            return None;
+        };
+        let utc = |t| {
+            let at = date.and_time(t).and_local_timezone(ist()).single();
+            at.expect("IST has no gaps").to_utc()
+        };
+        Some((utc(session.open), utc(session.close)))
+    }
+}
+
+/// The calendar segment `key` trades in, if the calendar has it.
+fn segment(key: &InstrumentKey) -> Option<Segment> {
+    match key.exchange {
+        Exchange::Nfo => Some(Segment::Fno),
+        Exchange::Nse | Exchange::NseIndex => Some(Segment::Cash),
+        Exchange::Bse | Exchange::Bfo | Exchange::Cds | Exchange::Bcd | Exchange::Mcx => None,
     }
 }
 

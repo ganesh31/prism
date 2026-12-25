@@ -1,16 +1,18 @@
 //! The Nuvama plugin: whether you are logged in, the stored session, and
-//! the 401 that ends it. Live ticks use the session; history (P-09) will.
+//! the 401 that ends it. Live ticks and history use the session.
 
 use crate::NUVAMA_ID;
 use crate::api::{self, Headers};
+use crate::history::{HistoryRecorder, NuvamaHistory};
 use crate::login::{self, Credentials, LoginError, Recorder, RequestId};
 use crate::session::NuvamaSession;
 use crate::stream::{NuvamaFeed, QuoteRecorder};
 use chrono::{DateTime, Utc};
 use prism_broker::{
-    BrokerError, BrokerPlugin, BrokerResult, Capabilities, MarketData, SessionStatus, SymbolMap,
+    BrokerError, BrokerPlugin, BrokerResult, Capabilities, HistorySource, MarketData,
+    SessionStatus, SymbolMap,
 };
-use prism_core::InstrumentKey;
+use prism_core::{Instrument, InstrumentKey};
 use reqwest::header::HeaderMap;
 use secrecy::ExposeSecret;
 use serde_json::Value;
@@ -31,12 +33,18 @@ struct Current {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionId(u64);
 
-pub struct NuvamaPlugin {
+/// Everything a call to Nuvama needs, shared with [`NuvamaHistory`].
+pub(crate) struct Account {
     creds: Option<Credentials>,
     current: RwLock<Current>,
     /// Nuvama's own HTTP client: no state shared with another broker
     /// (docs/adr/0005).
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
+}
+
+pub struct NuvamaPlugin {
+    account: Arc<Account>,
+    history: Option<Arc<NuvamaHistory>>,
 }
 
 impl NuvamaPlugin {
@@ -46,14 +54,17 @@ impl NuvamaPlugin {
     pub fn new(creds: Option<Credentials>, stored: Option<&str>) -> Self {
         let session = stored.and_then(NuvamaSession::from_json);
         Self {
-            creds,
-            current: RwLock::new(Current {
-                session,
-                expired: false,
-                id: SessionId(0),
-                feed: None,
+            account: Arc::new(Account {
+                creds,
+                current: RwLock::new(Current {
+                    session,
+                    expired: false,
+                    id: SessionId(0),
+                    feed: None,
+                }),
+                http: reqwest::Client::new(),
             }),
-            http: reqwest::Client::new(),
+            history: None,
         }
     }
 
@@ -68,8 +79,8 @@ impl NuvamaPlugin {
         record: Option<QuoteRecorder>,
     ) -> Self {
         let feed = NuvamaFeed::start(tokens, in_session, record);
-        let mut current = self.write();
-        if let (Some(_), Some(s)) = (&self.creds, &current.session) {
+        let mut current = self.account.write();
+        if let (Some(_), Some(s)) = (&self.account.creds, &current.session) {
             feed.use_session(s);
         }
         current.feed = Some(Arc::new(feed));
@@ -77,14 +88,26 @@ impl NuvamaPlugin {
         self
     }
 
+    /// Adds candle history. `lookup` finds an instrument in the symbol
+    /// master.
+    pub fn with_history(
+        mut self,
+        lookup: impl Fn(&InstrumentKey) -> Option<Instrument> + Send + Sync + 'static,
+        record: Option<HistoryRecorder>,
+    ) -> Self {
+        let history = NuvamaHistory::new(self.account.clone(), lookup, record);
+        self.history = Some(Arc::new(history));
+        self
+    }
+
     /// The status at `now`: Not set up without an API key and secret,
     /// Logged in with a current session that has not seen a 401, Expired
     /// otherwise.
     pub fn status_at(&self, now: DateTime<Utc>) -> SessionStatus {
-        if self.creds.is_none() {
+        if self.account.creds.is_none() {
             return SessionStatus::NotSetUp;
         }
-        if self.read().usable(now).is_some() {
+        if self.account.read().usable(now).is_some() {
             SessionStatus::LoggedIn
         } else {
             SessionStatus::Expired
@@ -93,7 +116,8 @@ impl NuvamaPlugin {
 
     /// The login page to open, or `None` when Nuvama is not set up.
     pub fn login_page_url(&self) -> Option<String> {
-        self.creds
+        self.account
+            .creds
             .as_ref()
             .map(|c| api::login_page_url(c.api_key.expose_secret()))
     }
@@ -107,17 +131,17 @@ impl NuvamaPlugin {
         request_id: &RequestId,
         record: Option<Recorder<'_>>,
     ) -> Result<NuvamaSession, LoginError> {
-        let Some(creds) = &self.creds else {
+        let Some(creds) = &self.account.creds else {
             return Err(LoginError::BadCredentials {
                 detail: "nuvama.api_key or nuvama.api_secret is not set".into(),
             });
         };
-        login::complete(&self.http, creds, request_id, record).await
+        login::complete(&self.account.http, creds, request_id, record).await
     }
 
     /// Starts using a new session.
     pub fn install(&self, session: NuvamaSession) {
-        let mut current = self.write();
+        let mut current = self.account.write();
         if let Some(feed) = &current.feed {
             feed.use_session(&session);
         }
@@ -126,8 +150,34 @@ impl NuvamaPlugin {
         current.id.0 += 1;
     }
 
+    /// The account id for `{userid}` path segments.
+    pub fn account_id(&self) -> Option<String> {
+        self.account
+            .read()
+            .session
+            .as_ref()
+            .map(|s| s.account_id.clone())
+    }
+
+    /// See [`Account::auth_headers`].
+    pub fn auth_headers(&self, now: DateTime<Utc>) -> BrokerResult<(SessionId, HeaderMap)> {
+        self.account.auth_headers(now)
+    }
+
+    /// See [`Account::read_response`].
+    pub fn read_response(
+        &self,
+        sent_with: SessionId,
+        status: u16,
+        body: Value,
+    ) -> BrokerResult<Value> {
+        self.account.read_response(sent_with, status, body)
+    }
+}
+
+impl Account {
     /// The headers an authenticated call sends, or `Unauthorized` without a
-    /// current session. The id goes to [`NuvamaPlugin::read_response`] with
+    /// current session. The id goes to [`Account::read_response`] with
     /// the answer.
     pub fn auth_headers(&self, now: DateTime<Utc>) -> BrokerResult<(SessionId, HeaderMap)> {
         let current = self.read();
@@ -145,11 +195,6 @@ impl NuvamaPlugin {
         Ok((current.id, headers))
     }
 
-    /// The account id for `{userid}` path segments.
-    pub fn account_id(&self) -> Option<String> {
-        self.read().session.as_ref().map(|s| s.account_id.clone())
-    }
-
     /// Reads the answer to a call sent with session `sent_with`. A 401 marks
     /// Nuvama Expired until you log in again, unless you already have: a
     /// late answer to an older session says nothing about the new one.
@@ -159,17 +204,55 @@ impl NuvamaPlugin {
         status: u16,
         body: Value,
     ) -> BrokerResult<Value> {
-        if status == 401 {
-            let mut current = self.write();
-            if current.id == sent_with {
-                current.expired = true;
-                if let Some(feed) = &current.feed {
-                    feed.end_session();
-                }
-                tracing::warn!("Nuvama answered 401: the session has expired, log in again");
-            }
+        self.note_401(sent_with, status);
+        read_response(status, body).map_err(|e| match e {
+            BrokerError::Rejected(m) => BrokerError::Rejected(self.scrub(&m)),
+            BrokerError::Network(m) => BrokerError::Network(self.scrub(&m)),
+            other => other,
+        })
+    }
+
+    /// The status and text of the answer to a call sent with `sent_with`. A
+    /// 401 counts once its status is in, even if the text never arrives.
+    pub(crate) async fn read_text(
+        &self,
+        sent_with: SessionId,
+        answer: reqwest::Response,
+    ) -> BrokerResult<(u16, String)> {
+        let status = answer.status().as_u16();
+        self.note_401(sent_with, status);
+        let text = answer
+            .text()
+            .await
+            .map_err(|e| BrokerError::Network(e.without_url().to_string()))?;
+        Ok((status, text))
+    }
+
+    fn note_401(&self, sent_with: SessionId, status: u16) {
+        if status != 401 {
+            return;
         }
-        read_response(status, body)
+        let mut current = self.write();
+        if current.id == sent_with && !current.expired {
+            current.expired = true;
+            if let Some(feed) = &current.feed {
+                feed.end_session();
+            }
+            tracing::warn!("Nuvama answered 401: the session has expired, log in again");
+        }
+    }
+
+    /// `text` from Nuvama without this account's keys and session values.
+    pub(crate) fn scrub(&self, text: &str) -> String {
+        let current = self.read();
+        let mut secrets = Vec::new();
+        if let Some(c) = &self.creds {
+            secrets.extend([c.api_key.expose_secret(), c.api_secret.expose_secret()]);
+        }
+        if let Some(s) = &current.session {
+            secrets.extend([&*s.auth, &*s.source_token, &*s.app_id_key, &*s.account_id]);
+        }
+        login::scrub(text, &secrets)
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Current> {
@@ -223,17 +306,21 @@ impl BrokerPlugin for NuvamaPlugin {
         "Nuvama"
     }
 
-    /// Data only in the MVP (no Nuvama orders). History is turned on when
-    /// P-09 adds it.
+    /// Data only in the MVP (no Nuvama orders).
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            live_data: self.read().feed.is_some(),
+            live_data: self.account.read().feed.is_some(),
+            history: self.history.is_some(),
             ..Capabilities::default()
         }
     }
 
     fn market_data(&self) -> Option<Arc<dyn MarketData>> {
-        self.read().feed.clone().map(|f| f as _)
+        self.account.read().feed.clone().map(|f| f as _)
+    }
+
+    fn history(&self) -> Option<Arc<dyn HistorySource>> {
+        self.history.clone().map(|h| h as _)
     }
 
     fn session_status(&self) -> SessionStatus {
@@ -332,10 +419,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_401_counts_even_if_its_text_never_arrives() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            // Ten bytes promised, then the connection closes.
+            let head = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 10\r\n\r\n";
+            socket.write_all(head).await.unwrap();
+        });
+        let p = NuvamaPlugin::new(Some(creds()), None);
+        let now = utc("2026-12-21T04:00:00Z");
+        p.install(session("2026-12-21T03:15:00Z"));
+        let (id, _) = p.auth_headers(now).unwrap();
+        let answer = p.account.http.get(url).send().await.unwrap();
+        let read = p.account.read_text(id, answer).await;
+        assert!(matches!(read, Err(BrokerError::Network(_))), "{read:?}");
+        assert_eq!(p.status_at(now), SessionStatus::Expired);
+    }
+
+    #[tokio::test]
     async fn a_401_stops_the_feed_until_the_next_login() {
         let tokens = Arc::new(std::collections::HashMap::<InstrumentKey, String>::new());
         let p = NuvamaPlugin::new(Some(creds()), None).with_feed(tokens, |_, _| false, None);
-        let feed_on = || p.read().feed.as_ref().unwrap().has_session();
+        let feed_on = || p.account.read().feed.as_ref().unwrap().has_session();
         let now = utc("2026-12-21T04:00:00Z");
         p.install(session("2026-12-21T03:15:00Z"));
         let (old, _) = p.auth_headers(now).unwrap();

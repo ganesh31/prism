@@ -74,10 +74,26 @@ pub trait MarketData: Send + Sync {
     fn ticks(&self) -> broadcast::Receiver<Tick>;
 }
 
+/// What one history request brought back.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CandlePage {
+    /// Oldest first.
+    pub candles: Vec<Candle>,
+    /// Every bar the broker has from here up to the request's `to` is in
+    /// `candles` (or before its `from`): the `to` that asks for the next
+    /// older page. `None` when the broker has nothing older.
+    pub older: Option<DateTime<Utc>>,
+    /// Bars in the range that came but could not be read. With any, `older`
+    /// does not hold: the page has holes and must be asked for again.
+    pub unreadable: usize,
+}
+
 #[async_trait]
 pub trait HistorySource: Send + Sync {
     fn id(&self) -> &'static str;
-    /// One bounded request for candles with bar starts in `[from, to)`.
+    /// One bounded request for candles with bar starts in `[from, to)`,
+    /// newest first: a range too long for one request gives its newest
+    /// part. A daily bar starts at 00:00 UTC of its IST date.
     /// Paging, pacing and back-off belong to the caller, not the plugin.
     async fn fetch_candles(
         &self,
@@ -85,7 +101,7 @@ pub trait HistorySource: Send + Sync {
         timeframe: Timeframe,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
-    ) -> BrokerResult<Vec<Candle>>;
+    ) -> BrokerResult<CandlePage>;
 }
 
 /// Maps the platform's `NSE:INFY` to what a broker expects (for example a
