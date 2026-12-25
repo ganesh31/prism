@@ -9,12 +9,14 @@
 
 mod feed;
 mod history;
+mod live;
 mod login;
 mod orders;
 mod replay;
 mod secrets_cmd;
 mod settings;
 mod symbol_master;
+mod ws;
 
 use axum::{
     Json, Router,
@@ -59,6 +61,8 @@ struct AppState {
     record_dir: Option<std::path::PathBuf>,
     history: history::History,
     replay: replay::Replay,
+    /// What the app hears at `/ws`.
+    live: live::Live,
 }
 
 type Shared = Arc<AppState>;
@@ -263,8 +267,9 @@ async fn main() -> anyhow::Result<()> {
     let replay = replay::Replay::new(Arc::new(store.clone()), hours.clone(), paper_hours.clone());
     // The live ticks' feed bus; a replay has one of its own.
     let bus = Arc::new(prism_feed::FeedBus::default());
+    let hub = live::Live::new(bus.clone());
     let live = nuvama.market_data().expect("Nuvama was given a feed");
-    tokio::spawn(feed::publish(live.ticks(), bus.clone()));
+    tokio::spawn(feed::publish(live.ticks(), bus.clone(), hub.clone()));
     tokio::spawn(history.clone().build(bus.subscribe("candle builder")));
     let paper = PaperBroker::open(bus.clone(), paper_hours, Arc::new(store.clone())).await?;
     let prices = Arc::new(prism_feed::OrderPrices::new(bus, move |key, now| {
@@ -303,10 +308,11 @@ async fn main() -> anyhow::Result<()> {
         record_dir: args.record_dir,
         history,
         replay,
+        live: hub.clone(),
     });
     let st = state.clone();
     let paper_book = paper.clone();
-    tokio::spawn(feed::keep_subscribed(live, args.watch, move || {
+    tokio::spawn(feed::keep_subscribed(live, args.watch, hub, move || {
         (
             st.nuvama.session_status(),
             // Live prices go on for these while a replay runs.
@@ -315,6 +321,7 @@ async fn main() -> anyhow::Result<()> {
     }));
 
     let app = Router::new()
+        .route("/ws", get(ws::upgrade))
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/placeorder", post(place_order))
         .route("/api/v1/modifyorder", post(orders::modify))
@@ -700,6 +707,7 @@ mod tests {
             record_dir: None,
             history: history::tests::nothing(),
             replay: replay::tests::nothing(),
+            live: live::Live::new(Arc::default()),
         }
     }
 
