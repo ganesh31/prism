@@ -83,6 +83,9 @@ struct Known {
     job: Option<watch::Receiver<Progress>>,
     /// When the newest candles were last fetched.
     checked: Option<DateTime<Utc>>,
+    /// Daily candles only: when the stored candle of the current day was
+    /// read from history. See [`Inner::daily`].
+    today_read: Option<DateTime<Utc>>,
     /// The broker has nothing older than what is covered.
     exhausted: bool,
 }
@@ -165,6 +168,9 @@ struct Inner {
     hours: Arc<MarketHours>,
     live: Mutex<Live>,
     known: Mutex<HashMap<Key, Known>>,
+    /// Written while today's daily candle is stored and its
+    /// [`Known::today_read`] set, so a reader gets both from one fetch.
+    daily: tokio::sync::RwLock<()>,
     /// When the next request may go out, over every job.
     next_slot: Mutex<Option<Instant>>,
     pace: Wait,
@@ -194,6 +200,7 @@ impl History {
                 live: Mutex::new(Live::new(hours.clone())),
                 hours,
                 known: Mutex::default(),
+                daily: tokio::sync::RwLock::default(),
                 next_slot: Mutex::default(),
                 pace,
                 backoff,
@@ -329,11 +336,20 @@ impl History {
         let hours = &self.inner.hours;
         // Before the store is read: a minute leaves here only once it is
         // stored, so it is in one or the other.
-        let (live, ticks) = {
+        let (live, forming, ticks) = {
             let l = self.inner.live();
-            (l.minutes(key), l.builder.day(key, ist_date(now)))
+            let forming = l.builder.current(key);
+            (l.minutes(key), forming, l.builder.day(key, ist_date(now)))
         };
-        let mut stored = self.stored(key, interval.source(), from, to).await?;
+        let (mut stored, fetched) = {
+            let _daily = self.inner.daily.read().await;
+            let stored = self.stored(key, interval.source(), from, to).await?;
+            let fetched = match interval {
+                Interval::Minutes(_) => None,
+                Interval::Day => self.today_read(key).await?,
+            };
+            (stored, fetched)
+        };
         match interval {
             Interval::Minutes(n) => {
                 add_live(&mut stored, &live, (from, to));
@@ -358,8 +374,6 @@ impl History {
                 }
                 // Whose close is the latest: history's, the minutes' or the
                 // ticks'?
-                let covered = self.inner.store.coverage(key, Timeframe::Day1).await?;
-                let fetched = covered.and_then(|c| c.checked);
                 let mut newest = None;
                 if !has_today || unavailable {
                     let day = (day_start(Timeframe::Minute1, date), close);
@@ -372,9 +386,21 @@ impl History {
                         (Some(c), Some(built)) => {
                             c.high = c.high.max(built.high);
                             c.low = c.low.min(built.low);
+                            // Ticks know the day's whole volume. Without it,
+                            // add what traded after the read.
+                            let known = ticks.as_ref().is_some_and(|t| t.candle.volume > 0);
+                            if let (Some(f), false) = (fetched, known) {
+                                let since = minutes.iter().filter(|m| m.time >= f);
+                                c.volume += since.map(|m| m.volume).sum::<u64>();
+                            }
                             c.volume = c.volume.max(built.volume);
-                            let end = newest.map(|m| m + Duration::minutes(1));
-                            if fetched.is_none() || end > fetched {
+                            // The minute being built is as new as its last
+                            // tick, a finished one as its end.
+                            let as_of = match &ticks {
+                                Some(t) if minutes.last() == forming.as_ref() => Some(t.at),
+                                _ => newest.map(|m| m + Duration::minutes(1)),
+                            };
+                            if fetched.is_none() || as_of > fetched {
                                 c.close = built.close;
                             }
                         }
@@ -407,6 +433,15 @@ impl History {
         to: DateTime<Utc>,
     ) -> StoreResult<Vec<Candle>> {
         self.inner.store.candles(key, tf, from, to).await
+    }
+
+    /// When history read today's stored daily candle, if it did. From
+    /// before a restart, only the coverage knows.
+    async fn today_read(&self, key: &InstrumentKey) -> StoreResult<Option<DateTime<Utc>>> {
+        let id = (key.clone(), Timeframe::Day1);
+        let read = self.inner.known().get(&id).and_then(|k| k.today_read);
+        let covered = self.inner.store.coverage(key, Timeframe::Day1).await?;
+        Ok(read.max(covered.and_then(|c| c.checked)))
     }
 
     async fn is_stored(&self, key: &InstrumentKey, tf: Timeframe) -> StoreResult<bool> {
@@ -456,7 +491,7 @@ impl Inner {
                 let mut newest = None;
                 let mut to = end;
                 for _ in 0..MAX_PAGES {
-                    let page = self.page(id, c.last, to).await?;
+                    let page = self.page(id, now, c.last, to).await?;
                     newest = newest.or(page.candles.last().map(|k| k.time));
                     match page.older {
                         Some(older) if older > c.last => to = older,
@@ -480,7 +515,7 @@ impl Inner {
                 joined
             }
             None => {
-                let page = self.page(id, start, end).await?;
+                let page = self.page(id, now, start, end).await?;
                 let Some(newest) = page.candles.last() else {
                     // Older pages only means it has not traded since `start`.
                     return page.older.map(|_| ()).ok_or(FillError::NoData);
@@ -510,7 +545,7 @@ impl Inner {
             if covered.from <= start {
                 break;
             }
-            let page = self.page(id, start, covered.from).await?;
+            let page = self.page(id, now, start, covered.from).await?;
             first_back();
             let Some(older) = page.older else {
                 // Also how the real 1m depth is measured.
@@ -564,6 +599,7 @@ impl Inner {
     async fn page(
         &self,
         id: &Key,
+        now: DateTime<Utc>,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<CandlePage, FillError> {
@@ -585,7 +621,14 @@ impl Inner {
         if *tf == Timeframe::Minute1 {
             self.drop_pre_open(key, &mut page.candles);
         }
-        self.store.upsert_candles(key, *tf, &page.candles).await?;
+        let today = day_stamp(ist_date(now));
+        if *tf == Timeframe::Day1 && page.candles.iter().any(|c| c.time == today) {
+            let _daily = self.daily.write().await;
+            self.store.upsert_candles(key, *tf, &page.candles).await?;
+            self.remember(id, |k| k.today_read = Some(now));
+        } else {
+            self.store.upsert_candles(key, *tf, &page.candles).await?;
+        }
         if page.unreadable > 0 {
             return Err(FillError::Unreadable(page.unreadable));
         }
@@ -1324,6 +1367,88 @@ pub(crate) mod tests {
         assert_eq!(close().await, dec!(103));
         minute("2026-12-18T05:02:00Z", dec!(104)).await;
         assert_eq!(close().await, dec!(104));
+    }
+
+    /// Today's daily candle, read from history at 10:30:20 IST: close 105,
+    /// volume 1000.
+    async fn read_at_10_30_20(store: &Store) {
+        let mut day = bar(utc("2026-12-18T00:00:00Z"), dec!(105));
+        day.volume = 1000;
+        let d1 = Timeframe::Day1;
+        store.upsert_candles(&infy(), d1, &[day]).await.unwrap();
+        let read = Coverage {
+            from: utc("2026-12-18T00:00:00Z"),
+            last: utc("2026-12-18T00:00:00Z"),
+            checked: Some(utc("2026-12-18T05:00:20Z")),
+        };
+        store.save_coverage(&infy(), d1, read).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_minute_being_built_is_as_new_as_its_last_tick() {
+        let store = Store::open_in_memory().unwrap();
+        read_at_10_30_20(&store).await;
+        let h = service(Fake::new(vec![], 1), &store);
+        let close = async || {
+            let now = "2026-12-18T05:00:40Z";
+            on_the_18th(&h, Interval::Day, now, true).await[0].close
+        };
+        feed(&h, "2026-12-18T05:00:10Z", dec!(100), 990);
+        assert_eq!(close().await, dec!(105));
+        feed(&h, "2026-12-18T05:00:30Z", dec!(101), 1010);
+        assert_eq!(close().await, dec!(101));
+    }
+
+    #[tokio::test]
+    async fn minutes_since_the_read_add_to_the_days_volume() {
+        let store = Store::open_in_memory().unwrap();
+        read_at_10_30_20(&store).await;
+        let h = service(Fake::new(vec![], 1), &store);
+        let volume = async || {
+            let now = "2026-12-18T05:03:30Z";
+            on_the_18th(&h, Interval::Day, now, true).await[0].volume
+        };
+        // 10:30 is partly in what was read; 10:31 and 10:32 are not.
+        for (at, volume) in [("05:00", 50), ("05:01", 200), ("05:02", 100)] {
+            let mut c = bar(utc(&format!("2026-12-18T{at}:00Z")), dec!(106));
+            c.volume = volume;
+            store.upsert_candles(&infy(), M1, &[c]).await.unwrap();
+        }
+        assert_eq!(volume().await, 1300);
+        // A tick knows the whole day's.
+        feed(&h, "2026-12-18T05:03:10Z", dec!(107), 1340);
+        assert_eq!(volume().await, 1340);
+    }
+
+    #[tokio::test]
+    async fn a_stored_daily_candle_comes_with_the_time_it_was_read() {
+        let store = Store::open_in_memory().unwrap();
+        let day = |d: u32, close| bar(utc(&format!("2026-12-{d}T00:00:00Z")), close);
+        let source = Fake::new(vec![day(17, dec!(1)), day(18, dec!(100))], 10);
+        let h = service(source.clone(), &store);
+        let d1 = Timeframe::Day1;
+        open_fully(&h, d1, utc("2026-12-18T05:00:00Z")).await;
+        feed(&h, "2026-12-18T05:01:00Z", dec!(102), 5);
+
+        // The next read stores today's candle, but its coverage is not
+        // saved: another candle can't be read.
+        source.bars.lock().unwrap()[1].close = dec!(105);
+        *source.unreadable.lock().unwrap() = vec![utc("2026-12-17T00:00:00Z")];
+        let from = utc("2026-12-17T00:00:00Z");
+        let covered = Coverage {
+            from,
+            last: from,
+            checked: Some(utc("2026-12-18T05:00:00Z")),
+        };
+        store.save_coverage(&infy(), d1, covered).await.unwrap();
+        let now = "2026-12-18T05:02:00Z";
+        assert!(open_fully(&h, d1, utc(now)).await.unavailable);
+        assert_eq!(store.coverage(&infy(), d1).await.unwrap(), Some(covered));
+        // The tick is older than the candle.
+        for unavailable in [false, true] {
+            let c = on_the_18th(&h, Interval::Day, now, unavailable).await;
+            assert_eq!(c[0].close, dec!(105), "{unavailable}");
+        }
     }
 
     #[tokio::test]
