@@ -405,7 +405,7 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
         OmsError::Broker(B::UnknownInstrument(_)) => (StatusCode::BAD_REQUEST, "unknown_symbol"),
         OmsError::Broker(B::MarketClosed(_)) => (StatusCode::UNPROCESSABLE_ENTITY, "market_closed"),
         OmsError::Broker(B::Rejected(_)) => (StatusCode::BAD_GATEWAY, "broker_rejected"),
-        OmsError::Broker(B::RateLimited | B::Network(_) | B::Decode(_)) => {
+        OmsError::HeldBack | OmsError::Broker(B::RateLimited | B::Network(_) | B::Decode(_)) => {
             (StatusCode::BAD_GATEWAY, "broker_unavailable")
         }
     };
@@ -435,8 +435,11 @@ struct PlaceOrderBody {
     product: Product,
     /// This and the prices may be JSON numbers, as OpenAlgo sends them, or
     /// strings.
+    #[serde(deserialize_with = "orders::number")]
     quantity: rust_decimal::Decimal,
+    #[serde(default, deserialize_with = "orders::number_or_empty")]
     price: Option<rust_decimal::Decimal>,
+    #[serde(default, deserialize_with = "orders::number_or_empty")]
     trigger_price: Option<rust_decimal::Decimal>,
     /// Prism's addition to the OpenAlgo body: an order tag. Send the same
     /// tag again and the broker returns the same order instead of placing a
