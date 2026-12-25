@@ -1,29 +1,10 @@
 //! The symbol master's table: swapped whole, in one transaction, so the old
 //! copy stays until the new one has loaded.
 
-use crate::{Store, StoreError, StoreResult, decimal, from_ms, to_ms};
-use chrono::{DateTime, NaiveDate, Utc};
+use crate::{Store, StoreResult, code, date, decimal, from_ms, parse, to_ms};
+use chrono::{DateTime, Utc};
 use prism_core::{Instrument, InstrumentKey};
 use rusqlite::{OptionalExtension, Row, params};
-use serde::{Serialize, de::DeserializeOwned};
-
-/// A unit enum as its serde name, e.g. `NSE_INDEX` or `future`.
-fn code<T: Serialize>(v: &T) -> String {
-    match serde_json::to_value(v) {
-        Ok(serde_json::Value::String(s)) => s,
-        other => unreachable!("not a unit enum: {other:?}"),
-    }
-}
-
-fn parse<T: DeserializeOwned>(s: String) -> StoreResult<T> {
-    serde_json::from_value(serde_json::Value::String(s.clone()))
-        .map_err(|e| StoreError::Corrupt(format!("instrument field {s:?}: {e}")))
-}
-
-fn date(s: &str) -> StoreResult<NaiveDate> {
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|e| StoreError::Corrupt(format!("instrument expiry {s:?}: {e}")))
-}
 
 /// One stored row, before its fields are checked.
 struct Raw {
@@ -153,6 +134,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
     use prism_core::{Exchange, InstrumentKind, OptionType};
     use rust_decimal_macros::dec;
 

@@ -16,13 +16,15 @@ runtime:
   scripts:
     - type: tests
       code: |-
-        test("the tagged order is in the book exactly once, filled", () => {
+        test("the tagged order is in the book exactly once, if it was taken", () => {
           const tag = bru.getVar("orderTag");
           const rows = res.body.data.filter((o) => o.tag === tag);
-          expect(rows).to.have.lengthOf(1);
+          expect(rows).to.have.lengthOf(bru.getVar("orderTaken") ? 1 : 0);
+          if (!rows.length) return;
           expect(rows[0].broker_order_id).to.equal(bru.getVar("orderId"));
-          expect(rows[0].status).to.equal("complete");
-          expect(rows[0].filled_quantity).to.equal(10);
+          // It fills only once INFY trades below its limit.
+          expect(rows[0].status).to.be.oneOf(["open", "complete"]);
+          expect(rows[0].filled_quantity).to.equal(rows[0].status === "complete" ? 10 : 0);
         });
   assertions:
     - expression: res.status

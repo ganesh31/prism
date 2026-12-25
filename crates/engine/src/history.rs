@@ -1672,7 +1672,7 @@ pub(crate) mod tests {
         st.replay = crate::replay::tests::on(&store);
         let speed = crate::replay::Speed::default();
         st.replay.start(&st.oms, infy(), None, speed).await.unwrap();
-        st.replay.step().unwrap();
+        st.replay.step().await.unwrap();
         let st = Arc::new(st);
 
         let times = async |query: &str| {

@@ -215,8 +215,9 @@ impl ActiveBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paper::testing::paper;
     use crate::testing::{Resting, limit_buy};
-    use crate::{PaperBroker, PaperPlugin, RiskLimits};
+    use crate::{PaperPlugin, RiskLimits};
     use prism_broker::{Capabilities, SessionFlag};
     use rust_decimal_macros::dec;
     use std::sync::Mutex;
@@ -270,7 +271,7 @@ mod tests {
     }
 
     fn world() -> World {
-        let paper = Arc::new(PaperBroker::default());
+        let paper = paper();
         let sandbox = Resting::new("sandbox");
         let other = Resting::new("other");
         let sandbox_session = SessionFlag::new(SessionStatus::LoggedIn);
@@ -479,7 +480,7 @@ mod tests {
         active.set_active("sandbox", &w.oms).unwrap();
         let json = serde_json::to_string(row.lock().unwrap().as_ref().unwrap()).unwrap();
         let loaded: BrokerSettings = serde_json::from_str(&json).unwrap();
-        let fresh = Oms::new(Arc::new(PaperBroker::default()), RiskLimits::default());
+        let fresh = Oms::new(paper(), RiskLimits::default());
         ActiveBroker::restore(w.registry, loaded, &fresh);
         assert_eq!(fresh.broker().id(), "sandbox");
         // An old or partial row loads with defaults.

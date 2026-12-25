@@ -1,7 +1,7 @@
 info:
   name: The chart ends at the replayed minute
   type: http
-  seq: 7
+  seq: 8
 
 http:
   method: GET
@@ -22,6 +22,8 @@ runtime:
           const last = res.body.data[res.body.data.length - 1];
           expect(last.timestamp).to.equal(bru.getVar("replayMinute"));
           expect(last.close).to.equal(bru.getVar("replayLtp"));
+          // The market order filled at this candle's first price.
+          if (!bru.getVar("replayOver")) expect(last.open).to.equal(bru.getVar("replayFill"));
         });
 
 settings:

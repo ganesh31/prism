@@ -12,7 +12,9 @@ mod paper;
 mod risk;
 
 pub use active::{ActiveBroker, ActiveError, BrokerSettings, Switch};
-pub use paper::{PAPER_ID, PaperBroker, PaperPlugin, REPLAY_ID};
+pub use paper::{
+    DayTimes, PAPER_ID, PaperBroker, PaperHours, PaperPlugin, REPLAY_ID, ReplayDay, paper_day,
+};
 pub use risk::{RiskError, RiskLimits};
 
 use prism_broker::{BrokerError, ExecutionBroker, Tradability};
@@ -277,11 +279,21 @@ impl Oms {
         tag: Option<OrderTag>,
     ) -> Result<Placed, OmsError> {
         let _in_flight = self.in_flight.read().await;
+        // Taken once, so a switch mid-call cannot split the order.
+        let (broker, replay) = self.route();
+        // A repeat places nothing new, so nothing that stops new orders
+        // stops it.
+        if let Some(tag) = &tag
+            && let Some(orderid) = broker.find_tag(tag).await?
+        {
+            return Ok(Placed::Accepted {
+                broker: broker.id(),
+                orderid,
+            });
+        }
         if self.is_halted() {
             return Err(OmsError::Halted);
         }
-        // Taken once, so a switch mid-call cannot split the order.
-        let (broker, replay) = self.route();
         if let Some(r) = &replay
             && r.instrument != req.instrument
         {
@@ -605,6 +617,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use super::paper::testing::paper;
     use super::testing::{Reads, Resting, limit_buy};
     use super::*;
     use prism_core::{Exchange, InstrumentKey};
@@ -612,7 +625,7 @@ mod tests {
     use rust_decimal_macros::dec;
 
     fn paper_oms() -> Oms {
-        Oms::new(Arc::new(PaperBroker::default()), RiskLimits::default())
+        Oms::new(paper(), RiskLimits::default())
     }
 
     fn accepted(p: Placed) -> (&'static str, BrokerOrderId) {
@@ -623,7 +636,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paper_fill_then_kill_switch() {
+    async fn paper_order_then_kill_switch() {
         let oms = paper_oms();
         let placed = oms.submit(&limit_buy(10, dec!(100)), None).await;
         let (broker, id) = accepted(placed.unwrap());
@@ -632,17 +645,32 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].broker, "paper");
         assert_eq!(rows[0].order.broker_order_id, id);
-        assert_eq!(rows[0].order.status, OrderStatus::Complete);
-        assert_eq!(
-            oms.positions().await.unwrap().rows[0].position.net_quantity,
-            10
-        );
+        assert_eq!(rows[0].order.status, OrderStatus::Open);
 
         oms.halt();
         assert!(matches!(
             oms.submit(&limit_buy(1, dec!(100)), None).await,
             Err(OmsError::Halted)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_known_tag_is_answered_before_any_check() {
+        let oms = paper_oms();
+        let tag = OrderTag::new();
+        let placed = oms.submit(&limit_buy(10, dec!(100)), Some(tag)).await;
+        let first = accepted(placed.unwrap());
+        oms.halt();
+        // No longer allowed, nor priced; it is there all the same.
+        let market = OrderRequest {
+            order_type: OrderType::Market,
+            price: None,
+            ..limit_buy(10, dec!(100))
+        };
+        let again = oms.submit(&market, Some(tag)).await;
+        assert_eq!(accepted(again.unwrap()), first);
+        let new = oms.submit(&market, Some(OrderTag::new())).await;
+        assert!(matches!(new, Err(OmsError::Halted)));
     }
 
     /// Knows INFY only, and treats NIFTY's index as data only.
@@ -659,8 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn orders_need_a_tradable_instrument() {
-        let paper = Arc::new(PaperBroker::default());
-        let oms = Oms::new(paper.clone(), RiskLimits::default()).with_tradability(Arc::new(Master));
+        let oms = paper_oms().with_tradability(Arc::new(Master));
         assert!(oms.submit(&limit_buy(1, dec!(100)), None).await.is_ok());
         for (symbol, reason) in [
             ("NIFTY", NotTradable::DataOnly),
@@ -687,7 +714,7 @@ mod tests {
     fn replay_of(instrument: InstrumentKey, price: Decimal) -> ReplayRoute {
         let prices = Arc::new(At(price));
         ReplayRoute {
-            broker: Arc::new(PaperBroker::for_replay(prices.clone())),
+            broker: Resting::new(REPLAY_ID),
             prices,
             instrument,
         }
@@ -708,12 +735,7 @@ mod tests {
         };
         let (broker, _) = accepted(oms.submit(&market, None).await.unwrap());
         assert_eq!(broker, REPLAY_ID);
-        assert_eq!(
-            oms.positions().await.unwrap().rows[0]
-                .position
-                .average_price,
-            dec!(50)
-        );
+        assert_eq!(oms.orders().await.unwrap().rows[0].order.request, market);
         assert!(matches!(
             oms.cancel("sandbox", &resting).await,
             Err(OmsError::NotActive {
@@ -866,10 +888,6 @@ mod tests {
         let b = oms.submit(&req, Some(tag)).await.unwrap();
         assert_eq!(a, b);
         assert_eq!(oms.orders().await.unwrap().rows.len(), 1);
-        assert_eq!(
-            oms.positions().await.unwrap().rows[0].position.net_quantity,
-            10
-        );
     }
 
     #[tokio::test]
@@ -1071,7 +1089,7 @@ mod tests {
         let oms = Oms::new(old.clone(), RiskLimits::default());
         let placed = oms.submit(&limit_buy(1, dec!(10)), None).await;
         let (_, id) = accepted(placed.unwrap());
-        oms.set_route(Arc::new(PaperBroker::default()));
+        oms.set_route(paper());
 
         let change = OrderModify {
             price: Some(dec!(11)),
@@ -1100,7 +1118,7 @@ mod tests {
     async fn updates_come_only_from_the_route() {
         let old = Resting::new("sandbox");
         let oms = Oms::new(old.clone(), RiskLimits::default());
-        oms.set_route(Arc::new(PaperBroker::default()));
+        oms.set_route(paper());
         let (broker, mut rx) = oms.order_updates();
         assert_eq!(broker, "paper");
         let _ = old.updates.send(OrderUpdate {

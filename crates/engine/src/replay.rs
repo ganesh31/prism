@@ -15,8 +15,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, NaiveDate, Utc};
 use prism_core::{Candle, Exchange, InstrumentKey, Tick, Timeframe};
-use prism_feed::{CandleBuilder, FeedBus, MarketHours, Playback, ReplayPrices, TICK_GAP};
-use prism_oms::{Oms, PaperBroker, ReplayRoute};
+use prism_feed::{
+    CandleBuilder, FeedBus, MarketHours, Playback, ReplayPrices, TICK_GAP, TICKS_PER_CANDLE,
+};
+use prism_oms::{Oms, PaperBroker, PaperHours, ReplayDay, ReplayRoute};
 use prism_store::{CandleStore, StoreError, StoreResult};
 use serde::Deserialize;
 use serde_json::json;
@@ -78,11 +80,13 @@ pub struct Shown {
 pub struct Replay {
     store: Arc<dyn CandleStore>,
     hours: Arc<MarketHours>,
+    paper_hours: PaperHours,
     running: Mutex<Option<Running>>,
 }
 
 struct Running {
     run: Arc<Run>,
+    paper: Arc<PaperBroker>,
     /// Wakes the clock after a change. Dropping it ends the clock.
     wake: watch::Sender<()>,
 }
@@ -187,10 +191,15 @@ async fn clock(run: Arc<Run>, mut wake: watch::Receiver<()>) {
 }
 
 impl Replay {
-    pub fn new(store: Arc<dyn CandleStore>, hours: Arc<MarketHours>) -> Self {
+    pub fn new(
+        store: Arc<dyn CandleStore>,
+        hours: Arc<MarketHours>,
+        paper_hours: PaperHours,
+    ) -> Self {
         Self {
             store,
             hours,
+            paper_hours,
             running: Mutex::default(),
         }
     }
@@ -223,18 +232,22 @@ impl Replay {
                 newest.ok_or_else(|| ReplayError::NoCandles(key.clone()))?
             }
         };
-        let minutes = match self.hours.session_on(&key, date) {
-            Some((open, close)) => {
-                let stored = self.store.candles(&key, Timeframe::Minute1, open, close);
-                stored.await?
-            }
-            None => Vec::new(),
+        let Some((open, close)) = self.hours.session_on(&key, date) else {
+            return Err(ReplayError::NoCandlesOn(key, date));
         };
+        let stored = self.store.candles(&key, Timeframe::Minute1, open, close);
+        let minutes = stored.await?;
         if minutes.is_empty() {
             return Err(ReplayError::NoCandlesOn(key, date));
         }
 
         let bus = Arc::new(FeedBus::default());
+        let day = ReplayDay {
+            open,
+            close,
+            ticks: (minutes.len() * TICKS_PER_CANDLE) as u64,
+        };
+        let paper = PaperBroker::for_replay(bus.clone(), self.paper_hours.clone(), day);
         let prices = Arc::new(ReplayPrices(bus.clone()));
         let run = Arc::new(Run {
             instrument: key.clone(),
@@ -255,13 +268,13 @@ impl Replay {
         // Held over both, so two starts at once leave one replay.
         let mut running = self.running();
         let route = ReplayRoute {
-            broker: Arc::new(PaperBroker::for_replay(prices.clone())),
+            broker: paper.clone(),
             prices,
             instrument: key.clone(),
         };
         oms.start_replay(&quiet, route);
         tokio::spawn(clock(run.clone(), woken));
-        *running = Some(Running { run, wake });
+        *running = Some(Running { run, paper, wake });
         tracing::info!(instrument = %key, %date, speed = speed.0, "replay started");
         Ok(())
     }
@@ -284,9 +297,18 @@ impl Replay {
         Ok(())
     }
 
-    /// Pauses, and plays to the next candle's close.
-    pub fn step(&self) -> Result<(), ReplayError> {
-        self.change(Run::step)
+    /// Pauses, and plays to the next candle's close. Returns once paper has
+    /// filled what the candle reached.
+    pub async fn step(&self) -> Result<(), ReplayError> {
+        let (paper, played) = {
+            let running = self.running();
+            let r = running.as_ref().ok_or(ReplayError::NotRunning)?;
+            r.run.step();
+            r.wake.send_replace(());
+            (r.paper.clone(), r.run.bus.published())
+        };
+        paper.caught_up(played).await;
+        Ok(())
     }
 
     fn status(&self) -> serde_json::Value {
@@ -387,7 +409,7 @@ pub async fn control(
         }
         Action::Play => st.replay.change(|s| s.play().playing = true),
         Action::Pause => st.replay.change(|s| s.play().playing = false),
-        Action::Step => st.replay.step(),
+        Action::Step => st.replay.step().await,
         Action::Speed { speed } => st.replay.change(|s| s.play().speed = speed),
         Action::Stop => st.replay.stop(&st.oms),
     };
@@ -445,6 +467,7 @@ impl Replay {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use prism_broker::BrokerError;
     use prism_calendar::Calendar;
     use prism_core::{OrderRequest, OrderStatus, OrderType, Product, Side, Validity};
     use prism_oms::{OmsError, PAPER_ID, REPLAY_ID, RiskError, RiskLimits};
@@ -485,8 +508,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn on(store: &Store) -> Replay {
-        let hours = MarketHours::new(Calendar::nse());
-        Replay::new(Arc::new(store.clone()), Arc::new(hours))
+        let hours = Arc::new(MarketHours::new(Calendar::nse()));
+        let paper_hours = PaperHours::new(hours.clone(), |_| None);
+        Replay::new(Arc::new(store.clone()), hours, paper_hours)
+    }
+
+    /// Paper on Thursday 24 December 2026 at 11:00 IST, with no feed.
+    pub(crate) fn paper() -> Arc<PaperBroker> {
+        let hours = Arc::new(MarketHours::new(Calendar::nse()));
+        let now = day(24).and_hms_opt(5, 30, 0).unwrap().and_utc();
+        PaperBroker::detached(PaperHours::new(hours, |_| None), now)
     }
 
     /// Tue 22 and Wed 23 Dec 2026, and Fri 25 Dec, a holiday.
@@ -502,7 +533,7 @@ pub(crate) mod tests {
     }
 
     fn oms() -> Oms {
-        Oms::new(Arc::new(PaperBroker::default()), RiskLimits::default())
+        Oms::new(paper(), RiskLimits::default())
     }
 
     fn order(symbol: &str, order_type: OrderType) -> OrderRequest {
@@ -548,9 +579,9 @@ pub(crate) mod tests {
             (json!("104"), json!("paused"))
         );
         // The rest of the first candle, then all of the second.
-        r.change(Run::step).unwrap();
+        r.step().await.unwrap();
         assert_eq!(price(&r), "103");
-        r.change(Run::step).unwrap();
+        r.step().await.unwrap();
         assert_eq!(price(&r), "113");
         assert_eq!(r.status()["candles_played"], 2);
 
@@ -569,19 +600,22 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let today = oms.orders().await.unwrap().rows;
-        r.start(&oms, infy(), Some(day(22)), Speed(1))
+        r.start(&oms, infy(), Some(day(23)), Speed(1))
             .await
             .unwrap();
-        r.change(Run::step).unwrap();
-        // Flat, and filled at the price played.
+        r.step().await.unwrap();
+        // Flat, and filled at the next price played.
         assert_eq!(oms.orders().await.unwrap().rows, []);
         oms.submit(&order("INFY", OrderType::Market), None)
             .await
             .unwrap();
+        let waiting = oms.orders().await.unwrap().rows;
+        assert_eq!(waiting[0].order.status, OrderStatus::Open);
+        r.step().await.unwrap();
         let rows = oms.orders().await.unwrap().rows;
         assert_eq!((rows.len(), rows[0].broker), (1, REPLAY_ID));
         assert_eq!(rows[0].order.status, OrderStatus::Complete);
-        assert_eq!(rows[0].order.average_price, Some(dec!(103)));
+        assert_eq!(rows[0].order.average_price, Some(dec!(110)));
         // Only what is played, and never the usual broker.
         let other = oms.submit(&order("TCS", OrderType::Limit), None).await;
         assert!(matches!(other, Err(OmsError::NotReplayed(k)) if k == infy()));
@@ -600,6 +634,95 @@ pub(crate) mod tests {
         let after = oms.submit(&order("INFY", OrderType::Market), None).await;
         assert!(matches!(after, Err(OmsError::Risk(RiskError::NoPrice))));
         assert!(matches!(r.stop(&oms), Err(ReplayError::NotRunning)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_limit_fills_on_the_right_candle() {
+        let (r, oms) = (stored().await, oms());
+        let day = Some(day(23));
+        r.start(&oms, infy(), day, Speed(1)).await.unwrap();
+        r.step().await.unwrap();
+        let sell = OrderRequest {
+            side: Side::Sell,
+            price: Some(dec!(122)),
+            ..order("INFY", OrderType::Limit)
+        };
+        oms.submit(&sell, None).await.unwrap();
+        // The second candle's high is 114, the third's 124.
+        r.step().await.unwrap();
+        let rows = oms.orders().await.unwrap().rows;
+        assert_eq!(rows[0].order.status, OrderStatus::Open);
+        r.step().await.unwrap();
+        let rows = oms.orders().await.unwrap().rows;
+        assert_eq!(rows[0].order.status, OrderStatus::Complete);
+        assert_eq!(rows[0].order.average_price, Some(dec!(122)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_replay_is_a_closed_market() {
+        let (r, oms) = (stored().await, oms());
+        let day = Some(day(22));
+        r.start(&oms, infy(), day, Speed(1)).await.unwrap();
+        r.step().await.unwrap();
+        let low = OrderRequest {
+            product: Product::Cnc,
+            price: Some(dec!(50)),
+            ..order("INFY", OrderType::Limit)
+        };
+        oms.submit(&low, None).await.unwrap();
+        r.step().await.unwrap();
+        assert_eq!(r.status()["state"], "finished");
+        let ended = &oms.orders().await.unwrap().rows[0].order;
+        assert_eq!(ended.status, OrderStatus::Cancelled);
+        assert_eq!(ended.reason.as_deref(), Some("session closed"));
+        let late = oms.submit(&low, None).await;
+        let Err(OmsError::Broker(BrokerError::MarketClosed(key))) = late else {
+            panic!("{late:?}");
+        };
+        assert_eq!(key, infy());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_day_squares_off_too() {
+        let store = Store::open_in_memory().unwrap();
+        let whole = minutes(day(23), 375);
+        store
+            .upsert_candles(&infy(), Timeframe::Minute1, &whole)
+            .await
+            .unwrap();
+        let (r, oms) = (on(&store), oms());
+        r.start(&oms, infy(), None, Speed(1)).await.unwrap();
+        r.step().await.unwrap();
+        let buy = order("INFY", OrderType::Market);
+        oms.submit(&buy, None).await.unwrap();
+        for _ in 1..375 {
+            r.step().await.unwrap();
+        }
+        assert_eq!(r.status()["state"], "finished");
+        let held = oms.positions().await.unwrap().rows;
+        assert_eq!(held[0].position.net_quantity, 0);
+        let rows = oms.orders().await.unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        let own = &rows[1].order;
+        assert_eq!(own.request.strategy.as_deref(), Some("AUTO_SQUARE_OFF"));
+        // 15:15 is the 361st candle: it opens at 3700, then dips to 3699.
+        assert_eq!(own.average_price, Some(dec!(3699)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_replay_is_freed() {
+        let (r, oms) = (stored().await, oms());
+        r.start(&oms, infy(), None, Speed(1)).await.unwrap();
+        r.step().await.unwrap();
+        let (paper, bus) = {
+            let running = r.running();
+            let running = running.as_ref().unwrap();
+            let bus = Arc::downgrade(&running.run.bus);
+            (Arc::downgrade(&running.paper), bus)
+        };
+        r.stop(&oms).unwrap();
+        sleep(Duration::from_millis(1)).await;
+        assert!(paper.upgrade().is_none() && bus.upgrade().is_none());
     }
 
     #[tokio::test]

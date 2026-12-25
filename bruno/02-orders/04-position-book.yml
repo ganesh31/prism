@@ -13,16 +13,6 @@ http:
     placement: header
 
 runtime:
-  scripts:
-    - type: tests
-      code: |-
-        test("INFY MIS has a long position", () => {
-          const p = res.body.data.find(
-            (r) => JSON.stringify(r.instrument).includes("INFY") && r.product === "MIS"
-          );
-          expect(p, "INFY MIS position").to.exist;
-          expect(p.net_quantity).to.be.above(0);
-        });
   assertions:
     - expression: res.status
       operator: eq

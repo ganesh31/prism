@@ -23,9 +23,14 @@ This project adapts broker field mappings and API conventions from:
   broker/dhan/database/master_contract_db.py, and the 08:00 IST refresh
   cutoff from utils/auth_utils.py), and calendar/nse.toml with
   crates/calendar (prism-calendar: the 2026 holidays, the Muhurat session
-  and the F&O close dates from database/market_calendar_db.py).
-  Reference commits: 166c16a (order, segment and product mappings) and
-  701f303 (modify-order payload, from
+  and the F&O close dates from database/market_calendar_db.py), and
+  crates/oms/src/paper (prism-oms: what the paper broker refuses, the MIS
+  square-off, the expiry settlement and catching up after time off, from
+  sandbox/order_manager.py, sandbox/squareoff_manager.py,
+  sandbox/position_manager.py, sandbox/catch_up_processor.py and
+  services/contract_session.py).
+  Reference commits: 166c16a (order, segment and product mappings),
+  cc07ae8 (the paper broker) and 701f303 (modify-order payload, from
   broker/dhan_sandbox/mapping/transform_data.py; the Nuvama login,
   live feed and history; the
   symbol master; the market calendar).
