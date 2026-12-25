@@ -27,7 +27,9 @@ runtime:
             return;
           }
           expect(res.status).to.equal(200);
-          expect(res.body.data.state).to.equal("playing");
+          const { state, candles, candles_played } = res.body.data;
+          // After its last candle a replay stays finished.
+          expect(state).to.equal(candles_played === candles ? "finished" : "playing");
         });
 
 settings:

@@ -24,7 +24,7 @@ use prism_feed::{LastPrice, NoPrices};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{RwLock as AsyncRwLock, RwLockWriteGuard, broadcast};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OmsError {
@@ -105,9 +105,16 @@ struct Route {
     replay: Option<ReplayRoute>,
 }
 
+/// Held while no place, modify or cancel is on its way to a broker; new ones
+/// wait until it is dropped. See [`Oms::quiesce`].
+pub struct Quiet<'a>(#[allow(dead_code)] RwLockWriteGuard<'a, ()>);
+
 pub struct Oms {
     /// Where orders go and are read from.
     route: RwLock<Route>,
+    /// Read by each place, modify and cancel from picking its broker to the
+    /// broker's answer, retries included, so a replay cannot start midway.
+    in_flight: AsyncRwLock<()>,
     limits: RiskLimits,
     /// Values MARKET and SL-M orders for the order-value limit.
     prices: Arc<dyn LastPrice>,
@@ -125,6 +132,7 @@ impl Oms {
                 usual: route,
                 replay: None,
             }),
+            in_flight: AsyncRwLock::default(),
             limits,
             prices: Arc::new(NoPrices),
             halted: AtomicBool::new(false),
@@ -192,11 +200,30 @@ impl Oms {
         route.usual.clone()
     }
 
+    /// Waits for every place, modify and cancel under way to finish, and
+    /// holds back new ones meanwhile and while the result is kept. `None` if
+    /// a broker takes longer than a read may: new requests, cancels
+    /// included, must not wait on one that never answers.
+    pub async fn quiesce(&self) -> Option<Quiet<'_>> {
+        let quiet = tokio::time::timeout(self.read_deadline, self.in_flight.write());
+        quiet.await.ok().map(Quiet)
+    }
+
     /// Sends every order to a replay's paper broker, and reads the books
-    /// from it, until [`Self::set_replay`] is called with `None`. The usual
-    /// broker cannot be reached meanwhile; a switch made now shows once the
-    /// replay ends.
-    pub fn set_replay(&self, replay: Option<ReplayRoute>) {
+    /// from it, until [`Self::end_replay`]. The usual broker cannot be
+    /// reached meanwhile, not even by a request that picked it before: that
+    /// is what `_quiet` is for. A switch made now shows once the replay ends.
+    pub fn start_replay(&self, _quiet: &Quiet<'_>, replay: ReplayRoute) {
+        self.set_replay(Some(replay));
+    }
+
+    /// Sends orders to the usual broker again. An order still on its way to
+    /// the replay's paper broker ends up in its discarded book.
+    pub fn end_replay(&self) {
+        self.set_replay(None);
+    }
+
+    fn set_replay(&self, replay: Option<ReplayRoute>) {
         let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
         route.replay = replay;
     }
@@ -241,6 +268,7 @@ impl Oms {
         req: &OrderRequest,
         tag: Option<OrderTag>,
     ) -> Result<Placed, OmsError> {
+        let _in_flight = self.in_flight.read().await;
         if self.is_halted() {
             return Err(OmsError::Halted);
         }
@@ -294,6 +322,7 @@ impl Oms {
         orderid: &BrokerOrderId,
         change: &OrderModify,
     ) -> Result<BrokerOrder, OmsError> {
+        let _in_flight = self.in_flight.read().await;
         if self.is_halted() {
             return Err(OmsError::Halted);
         }
@@ -310,6 +339,7 @@ impl Oms {
     /// Allowed while the kill switch is on. If the order book cannot be
     /// read, the cancel is sent anyway, so you can always reduce risk.
     pub async fn cancel(&self, broker: &str, orderid: &BrokerOrderId) -> Result<(), OmsError> {
+        let _in_flight = self.in_flight.read().await;
         let (route, _) = self.route_for(broker)?;
         match self.open_order(route.as_ref(), orderid).await {
             Ok(_) => {}
@@ -439,6 +469,8 @@ pub(crate) mod testing {
         pub cancelled: Mutex<Vec<BrokerOrderId>>,
         /// The next place fails with this error.
         pub fail_next: Mutex<Option<BrokerError>>,
+        /// How long a place, modify or cancel takes.
+        pub slow: Mutex<Duration>,
         /// How order-book and positions reads behave.
         pub reads: Mutex<Reads>,
         pub updates: broadcast::Sender<OrderUpdate>,
@@ -452,6 +484,7 @@ pub(crate) mod testing {
                 modified: Mutex::default(),
                 cancelled: Mutex::default(),
                 fail_next: Mutex::default(),
+                slow: Mutex::default(),
                 reads: Mutex::new(Reads::Answer),
                 updates: broadcast::channel(16).0,
             })
@@ -475,6 +508,13 @@ pub(crate) mod testing {
         /// An order placed outside Prism, as the broker's own app would.
         pub fn add_outside_order(&self, req: OrderRequest) -> BrokerOrderId {
             self.push(None, req)
+        }
+
+        async fn work(&self) {
+            let slow = *self.slow.lock().unwrap();
+            if !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
         }
 
         async fn read(&self) -> BrokerResult<()> {
@@ -505,6 +545,7 @@ pub(crate) mod testing {
             tag: &OrderTag,
             req: &OrderRequest,
         ) -> BrokerResult<BrokerOrderId> {
+            self.work().await;
             if let Some(e) = self.fail_next.lock().unwrap().take() {
                 return Err(e);
             }
@@ -522,6 +563,7 @@ pub(crate) mod testing {
             id: &BrokerOrderId,
             updated: &OrderRequest,
         ) -> BrokerResult<()> {
+            self.work().await;
             for o in self.orders.lock().unwrap().iter_mut() {
                 if &o.broker_order_id == id {
                     o.request = updated.clone();
@@ -531,6 +573,7 @@ pub(crate) mod testing {
             Ok(())
         }
         async fn cancel_order(&self, id: &BrokerOrderId) -> BrokerResult<()> {
+            self.work().await;
             self.set_status(id, OrderStatus::Cancelled);
             self.cancelled.lock().unwrap().push(id.clone());
             Ok(())
@@ -688,6 +731,58 @@ mod tests {
             oms.submit(&market, None).await,
             Err(OmsError::Risk(RiskError::NoPrice))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_waits_for_requests_already_at_the_broker() {
+        let sandbox = Resting::new("sandbox");
+        let oms = Oms::new(sandbox.clone(), RiskLimits::default());
+        let req = limit_buy(1, dec!(10));
+        let (_, id) = accepted(oms.submit(&req, None).await.unwrap());
+        let start = async || {
+            let quiet = oms.quiesce().await.unwrap();
+            oms.start_replay(&quiet, replay_of(req.instrument.clone(), dec!(50)));
+        };
+        let change = OrderModify {
+            price: Some(dec!(11)),
+            ..OrderModify::default()
+        };
+        // Each has picked the sandbox and waits for an answer from it.
+        *sandbox.slow.lock().unwrap() = Duration::from_secs(1);
+        let begun = tokio::time::Instant::now();
+        let (placed, ()) = tokio::join!(oms.submit(&req, None), start());
+        assert_eq!(accepted(placed.unwrap()).0, "sandbox");
+        assert_eq!(begun.elapsed(), Duration::from_secs(1));
+        assert_eq!(oms.broker().id(), REPLAY_ID);
+
+        oms.end_replay();
+        let (modified, ()) = tokio::join!(oms.modify("sandbox", &id, &change), start());
+        modified.unwrap();
+        assert_eq!(oms.broker().id(), REPLAY_ID);
+
+        oms.end_replay();
+        let (cancelled, ()) = tokio::join!(oms.cancel("sandbox", &id), start());
+        cancelled.unwrap();
+        assert_eq!(oms.broker().id(), REPLAY_ID);
+
+        // One that comes while the replay waits to start goes to the replay.
+        oms.end_replay();
+        let (_, (), late) = tokio::join!(oms.submit(&req, None), start(), oms.submit(&req, None),);
+        assert_eq!(accepted(late.unwrap()).0, REPLAY_ID);
+
+        // A broker that never answers holds up neither the start nor, after
+        // it gives up, anything else.
+        oms.end_replay();
+        *sandbox.slow.lock().unwrap() = Duration::from_secs(3600);
+        let mut stuck = std::pin::pin!(oms.submit(&req, None));
+        tokio::select! {
+            biased;
+            _ = &mut stuck => panic!("answered"),
+            quiet = oms.quiesce() => assert!(quiet.is_none()),
+        }
+        assert_eq!(oms.broker().id(), "sandbox");
+        *sandbox.slow.lock().unwrap() = Duration::ZERO;
+        accepted(oms.submit(&req, None).await.unwrap());
     }
 
     #[tokio::test]

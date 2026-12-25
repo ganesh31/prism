@@ -26,11 +26,15 @@ http:
 
 runtime:
   scripts:
+    - type: before-request
+      code: |-
+        // Without a replay this order would go to the usual broker.
+        if (!bru.getVar("canReplay")) bru.runner.skipRequest();
     - type: tests
       code: |-
         test("only the replayed symbol can be traded", () => {
           expect(res.status).to.equal(422);
-          if (bru.getVar("canReplay")) expect(res.body.code).to.equal("not_tradable");
+          expect(res.body.code).to.equal("not_tradable");
         });
 
 settings:

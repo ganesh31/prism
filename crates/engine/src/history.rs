@@ -464,7 +464,7 @@ impl Inner {
         progress: &watch::Sender<Progress>,
     ) -> Result<(), FillError> {
         let (key, tf) = id;
-        let start = window_start(*tf, now);
+        let start = window_start(*tf, ist_date(now));
         let end = fetch_end(*tf, now);
         let Known {
             checked, exhausted, ..
@@ -668,11 +668,11 @@ fn day_start(tf: Timeframe, date: NaiveDate) -> DateTime<Utc> {
 }
 
 /// How far back an open fills in.
-fn window_start(tf: Timeframe, now: DateTime<Utc>) -> DateTime<Utc> {
-    let today = ist_date(now);
+/// Where a chart ending on `last` starts if no start is asked for.
+fn window_start(tf: Timeframe, last: NaiveDate) -> DateTime<Utc> {
     let date = match tf {
-        Timeframe::Minute1 => today - Days::new(MINUTE_DAYS),
-        Timeframe::Day1 => today - Months::new(12 * DAILY_YEARS),
+        Timeframe::Minute1 => last - Days::new(MINUTE_DAYS),
+        Timeframe::Day1 => last - Months::new(12 * DAILY_YEARS),
     };
     day_start(tf, date)
 }
@@ -789,9 +789,12 @@ pub async fn get_history(
     {
         return invalid(format!("an interval is at most one session, {full}m"));
     }
+    let shown = st.replay.shown(&key);
+    // A replayed chart's last day is the one played, however long ago.
+    let last = shown.as_ref().map_or(ist_date(now), |s| s.date);
     let from = q
         .start_date
-        .map_or_else(|| window_start(tf, now), |d| day_start(tf, d));
+        .map_or_else(|| window_start(tf, last), |d| day_start(tf, d));
     let Some(after) = q.end_date.unwrap_or(ist_date(now)).succ_opt() else {
         return invalid("end_date is out of range".into());
     };
@@ -820,7 +823,7 @@ pub async fn get_history(
         )
     };
     // A replayed chart must not show what is still to come.
-    if let Some(shown) = st.replay.shown(&key) {
+    if let Some(shown) = shown {
         let candles = st.history.replayed(&key, q.interval, (from, to), shown);
         let opened = Opened {
             unavailable: false,
@@ -1507,9 +1510,9 @@ pub(crate) mod tests {
     fn a_first_open_covers_60_days_or_5_years() {
         // 01:00 IST on the 24th is still the 23rd in UTC.
         let now = utc("2026-12-23T19:30:00Z");
-        assert_eq!(window_start(M1, now), utc("2026-10-24T18:30:00Z"));
+        assert_eq!(window_start(M1, ist_date(now)), utc("2026-10-24T18:30:00Z"));
         assert_eq!(
-            window_start(Timeframe::Day1, now),
+            window_start(Timeframe::Day1, ist_date(now)),
             utc("2021-12-24T00:00:00Z")
         );
         assert_eq!(fetch_end(Timeframe::Day1, now), utc("2026-12-25T00:00:00Z"));
@@ -1527,6 +1530,38 @@ pub(crate) mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_replay_older_than_the_default_range_is_still_shown() {
+        // Tuesday 4 Mar 2025, long before the 60 days up to now.
+        let open = utc("2025-03-04T03:45:00Z");
+        let bars = [
+            bar(open, dec!(100)),
+            bar(open + Duration::minutes(1), dec!(101)),
+        ];
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_candles(&infy(), M1, &bars).await.unwrap();
+        let mut st = crate::tests::state("k");
+        st.history = service(Fake::new(vec![], 1), &store);
+        st.replay = crate::replay::tests::on(&store);
+        let speed = crate::replay::Speed::default();
+        st.replay.start(&st.oms, infy(), None, speed).await.unwrap();
+        st.replay.step().unwrap();
+        let st = Arc::new(st);
+
+        let times = async |query: &str| {
+            let query = format!("symbol=INFY&exchange=NSE&interval=1m{query}");
+            let (status, body) = get(st.clone(), "k", &query).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let rows = body["data"].as_array().unwrap().clone();
+            rows.iter()
+                .map(|r| r["timestamp"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times("").await, [open.timestamp()]);
+        // Dates that are asked for still hold.
+        assert_eq!(times("&start_date=2025-03-05").await, Vec::<i64>::new());
     }
 
     #[tokio::test]

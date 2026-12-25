@@ -62,6 +62,8 @@ pub enum ReplayError {
     NoCandles(InstrumentKey),
     #[error("no stored 1m candles for {0} on {1}")]
     NoCandlesOn(InstrumentKey, NaiveDate),
+    #[error("an order is still waiting for its broker's answer: try again shortly")]
+    OrderPending,
     #[error("stored candles could not be read")]
     Store(#[from] StoreError),
 }
@@ -248,13 +250,16 @@ impl Replay {
             }),
         });
         let (wake, woken) = watch::channel(());
+        // An order already on its way to the usual broker gets its answer first.
+        let quiet = oms.quiesce().await.ok_or(ReplayError::OrderPending)?;
         // Held over both, so two starts at once leave one replay.
         let mut running = self.running();
-        oms.set_replay(Some(ReplayRoute {
+        let route = ReplayRoute {
             broker: Arc::new(PaperBroker::for_replay(prices.clone())),
             prices,
             instrument: key.clone(),
-        }));
+        };
+        oms.start_replay(&quiet, route);
         tokio::spawn(clock(run.clone(), woken));
         *running = Some(Running { run, wake });
         tracing::info!(instrument = %key, %date, speed = speed.0, "replay started");
@@ -266,7 +271,7 @@ impl Replay {
     pub fn stop(&self, oms: &Oms) -> Result<(), ReplayError> {
         let mut running = self.running();
         let ended = running.take().ok_or(ReplayError::NotRunning)?;
-        oms.set_replay(None);
+        oms.end_replay();
         tracing::info!(instrument = %ended.run.instrument, "replay stopped");
         Ok(())
     }
@@ -277,6 +282,11 @@ impl Replay {
         change(&r.run);
         r.wake.send_replace(());
         Ok(())
+    }
+
+    /// Pauses, and plays to the next candle's close.
+    pub fn step(&self) -> Result<(), ReplayError> {
+        self.change(Run::step)
     }
 
     fn status(&self) -> serde_json::Value {
@@ -333,6 +343,7 @@ fn refused(e: &ReplayError) -> Answer {
         ReplayError::NoCandles(_) | ReplayError::NoCandlesOn(..) => {
             (StatusCode::NOT_FOUND, "no_candles")
         }
+        ReplayError::OrderPending => (StatusCode::BAD_GATEWAY, "broker_unavailable"),
         ReplayError::Store(cause) => {
             tracing::error!(error = %cause, "stored candles could not be read");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
@@ -376,7 +387,7 @@ pub async fn control(
         }
         Action::Play => st.replay.change(|s| s.play().playing = true),
         Action::Pause => st.replay.change(|s| s.play().playing = false),
-        Action::Step => st.replay.change(Run::step),
+        Action::Step => st.replay.step(),
         Action::Speed { speed } => st.replay.change(|s| s.play().speed = speed),
         Action::Stop => st.replay.stop(&st.oms),
     };
@@ -473,7 +484,7 @@ pub(crate) mod tests {
         on(&Store::open_in_memory().unwrap())
     }
 
-    fn on(store: &Store) -> Replay {
+    pub(crate) fn on(store: &Store) -> Replay {
         let hours = MarketHours::new(Calendar::nse());
         Replay::new(Arc::new(store.clone()), Arc::new(hours))
     }
@@ -643,6 +654,10 @@ pub(crate) mod tests {
         assert_eq!(
             code(ReplayError::NoCandles(infy())),
             (404, "no_candles".into())
+        );
+        assert_eq!(
+            code(ReplayError::OrderPending),
+            (502, "broker_unavailable".into())
         );
     }
 }
