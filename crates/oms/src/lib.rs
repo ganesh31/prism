@@ -8,10 +8,12 @@
 //! refused, so one broker's session never reaches another's orders.
 
 mod active;
+mod loss;
 mod paper;
 mod risk;
 
 pub use active::{ActiveBroker, ActiveError, BrokerSettings, Switch};
+pub use loss::day_pnl;
 pub use paper::{
     DayTimes, PAPER_ID, PaperBroker, PaperHours, PaperPlugin, REPLAY_ID, ReplayDay, paper_day,
 };
@@ -23,6 +25,7 @@ use prism_core::{
     OrderStatus, OrderTag, OrderType, OrderUpdate, Position,
 };
 use prism_feed::{LastPrice, NoPrices};
+use rust_decimal::Decimal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -417,6 +420,20 @@ impl Oms {
     pub fn order_updates(&self) -> (&'static str, broadcast::Receiver<OrderUpdate>) {
         let route = self.broker();
         (route.id(), route.order_updates())
+    }
+
+    /// Turns the kill switch on if `pnl`, the day's at `broker`, is a loss
+    /// of the daily limit or more; true if it was off until now. Turned off
+    /// by hand while the loss is still that large, it turns on again at the
+    /// next check.
+    pub fn check_loss(&self, broker: &'static str, pnl: Decimal) -> bool {
+        let limit = self.limits.max_daily_loss;
+        let reached = pnl < Decimal::ZERO && -pnl >= limit;
+        if !reached || self.halted.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        tracing::warn!(broker, %pnl, %limit, "daily loss limit reached: kill switch on");
+        true
     }
 
     pub fn halt(&self) {
