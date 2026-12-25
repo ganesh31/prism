@@ -18,6 +18,8 @@ http:
 
 runtime:
   scripts:
+    - type: before-request
+      code: bru.setVar("replayStarted", false);
     - type: tests
       code: |-
         test("the replay is over", () => {

@@ -18,6 +18,12 @@ http:
 
 runtime:
   scripts:
+    - type: before-request
+      code: bru.setVar("replayStarted", false);
+    - type: after-response
+      code: |-
+        // The orders that follow are sent only if this started a replay.
+        bru.setVar("replayStarted", res.status === 200);
     - type: tests
       code: |-
         test("the newest stored session plays from its open", () => {
