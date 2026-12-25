@@ -28,9 +28,11 @@ This project adapts broker field mappings and API conventions from:
   square-off, the expiry settlement and catching up after time off, from
   sandbox/order_manager.py, sandbox/squareoff_manager.py,
   sandbox/position_manager.py, sandbox/catch_up_processor.py and
-  services/contract_session.py).
+  services/contract_session.py), and the risk limits in crates/oms
+  (prism-oms: whole lots from sandbox/order_manager.py, the daily loss from
+  services/strategy_module/engine.py).
   Reference commits: 166c16a (order, segment and product mappings),
-  cc07ae8 (the paper broker) and 701f303 (modify-order payload, from
+  cc07ae8 (the paper broker and the risk limits) and 701f303 (modify-order payload, from
   broker/dhan_sandbox/mapping/transform_data.py; the Nuvama login,
   live feed and history; the
   symbol master; the market calendar).
