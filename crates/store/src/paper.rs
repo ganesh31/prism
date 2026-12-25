@@ -160,7 +160,7 @@ impl PaperStore for Store {
         self.run(move |c| {
             let tx = c.transaction()?;
             {
-                // What was ordered can change (a modify); who, what and when cannot.
+                // An order keeps its tag, instrument, side, type and product.
                 let mut save = tx.prepare_cached(
                     "INSERT INTO paper_orders (id, tag, exchange, symbol, side, quantity,
                         order_type, product, price, trigger_price, strategy, status, triggered,
@@ -173,7 +173,7 @@ impl PaperStore for Store {
                         triggered = excluded.triggered,
                         filled_quantity = excluded.filled_quantity,
                         average_price = excluded.average_price, reason = excluded.reason,
-                        changed = excluded.changed",
+                        placed = excluded.placed, changed = excluded.changed",
                 )?;
                 for o in &orders {
                     let r = &o.order.request;
@@ -306,7 +306,7 @@ mod tests {
         o.order.filled_quantity = 75;
         o.order.average_price = Some(dec!(101.05));
         o.order.reason = Some("why".into());
-        o.changed = at(24, 6);
+        (o.placed, o.changed) = (at(24, 7), at(24, 6));
         store.save_paper(vec![o.clone()], vec![]).await.unwrap();
         let saved = store.load_paper(at(24, 3)).await.unwrap();
         assert_eq!(saved, (vec![o], vec![short()]));

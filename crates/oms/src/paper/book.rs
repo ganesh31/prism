@@ -2,9 +2,11 @@
 //! what happens to them. It does no I/O and reads no clock: ticks and times
 //! are handed to it.
 //!
-//! What it refuses is ported from OpenAlgo's sandbox (AGPL-3.0,
+//! What it refuses and what closes by itself (square-off, expiry, and both
+//! after time spent off) are ported from OpenAlgo's sandbox (AGPL-3.0,
 //! <https://github.com/marketcalls/openalgo>, commit cc07ae8):
-//! `sandbox/order_manager.py`. When an order fills is Prism's own, and
+//! `sandbox/order_manager.py`, `squareoff_manager.py`, `position_manager.py`
+//! and `catch_up_processor.py`. When an order fills is Prism's own, and
 //! stricter (docs/SPEC.md, Paper broker).
 
 use super::hours::{DayTimes, PaperHours, paper_day};
@@ -14,10 +16,15 @@ use prism_core::{
     BrokerOrder, BrokerOrderId, InstrumentKey, OrderRequest, OrderStatus, OrderTag, OrderType,
     Position, Product, Side, Tick, Validity, ist_date,
 };
-use prism_feed::FRESH_FOR;
+use prism_feed::{FRESH_FOR, GRACE};
 use prism_store::{PaperOrder, PaperPosition};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
+
+/// The strategy on the order that closes an MIS position.
+pub(super) const SQUARE_OFF: &str = "AUTO_SQUARE_OFF";
+/// The strategy on the order that closes a position in an expired contract.
+pub(super) const SETTLEMENT: &str = "EXPIRY_SETTLEMENT";
 
 /// A position is one instrument held under one product.
 pub(super) type PositionKey = (InstrumentKey, Product);
@@ -38,6 +45,17 @@ impl Entry {
     fn req(&self) -> &OrderRequest {
         &self.row.order.request
     }
+
+    /// Made by Prism to close a position; every other order has a tag.
+    fn is_own(&self) -> bool {
+        self.row.order.tag.is_none()
+    }
+
+    fn cancel(&mut self, why: Option<&str>, at: DateTime<Utc>) {
+        self.row.order.status = OrderStatus::Cancelled;
+        self.row.order.reason = why.map(Into::into);
+        self.row.changed = at;
+    }
 }
 
 /// What a call changed. The caller saves these rows and announces the
@@ -54,6 +72,10 @@ pub(super) struct Book {
     /// In the order they were placed, which is the order they fill in.
     orders: Vec<Entry>,
     positions: HashMap<PositionKey, PaperPosition>,
+}
+
+pub(super) fn new_order_id() -> BrokerOrderId {
+    BrokerOrderId(format!("paper-{}", uuid::Uuid::new_v4().simple()))
 }
 
 fn rejected<T>(why: impl Into<String>) -> BrokerResult<T> {
@@ -100,12 +122,27 @@ impl Book {
         after: u64,
     ) -> BrokerResult<Changed> {
         self.check(req, None, now)?;
+        self.add(id.clone(), tag, req.clone(), now, after);
+        Ok(Changed {
+            orders: vec![id],
+            positions: vec![],
+        })
+    }
+
+    fn add(
+        &mut self,
+        id: BrokerOrderId,
+        tag: Option<OrderTag>,
+        request: OrderRequest,
+        now: DateTime<Utc>,
+        after: u64,
+    ) {
         self.orders.push(Entry {
             row: PaperOrder {
                 order: BrokerOrder {
-                    broker_order_id: id.clone(),
+                    broker_order_id: id,
                     tag,
-                    request: req.clone(),
+                    request,
                     status: OrderStatus::Open,
                     filled_quantity: 0,
                     average_price: None,
@@ -117,10 +154,6 @@ impl Book {
             },
             after,
         });
-        Ok(Changed {
-            orders: vec![id],
-            positions: vec![],
-        })
     }
 
     /// Changes an open order's price, trigger price or quantity.
@@ -131,7 +164,7 @@ impl Book {
         now: DateTime<Utc>,
         after: u64,
     ) -> BrokerResult<Changed> {
-        let at = self.open_order(id)?;
+        let at = self.changeable(id)?;
         let row = &self.orders[at].row;
         let current = &row.order.request;
         let (priced, stops) = match current.order_type {
@@ -169,10 +202,8 @@ impl Book {
     }
 
     pub fn cancel(&mut self, id: &BrokerOrderId, now: DateTime<Utc>) -> BrokerResult<Changed> {
-        let at = self.open_order(id)?;
-        let row = &mut self.orders[at].row;
-        row.order.status = OrderStatus::Cancelled;
-        row.changed = now;
+        let at = self.changeable(id)?;
+        self.orders[at].cancel(None, now);
         Ok(Changed {
             orders: vec![id.clone()],
             positions: vec![],
@@ -232,6 +263,133 @@ impl Book {
         changed
     }
 
+    /// Does everything due by `now`: MIS square-off, the close of each
+    /// session, and expiry. Doing it again changes nothing. `after` is the
+    /// last tick that no longer counts for a closing order.
+    pub fn advance(&mut self, now: DateTime<Utc>, after: u64) -> Changed {
+        let mut changed = Changed::default();
+        self.square_off(now, after, &mut changed);
+        self.close_sessions(now, &mut changed);
+        self.settle_expired(now, &mut changed);
+        // Earlier days' orders stay in the store. The caller still has to
+        // save the ones that ended just now.
+        let today = paper_day(now);
+        self.orders.retain(|e| {
+            e.is_open()
+                || paper_day(e.row.placed) >= today
+                || changed.orders.contains(&e.row.order.broker_order_id)
+        });
+        changed
+    }
+
+    fn square_off(&mut self, now: DateTime<Utc>, after: u64, changed: &mut Changed) {
+        for e in &mut self.orders {
+            if !e.is_open() || e.is_own() || e.req().product != Product::Mis {
+                continue;
+            }
+            let times = self.hours.day(&e.req().instrument, ist_date(e.row.placed));
+            if let Some(t) = times.filter(|t| t.square_off <= now) {
+                e.cancel(Some("MIS square-off"), t.square_off);
+                changed.orders.push(e.row.order.broker_order_id.clone());
+            }
+        }
+        let due: Vec<_> = self
+            .positions
+            .values()
+            .filter(|p| p.position.product == Product::Mis && p.position.net_quantity != 0)
+            .filter(|p| {
+                let times = self.hours.day(&p.position.instrument, p.traded);
+                times.is_some_and(|t| t.square_off <= now)
+            })
+            .filter(|p| !self.is_closing(&p.position))
+            .map(|p| closing(&p.position, SQUARE_OFF))
+            .collect();
+        for request in due {
+            let id = new_order_id();
+            self.add(id.clone(), None, request, now, after);
+            changed.orders.push(id);
+        }
+    }
+
+    /// Whether an order of Prism's own is waiting to close `position`.
+    fn is_closing(&self, position: &Position) -> bool {
+        self.orders.iter().any(|e| {
+            e.is_open()
+                && e.is_own()
+                && e.req().instrument == position.instrument
+                && e.req().product == position.product
+        })
+    }
+
+    /// Ends what is still open once its session is over: a closing order
+    /// fills at the last price seen, any other is cancelled.
+    fn close_sessions(&mut self, now: DateTime<Utc>, changed: &mut Changed) {
+        for at in 0..self.orders.len() {
+            let entry = &self.orders[at];
+            if !entry.is_open() {
+                continue;
+            }
+            let req = entry.req();
+            let held = self.positions.get(&(req.instrument.clone(), req.product));
+            let held = held.filter(|_| entry.is_own());
+            // A closing order made late belongs to its position's day.
+            let date = held.map_or(ist_date(entry.row.placed), |p| p.traded);
+            let close = match self.hours.day(&req.instrument, date) {
+                Some(t) if now < t.close + GRACE => continue,
+                Some(t) => t.close,
+                None => entry.row.placed,
+            };
+            if let Some(p) = held {
+                let price = p.last_price.unwrap_or(p.position.average_price);
+                self.fill_late(at, price, close, now, changed);
+            } else {
+                let entry = &mut self.orders[at];
+                entry.cancel(Some("session closed"), close);
+                changed.orders.push(entry.row.order.broker_order_id.clone());
+            }
+        }
+    }
+
+    /// Closes every position whose contract has stopped trading for good.
+    /// Its open orders ended with the session.
+    fn settle_expired(&mut self, now: DateTime<Utc>, changed: &mut Changed) {
+        let due: Vec<_> = self
+            .positions
+            .values()
+            .filter(|p| p.position.net_quantity != 0)
+            .filter_map(|p| {
+                let expired = self.hours.expires(&p.position.instrument)?;
+                (expired + GRACE <= now).then(|| {
+                    let price = p.last_price.unwrap_or_else(|| unseen(&p.position));
+                    (closing(&p.position, SETTLEMENT), price, expired)
+                })
+            })
+            .collect();
+        for (request, price, expired) in due {
+            self.add(new_order_id(), None, request, now, 0);
+            self.fill_late(self.orders.len() - 1, price, expired, now, changed);
+        }
+    }
+
+    /// Fills a closing order without a tick, for the day it was `due`. One
+    /// from an earlier day shows in today's book, and says so.
+    fn fill_late(
+        &mut self,
+        at: usize,
+        price: Decimal,
+        due: DateTime<Utc>,
+        now: DateTime<Utc>,
+        changed: &mut Changed,
+    ) {
+        if paper_day(due) < paper_day(now) {
+            let row = &mut self.orders[at].row;
+            let day = ist_date(due).format("%-d %b %Y");
+            row.placed = now;
+            row.order.reason = Some(format!("due {day}, while Prism was off"));
+        }
+        self.fill(at, price, due, changed);
+    }
+
     /// Completes the order at `at` and moves its position.
     fn fill(&mut self, at: usize, price: Decimal, time: DateTime<Utc>, changed: &mut Changed) {
         let row = &mut self.orders[at].row;
@@ -239,7 +397,10 @@ impl Book {
         row.order.filled_quantity = row.order.request.quantity;
         row.order.average_price = Some(price);
         row.changed = time;
-        changed.orders.push(row.order.broker_order_id.clone());
+        let id = &row.order.broker_order_id;
+        if !changed.orders.contains(id) {
+            changed.orders.push(id.clone());
+        }
 
         let req = &row.order.request;
         let signed = match req.side {
@@ -287,6 +448,15 @@ impl Book {
         if !self.hours.takes_orders(&req.instrument, now) {
             return Err(BrokerError::MarketClosed(req.instrument.clone()));
         }
+        let times = self.hours.day(&req.instrument, ist_date(now));
+        if req.product == Product::Mis
+            && times.is_some_and(|t| t.square_off <= now)
+            && i64::from(req.quantity) > self.left_to_close(req, changing)
+        {
+            return rejected(
+                "MIS positions are being squared off: until the close, an MIS order can only reduce one",
+            );
+        }
         if req.product == Product::Cnc && req.side == Side::Sell {
             let left = self.left_to_close(req, changing);
             if i64::from(req.quantity) > left {
@@ -327,13 +497,17 @@ impl Book {
             .position(|e| e.row.order.broker_order_id == *id)
     }
 
-    fn open_order(&self, id: &BrokerOrderId) -> BrokerResult<usize> {
+    /// Where an order you may modify or cancel is.
+    fn changeable(&self, id: &BrokerOrderId) -> BrokerResult<usize> {
         let Some(at) = self.find(id) else {
             return rejected(format!("no order {id}"));
         };
         let status = self.orders[at].row.order.status;
         if status.is_final() {
             return rejected(format!("order is {status:?}, not open"));
+        }
+        if self.orders[at].is_own() {
+            return rejected("Prism placed this order to close the position; it cannot be changed");
         }
         Ok(at)
     }
@@ -382,6 +556,33 @@ impl Book {
     }
 }
 
+/// The order that closes all of `position`.
+fn closing(position: &Position, strategy: &str) -> OrderRequest {
+    let net = position.net_quantity;
+    OrderRequest {
+        instrument: position.instrument.clone(),
+        side: if net > 0 { Side::Sell } else { Side::Buy },
+        quantity: u32::try_from(net.unsigned_abs()).unwrap_or(u32::MAX),
+        order_type: OrderType::Market,
+        product: position.product,
+        price: None,
+        trigger_price: None,
+        validity: Validity::Day,
+        strategy: Some(strategy.into()),
+    }
+}
+
+/// What an expired contract settles at when no price was ever seen: an
+/// option is taken as worthless, a future as unchanged.
+fn unseen(position: &Position) -> Decimal {
+    let symbol = &position.instrument.symbol;
+    if symbol.ends_with("CE") || symbol.ends_with("PE") {
+        Decimal::ZERO
+    } else {
+        position.average_price
+    }
+}
+
 /// Weighted-average position accounting. Closing quantity books realized
 /// P&L against the average price; a flip opens the remainder at the fill.
 pub(super) fn apply_fill(pos: &mut Position, qty: i64, price: Decimal) {
@@ -405,7 +606,7 @@ pub(super) fn apply_fill(pos: &mut Position, qty: i64, price: Decimal) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::hours::tests::{day, dec as at, hours, infy, nfo};
+    use super::super::hours::tests::{day, dec as at, evening, hours, infy, nfo};
     use super::*;
     use rust_decimal_macros::dec;
 
@@ -794,5 +995,288 @@ mod tests {
         assert_eq!(p.realized_pnl, dec!(-50));
         assert_eq!(p.net_quantity, -3);
         assert_eq!(p.average_price, dec!(190));
+    }
+
+    const NEAR: &str = "NIFTY29DEC26FUT";
+    const FAR: &str = "NIFTY26JAN27FUT";
+
+    /// A position last traded on `traded`, at 100.
+    fn holding(
+        key: InstrumentKey,
+        product: Product,
+        net: i64,
+        last: Option<Decimal>,
+        traded: NaiveDate,
+    ) -> PaperPosition {
+        PaperPosition {
+            position: Position {
+                instrument: key,
+                product,
+                net_quantity: net,
+                average_price: dec!(100),
+                realized_pnl: dec!(0),
+            },
+            last_price: last,
+            traded,
+        }
+    }
+
+    impl Desk {
+        fn with(hours: PaperHours, positions: Vec<PaperPosition>) -> Self {
+            Self {
+                book: Book::new(hours, vec![], positions),
+                ..Self::new()
+            }
+        }
+
+        fn advance(&mut self, now: DateTime<Utc>) -> Changed {
+            self.book.advance(now, self.number)
+        }
+
+        /// The orders Prism made itself, as shown on `today`.
+        fn own(&self, today: NaiveDate) -> Vec<BrokerOrder> {
+            let mut orders = self.book.orders(today);
+            orders.retain(|o| o.tag.is_none());
+            orders
+        }
+    }
+
+    #[test]
+    fn mis_is_squared_off_at_1515() {
+        let mut d = Desk::new();
+        d.place(&market(Side::Buy, 10, Product::Mis), t(10, 0, 0));
+        d.tick(dec!(100), t(10, 0, 1));
+        let mis = d.place(&limit(Side::Sell, dec!(120)), t(10, 0, 2));
+        let mut keeps = limit(Side::Buy, dec!(80));
+        keeps.product = Product::Cnc;
+        let cnc = d.place(&keeps, t(10, 0, 2));
+
+        assert_eq!(d.advance(t(15, 14, 59)), Changed::default());
+        let changed = d.advance(t(15, 15, 0));
+        assert_eq!(d.status(&mis), OrderStatus::Cancelled);
+        let why = d.book.order(&mis).unwrap().order.reason.clone();
+        assert_eq!(why.as_deref(), Some("MIS square-off"));
+        assert_eq!(d.status(&cnc), OrderStatus::Open);
+        let own = d.own(day(24));
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].status, OrderStatus::Open);
+        let r = &own[0].request;
+        assert_eq!((r.side, r.quantity), (Side::Sell, 10));
+        assert_eq!(r.order_type, OrderType::Market);
+        assert_eq!(r.strategy.as_deref(), Some(SQUARE_OFF));
+        assert_eq!(changed.orders, [mis, own[0].broker_order_id.clone()]);
+        assert_eq!(d.advance(t(15, 15, 1)), Changed::default());
+
+        d.tick(dec!(105), t(15, 15, 2));
+        assert_eq!(d.filled(&own[0].broker_order_id), Some(dec!(105)));
+        assert_eq!(d.net(Product::Mis), 0);
+        assert_eq!(d.book.positions(day(24))[0].realized_pnl, dec!(50));
+        assert_eq!(d.advance(t(15, 16, 0)), Changed::default());
+    }
+
+    #[test]
+    fn an_evening_session_squares_off_before_its_close() {
+        let mis = holding(infy(), Product::Mis, 10, None, day(24));
+        let mut d = Desk::with(evening(), vec![mis]);
+        assert_eq!(d.advance(t(18, 59, 59)), Changed::default());
+        d.advance(t(19, 0, 0));
+        assert_eq!(d.own(day(24)).len(), 1);
+    }
+
+    #[test]
+    fn without_a_tick_square_off_uses_the_last_price() {
+        for (last, price) in [(Some(dec!(98)), dec!(98)), (None, dec!(100))] {
+            let mis = holding(infy(), Product::Mis, -10, last, day(24));
+            let mut d = Desk::with(hours(), vec![mis]);
+            d.advance(t(15, 15, 0));
+            d.advance(t(15, 30, 4));
+            assert_eq!(d.own(day(24))[0].status, OrderStatus::Open);
+            d.advance(t(15, 30, 5));
+            let closed = &d.own(day(24))[0];
+            assert_eq!(closed.average_price, Some(price));
+            assert_eq!(closed.request.side, Side::Buy);
+            assert_eq!(closed.reason, None);
+            assert_eq!(d.net(Product::Mis), 0);
+        }
+    }
+
+    #[test]
+    fn after_square_off_mis_orders_may_only_reduce() {
+        let mut d = Desk::new();
+        let buy = market(Side::Buy, 1, Product::Mis);
+        assert!(rejected(d.try_place(&buy, t(15, 20, 0))));
+        d.place(&market(Side::Buy, 1, Product::Cnc), t(15, 20, 0));
+
+        let mis = holding(infy(), Product::Mis, 10, None, day(24));
+        let mut d = Desk::with(hours(), vec![mis]);
+        // Due, and not yet begun: selling what is held is fine.
+        assert!(rejected(d.try_place(&buy, t(15, 15, 0))));
+        let more = market(Side::Sell, 11, Product::Mis);
+        assert!(rejected(d.try_place(&more, t(15, 15, 0))));
+        d.place(&market(Side::Sell, 4, Product::Mis), t(15, 15, 0));
+        d.advance(t(15, 15, 1));
+        // Prism is selling all 10 now, so another sale would go short.
+        let by_hand = market(Side::Sell, 10, Product::Mis);
+        assert!(rejected(d.try_place(&by_hand, t(15, 15, 2))));
+        d.tick(dec!(101), t(15, 15, 3));
+        assert_eq!(d.net(Product::Mis), 0);
+    }
+
+    #[test]
+    fn prisms_own_orders_cannot_be_changed() {
+        let mis = holding(infy(), Product::Mis, 10, None, day(24));
+        let mut d = Desk::with(hours(), vec![mis]);
+        let mut named = limit(Side::Buy, dec!(90));
+        named.product = Product::Cnc;
+        named.strategy = Some(SQUARE_OFF.into());
+        let yours = d.place(&named, t(10, 0, 0));
+        d.advance(t(15, 15, 0));
+        let own = d.own(day(24)).remove(0);
+        let id = own.broker_order_id;
+        assert!(rejected(d.book.cancel(&id, t(15, 15, 1))));
+        let modified = d.book.modify(&id, &own.request, t(15, 15, 1), 0);
+        assert!(rejected(modified));
+        d.book.cancel(&yours, t(15, 15, 1)).unwrap();
+    }
+
+    #[test]
+    fn open_orders_end_with_the_session() {
+        let mut d = Desk::new();
+        let mut cash = limit(Side::Buy, dec!(90));
+        cash.product = Product::Cnc;
+        let mut fno = limit(Side::Buy, dec!(90));
+        (fno.instrument, fno.product) = (nfo(FAR), Product::Nrml);
+        let (cash, fno) = (d.place(&cash, t(10, 0, 0)), d.place(&fno, t(10, 0, 0)));
+        assert_eq!(d.advance(t(15, 30, 4)), Changed::default());
+        assert_eq!(d.advance(t(15, 30, 5)).orders, std::slice::from_ref(&cash));
+        let ended = &d.book.order(&cash).unwrap().order;
+        assert_eq!(ended.status, OrderStatus::Cancelled);
+        assert_eq!(ended.reason.as_deref(), Some("session closed"));
+        assert_eq!(d.advance(t(15, 45, 4)), Changed::default());
+        d.advance(t(15, 45, 5));
+        assert_eq!(d.status(&fno), OrderStatus::Cancelled);
+    }
+
+    fn nrml(symbol: &str, net: i64, last: Option<Decimal>) -> PaperPosition {
+        holding(nfo(symbol), Product::Nrml, net, last, day(24))
+    }
+
+    #[test]
+    fn an_expired_contract_settles_at_its_last_price() {
+        let rows = vec![
+            nrml(NEAR, 75, Some(dec!(24100))),
+            nrml(FAR, 75, Some(dec!(24200))),
+        ];
+        let mut d = Desk::with(hours(), rows);
+        assert_eq!(d.advance(at(29, 15, 30, 4)), Changed::default());
+        let changed = d.advance(at(29, 15, 30, 5));
+        assert_eq!(changed.positions, [(nfo(NEAR), Product::Nrml)]);
+        let own = d.own(day(29));
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].status, OrderStatus::Complete);
+        assert_eq!(own[0].average_price, Some(dec!(24100)));
+        assert_eq!(own[0].request.strategy.as_deref(), Some(SETTLEMENT));
+        assert_eq!(own[0].reason, None);
+        let shown = d.book.positions(day(29));
+        let (far, near) = (&shown[0], &shown[1]);
+        assert_eq!((far.net_quantity, near.net_quantity), (75, 0));
+        assert_eq!(near.realized_pnl, dec!(1800000));
+    }
+
+    #[test]
+    fn the_last_tick_counts_before_settlement() {
+        let mut d = Desk::with(hours(), vec![nrml(NEAR, 75, Some(dec!(100)))]);
+        let mut buy = limit(Side::Buy, dec!(95));
+        (buy.instrument, buy.product, buy.quantity) = (nfo(NEAR), Product::Nrml, 75);
+        let id = d.place(&buy, at(29, 15, 0, 0));
+        let mut last = tick(dec!(90), at(29, 15, 29, 59));
+        last.instrument = nfo(NEAR);
+        d.book.on_tick(1, &last);
+        assert_eq!(d.filled(&id), Some(dec!(95)));
+        d.advance(at(29, 15, 30, 5));
+        let settled = &d.own(day(29))[0];
+        assert_eq!(settled.filled_quantity, 150);
+        assert_eq!(settled.average_price, Some(dec!(90)));
+    }
+
+    #[test]
+    fn with_no_price_an_option_settles_at_zero() {
+        for (symbol, price) in [
+            ("NIFTY29DEC2624000CE", dec!(0)),
+            ("NIFTY29DEC2624000PE", dec!(0)),
+            (NEAR, dec!(100)),
+        ] {
+            let mut d = Desk::with(hours(), vec![nrml(symbol, 75, None)]);
+            d.advance(at(29, 15, 30, 5));
+            assert_eq!(d.own(day(29))[0].average_price, Some(price), "{symbol}");
+        }
+    }
+
+    #[test]
+    fn what_was_missed_is_done_at_the_next_start() {
+        let mis = holding(infy(), Product::Mis, 10, Some(dec!(98)), day(24));
+        let rows = vec![mis, nrml(NEAR, 75, Some(dec!(110)))];
+        let mut d = Desk::with(hours(), rows);
+        let mut resting = limit(Side::Buy, dec!(90));
+        resting.product = Product::Cnc;
+        let old = d.place(&resting, t(10, 0, 0));
+        let changed = d.advance(at(30, 10, 0, 0));
+        assert!(changed.orders.contains(&old));
+        assert_eq!(d.status(&old), OrderStatus::Cancelled);
+
+        assert!(d.book.positions(day(30)).is_empty());
+        let own = d.own(day(30));
+        let done: Vec<_> = own
+            .iter()
+            .map(|o| (o.average_price.unwrap(), o.reason.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            done,
+            [
+                (dec!(98), "due 24 Dec 2026, while Prism was off"),
+                (dec!(110), "due 29 Dec 2026, while Prism was off"),
+            ]
+        );
+        // The P&L is that day's.
+        let closed = d.book.position(&(infy(), Product::Mis)).unwrap();
+        assert_eq!(closed.traded, day(24));
+        assert_eq!(closed.position.realized_pnl, dec!(-20));
+        // Earlier days' orders are the store's from here on.
+        d.advance(at(30, 10, 0, 1));
+        assert!(d.book.order(&old).is_none());
+        assert_eq!(d.own(day(30)).len(), 2);
+    }
+
+    #[test]
+    fn a_square_off_left_waiting_overnight_ends_on_its_own_day() {
+        let mis = holding(infy(), Product::Mis, 10, Some(dec!(98)), day(23));
+        let mut d = Desk::with(hours(), vec![mis]);
+        d.advance(at(23, 15, 15, 0));
+        d.advance(t(9, 30, 0));
+        let own = d.own(day(24));
+        assert_eq!(own[0].average_price, Some(dec!(98)));
+        assert_eq!(
+            own[0].reason.as_deref(),
+            Some("due 23 Dec 2026, while Prism was off")
+        );
+    }
+
+    #[test]
+    fn a_late_start_in_the_session_uses_the_next_tick() {
+        let mis = holding(infy(), Product::Mis, 10, Some(dec!(98)), day(24));
+        let mut d = Desk::with(hours(), vec![mis]);
+        d.advance(t(15, 20, 0));
+        assert_eq!(d.own(day(24))[0].status, OrderStatus::Open);
+        d.tick(dec!(97), t(15, 20, 1));
+        assert_eq!(d.own(day(24))[0].average_price, Some(dec!(97)));
+    }
+
+    #[test]
+    fn cnc_and_nrml_carry_overnight() {
+        let cnc = holding(infy(), Product::Cnc, 10, Some(dec!(98)), day(23));
+        let mut d = Desk::with(hours(), vec![cnc, nrml(FAR, -75, None)]);
+        assert_eq!(d.advance(t(15, 45, 5)), Changed::default());
+        assert_eq!(d.advance(at(28, 9, 0, 0)), Changed::default());
+        assert_eq!(d.book.positions(day(28)).len(), 2);
     }
 }
