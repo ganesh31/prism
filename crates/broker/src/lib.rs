@@ -53,6 +53,13 @@ pub trait ExecutionBroker: Send + Sync {
     /// it cannot tell whether the order exists.
     async fn place_order(&self, tag: &OrderTag, req: &OrderRequest) -> BrokerResult<BrokerOrderId>;
 
+    /// The order this broker holds under `tag`, if it can say without a
+    /// network call: a repeated request then gets it before any check that
+    /// is for new orders only.
+    async fn find_tag(&self, _tag: &OrderTag) -> BrokerResult<Option<BrokerOrderId>> {
+        Ok(None)
+    }
+
     /// Changes an open order to `updated` (new price, trigger price or
     /// quantity); the broker keeps the same order.
     async fn modify_order(&self, id: &BrokerOrderId, updated: &OrderRequest) -> BrokerResult<()>;

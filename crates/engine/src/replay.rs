@@ -15,8 +15,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use chrono::{DateTime, NaiveDate, Utc};
 use prism_core::{Candle, Exchange, InstrumentKey, Tick, Timeframe};
-use prism_feed::{CandleBuilder, FeedBus, MarketHours, Playback, ReplayPrices, TICK_GAP};
-use prism_oms::{Oms, PaperBroker, ReplayRoute};
+use prism_feed::{
+    CandleBuilder, FeedBus, MarketHours, Playback, ReplayPrices, TICK_GAP, TICKS_PER_CANDLE,
+};
+use prism_oms::{Oms, PaperBroker, PaperHours, ReplayDay, ReplayRoute};
 use prism_store::{CandleStore, StoreError, StoreResult};
 use serde::Deserialize;
 use serde_json::json;
@@ -78,6 +80,7 @@ pub struct Shown {
 pub struct Replay {
     store: Arc<dyn CandleStore>,
     hours: Arc<MarketHours>,
+    paper_hours: PaperHours,
     running: Mutex<Option<Running>>,
 }
 
@@ -187,10 +190,15 @@ async fn clock(run: Arc<Run>, mut wake: watch::Receiver<()>) {
 }
 
 impl Replay {
-    pub fn new(store: Arc<dyn CandleStore>, hours: Arc<MarketHours>) -> Self {
+    pub fn new(
+        store: Arc<dyn CandleStore>,
+        hours: Arc<MarketHours>,
+        paper_hours: PaperHours,
+    ) -> Self {
         Self {
             store,
             hours,
+            paper_hours,
             running: Mutex::default(),
         }
     }
@@ -223,18 +231,22 @@ impl Replay {
                 newest.ok_or_else(|| ReplayError::NoCandles(key.clone()))?
             }
         };
-        let minutes = match self.hours.session_on(&key, date) {
-            Some((open, close)) => {
-                let stored = self.store.candles(&key, Timeframe::Minute1, open, close);
-                stored.await?
-            }
-            None => Vec::new(),
+        let Some((open, close)) = self.hours.session_on(&key, date) else {
+            return Err(ReplayError::NoCandlesOn(key, date));
         };
+        let stored = self.store.candles(&key, Timeframe::Minute1, open, close);
+        let minutes = stored.await?;
         if minutes.is_empty() {
             return Err(ReplayError::NoCandlesOn(key, date));
         }
 
         let bus = Arc::new(FeedBus::default());
+        let day = ReplayDay {
+            open,
+            close,
+            ticks: (minutes.len() * TICKS_PER_CANDLE) as u64,
+        };
+        let paper = PaperBroker::for_replay(bus.clone(), self.paper_hours.clone(), day);
         let prices = Arc::new(ReplayPrices(bus.clone()));
         let run = Arc::new(Run {
             instrument: key.clone(),
@@ -255,7 +267,7 @@ impl Replay {
         // Held over both, so two starts at once leave one replay.
         let mut running = self.running();
         let route = ReplayRoute {
-            broker: Arc::new(PaperBroker::for_replay(prices.clone())),
+            broker: paper,
             prices,
             instrument: key.clone(),
         };
@@ -485,8 +497,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn on(store: &Store) -> Replay {
-        let hours = MarketHours::new(Calendar::nse());
-        Replay::new(Arc::new(store.clone()), Arc::new(hours))
+        let hours = Arc::new(MarketHours::new(Calendar::nse()));
+        let paper_hours = PaperHours::new(hours.clone(), |_| None);
+        Replay::new(Arc::new(store.clone()), hours, paper_hours)
+    }
+
+    /// Paper on Thursday 24 December 2026 at 11:00 IST, with no feed.
+    pub(crate) fn paper() -> Arc<PaperBroker> {
+        let hours = Arc::new(MarketHours::new(Calendar::nse()));
+        let now = day(24).and_hms_opt(5, 30, 0).unwrap().and_utc();
+        PaperBroker::detached(PaperHours::new(hours, |_| None), now)
     }
 
     /// Tue 22 and Wed 23 Dec 2026, and Fri 25 Dec, a holiday.
@@ -502,7 +522,7 @@ pub(crate) mod tests {
     }
 
     fn oms() -> Oms {
-        Oms::new(Arc::new(PaperBroker::default()), RiskLimits::default())
+        Oms::new(paper(), RiskLimits::default())
     }
 
     fn order(symbol: &str, order_type: OrderType) -> OrderRequest {
@@ -569,19 +589,21 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let today = oms.orders().await.unwrap();
-        r.start(&oms, infy(), Some(day(22)), Speed(1))
+        r.start(&oms, infy(), Some(day(23)), Speed(1))
             .await
             .unwrap();
         r.change(Run::step).unwrap();
-        // Flat, and filled at the price played.
+        // Flat, and filled at the next price played.
         assert_eq!(oms.orders().await.unwrap(), []);
         oms.submit(&order("INFY", OrderType::Market), None)
             .await
             .unwrap();
+        r.change(Run::step).unwrap();
+        sleep(Duration::from_millis(1)).await;
         let rows = oms.orders().await.unwrap();
         assert_eq!((rows.len(), rows[0].broker), (1, REPLAY_ID));
         assert_eq!(rows[0].order.status, OrderStatus::Complete);
-        assert_eq!(rows[0].order.average_price, Some(dec!(103)));
+        assert_eq!(rows[0].order.average_price, Some(dec!(110)));
         // Only what is played, and never the usual broker.
         let other = oms.submit(&order("TCS", OrderType::Limit), None).await;
         assert!(matches!(other, Err(OmsError::NotReplayed(k)) if k == infy()));

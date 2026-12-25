@@ -19,7 +19,7 @@ use prism_core::{
 use prism_feed::{FRESH_FOR, GRACE};
 use prism_store::{PaperOrder, PaperPosition};
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The strategy on the order that closes an MIS position.
 pub(super) const SQUARE_OFF: &str = "AUTO_SQUARE_OFF";
@@ -72,6 +72,8 @@ pub(super) struct Book {
     /// In the order they were placed, which is the order they fill in.
     orders: Vec<Entry>,
     positions: HashMap<PositionKey, PaperPosition>,
+    /// Open positions whose last price moved since [`Self::take_priced`].
+    priced: HashSet<PositionKey>,
 }
 
 pub(super) fn new_order_id() -> BrokerOrderId {
@@ -108,6 +110,7 @@ impl Book {
                 .map(|row| Entry { row, after: 0 })
                 .collect(),
             positions: positions.into_iter().map(|p| (key(&p), p)).collect(),
+            priced: HashSet::new(),
         }
     }
 
@@ -256,8 +259,11 @@ impl Book {
             }
         }
         for (held, position) in &mut self.positions {
-            if held.0 == *key {
+            if held.0 == *key && position.last_price != Some(tick.ltp) {
                 position.last_price = Some(tick.ltp);
+                if position.position.net_quantity != 0 {
+                    self.priced.insert(held.clone());
+                }
             }
         }
         changed
@@ -521,6 +527,11 @@ impl Book {
 
     pub fn order(&self, id: &BrokerOrderId) -> Option<&PaperOrder> {
         self.find(id).map(|at| &self.orders[at].row)
+    }
+
+    /// The open positions whose last price is newer than when last asked.
+    pub fn take_priced(&mut self) -> Vec<PositionKey> {
+        self.priced.drain().collect()
     }
 
     pub fn position(&self, key: &PositionKey) -> Option<&PaperPosition> {

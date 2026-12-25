@@ -1,74 +1,344 @@
-//! A paper broker: fills every order immediately. LIMIT and SL fill at
-//! their limit price; MARKET and SL-M at the feed's last price, the one the
-//! risk checks value them at, never at a price in the request. Good enough
-//! until resting orders and trade-through fills arrive with paper broker v2
-//! (P-13).
+//! The paper broker: a simulated broker whose orders wait for the feed's
+//! prices (docs/SPEC.md, Paper broker).
 //!
-//! Paper is a broker, so it keeps its own order book, the record for paper
-//! orders (docs/adr/0004), and the tag of each order so a retry fills once.
-//! Both are in memory until P-13 saves them.
+//! Paper is a broker, so its order book is the record for paper orders
+//! (docs/adr/0004), and it keeps each order's tag so a retry places nothing
+//! twice. [`book`] holds the rules. This module hands it the feed bus's
+//! ticks and the time, saves what changed, and only then sends the updates.
 
-// The broker moves onto it in P-13's next commits.
-#[allow(dead_code)]
 mod book;
 mod hours;
 
 pub use hours::{DayTimes, PaperHours, paper_day};
 
 use async_trait::async_trait;
-use book::apply_fill;
+use book::{Book, Changed, new_order_id};
+use chrono::{DateTime, Utc};
+use hours::day_start;
 use prism_broker::{
     BrokerError, BrokerPlugin, BrokerResult, Capabilities, ExecutionBroker, SessionStatus,
 };
 use prism_core::*;
-use prism_feed::{LastPrice, NoPrices};
-use rust_decimal::Decimal;
-use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::{Mutex, broadcast};
+use prism_feed::{FeedBus, GRACE};
+use prism_store::{PaperOrder, PaperPosition, PaperStore, StoreResult};
+use std::sync::{Arc, Mutex as SyncMutex, PoisonError, Weak};
+use std::time::Duration;
+use tokio::sync::{Mutex, broadcast, watch};
+use tokio::time::MissedTickBehavior;
+
+/// How often the live broker looks at the time, and tries a failed save
+/// again.
+const CLOCK_TICK: Duration = Duration::from_secs(1);
+/// Last prices alone are saved once in this many clock ticks.
+const PRICES_EVERY: u32 = 30;
+
+/// The time the broker goes by: the wall clock, or one that is set.
+struct Clock(Option<SyncMutex<DateTime<Utc>>>);
+
+impl Clock {
+    fn at(now: DateTime<Utc>) -> Self {
+        Self(Some(SyncMutex::new(now)))
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        match &self.0 {
+            None => Utc::now(),
+            Some(set) => *set.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// Does nothing to the wall clock.
+    fn set(&self, now: DateTime<Utc>) {
+        if let Some(set) = &self.0 {
+            *set.lock().unwrap_or_else(PoisonError::into_inner) = now;
+        }
+    }
+}
+
+/// The session a replay plays.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayDay {
+    pub open: DateTime<Utc>,
+    pub close: DateTime<Utc>,
+    /// How many ticks it has; the session closes after the last.
+    pub ticks: u64,
+}
+
+/// The book, and what of it is not saved yet.
+#[derive(Clone)]
+struct State {
+    book: Book,
+    orders: Vec<PaperOrder>,
+    positions: Vec<PaperPosition>,
+    /// Sent once the rows are saved.
+    updates: Vec<OrderUpdate>,
+}
+
+impl State {
+    fn new(book: Book) -> Self {
+        Self {
+            book,
+            orders: vec![],
+            positions: vec![],
+            updates: vec![],
+        }
+    }
+
+    /// Takes down what a call to the book changed.
+    fn note(&mut self, changed: &Changed) {
+        for id in &changed.orders {
+            let Some(row) = self.book.order(id) else {
+                continue;
+            };
+            let o = &row.order;
+            self.updates.push(OrderUpdate {
+                broker_order_id: o.broker_order_id.clone(),
+                tag: o.tag,
+                status: o.status,
+                filled_quantity: o.filled_quantity,
+                average_price: o.average_price,
+                reason: o.reason.clone(),
+                time: row.changed,
+            });
+            let mut waiting = self.orders.iter_mut();
+            match waiting.find(|w| w.order.broker_order_id == *id) {
+                Some(waiting) => *waiting = row.clone(),
+                None => self.orders.push(row.clone()),
+            }
+        }
+        for key in &changed.positions {
+            let Some(row) = self.book.position(key) else {
+                continue;
+            };
+            let same = |w: &&mut PaperPosition| {
+                w.position.instrument == key.0 && w.position.product == key.1
+            };
+            match self.positions.iter_mut().find(same) {
+                Some(waiting) => *waiting = row.clone(),
+                None => self.positions.push(row.clone()),
+            }
+        }
+    }
+
+    fn note_prices(&mut self) {
+        let positions = self.book.take_priced();
+        self.note(&Changed {
+            orders: vec![],
+            positions,
+        });
+    }
+}
 
 pub struct PaperBroker {
     id: &'static str,
+    me: Weak<Self>,
+    /// Numbers the ticks, so an order knows which came after it.
+    bus: Arc<FeedBus>,
+    clock: Clock,
+    /// `None`: nothing outlives the broker.
+    store: Option<Arc<dyn PaperStore>>,
+    replay: Option<ReplayDay>,
     state: Mutex<State>,
+    /// The number of the last tick handled.
+    handled: watch::Sender<u64>,
     updates: broadcast::Sender<OrderUpdate>,
-    /// Fills MARKET and SL-M orders.
-    prices: Arc<dyn LastPrice>,
-}
-
-/// Without prices: every MARKET and SL-M order is rejected.
-impl Default for PaperBroker {
-    fn default() -> Self {
-        Self::new(Arc::new(NoPrices))
-    }
 }
 
 impl PaperBroker {
-    /// Fills MARKET and SL-M orders at `prices` (the feed bus).
-    pub fn new(prices: Arc<dyn LastPrice>) -> Self {
-        Self {
-            id: PAPER_ID,
-            state: Mutex::default(),
+    fn build(
+        id: &'static str,
+        bus: Arc<FeedBus>,
+        book: Book,
+        clock: Clock,
+        store: Option<Arc<dyn PaperStore>>,
+        replay: Option<ReplayDay>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            id,
+            me: me.clone(),
+            bus,
+            clock,
+            store,
+            replay,
+            state: Mutex::new(State::new(book)),
+            handled: watch::Sender::new(0),
             updates: broadcast::channel(1024).0,
-            prices,
-        }
+        })
     }
 
-    /// A replay's own paper broker. It has another id, so a modify or cancel
-    /// meant for one of the two never reaches the other.
-    pub fn for_replay(prices: Arc<dyn LastPrice>) -> Self {
-        Self {
-            id: REPLAY_ID,
-            ..Self::new(prices)
-        }
+    /// Paper on live prices, with its book as it was saved. What fell due
+    /// while the engine was off is done first.
+    pub async fn open(
+        bus: Arc<FeedBus>,
+        hours: PaperHours,
+        store: Arc<dyn PaperStore>,
+    ) -> StoreResult<Arc<Self>> {
+        let paper = Self::load(bus, hours, store, Clock(None)).await?;
+        paper.start();
+        Ok(paper)
     }
-}
 
-#[derive(Default)]
-struct State {
-    orders: Vec<BrokerOrder>,
-    /// So a retried place with the same tag fills only once.
-    by_tag: HashMap<OrderTag, BrokerOrderId>,
-    positions: HashMap<(InstrumentKey, Product), Position>,
+    async fn load(
+        bus: Arc<FeedBus>,
+        hours: PaperHours,
+        store: Arc<dyn PaperStore>,
+        clock: Clock,
+    ) -> StoreResult<Arc<Self>> {
+        let since = day_start(paper_day(clock.now()));
+        let (orders, positions) = store.load_paper(since).await?;
+        let book = Book::new(hours, orders, positions);
+        let paper = Self::build(PAPER_ID, bus, book, clock, Some(store), None);
+        paper.on_clock(false).await;
+        Ok(paper)
+    }
+
+    /// A replay's own paper broker, going by the replayed time; nothing is
+    /// saved. It has another id, so a modify or cancel meant for one of the
+    /// two never reaches the other.
+    pub fn for_replay(bus: Arc<FeedBus>, hours: PaperHours, day: ReplayDay) -> Arc<Self> {
+        let book = Book::new(hours, vec![], vec![]);
+        let clock = Clock::at(day.open);
+        let paper = Self::build(REPLAY_ID, bus, book, clock, None, Some(day));
+        paper.follow_ticks();
+        paper
+    }
+
+    /// For tests: no tasks and no storage, with the time stopped at `now`.
+    pub fn detached(hours: PaperHours, now: DateTime<Utc>) -> Arc<Self> {
+        let book = Book::new(hours, vec![], vec![]);
+        Self::build(PAPER_ID, Arc::default(), book, Clock::at(now), None, None)
+    }
+
+    /// The tasks below hold the broker weakly: it holds the bus, which would
+    /// otherwise keep them, and it, alive.
+    fn start(&self) {
+        self.follow_ticks();
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(CLOCK_TICK);
+            every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            for n in 0_u32.. {
+                every.tick().await;
+                let Some(me) = me.upgrade() else { return };
+                me.on_clock(n % PRICES_EVERY == 0).await;
+            }
+        });
+    }
+
+    fn follow_ticks(&self) {
+        let mut ticks = self.bus.subscribe("paper broker");
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            while let Some((number, tick)) = ticks.recv_numbered().await {
+                let Some(me) = me.upgrade() else { return };
+                me.on_tick(number, &tick).await;
+            }
+        });
+    }
+
+    async fn on_tick(&self, number: u64, tick: &Tick) {
+        let mut state = self.state.lock().await;
+        if self.replay.is_some() {
+            self.clock.set(tick.time);
+        }
+        // First, so that a tick after a long sleep is not taken for the last
+        // price of a session that ended meanwhile.
+        let mut done = vec![state.book.advance(self.clock.now(), number)];
+        done.push(state.book.on_tick(number, tick));
+        if let Some(day) = self.replay.filter(|day| number >= day.ticks) {
+            self.clock.set(day.close);
+            done.push(state.book.advance(day.close + GRACE, number));
+        }
+        for changed in &done {
+            state.note(changed);
+        }
+        if done.iter().any(|c| *c != Changed::default()) {
+            self.save(&mut state).await;
+        }
+        drop(state);
+        self.handled.send_replace(number);
+    }
+
+    async fn on_clock(&self, prices: bool) {
+        let mut state = self.state.lock().await;
+        let after = self.bus.published();
+        let changed = state.book.advance(self.clock.now(), after);
+        state.note(&changed);
+        if prices {
+            state.note_prices();
+        }
+        self.save(&mut state).await;
+    }
+
+    /// Returns once every tick up to `number` has been handled.
+    pub async fn caught_up(&self, number: u64) {
+        let mut handled = self.handled.subscribe();
+        // The sender is `self`'s, so it cannot be gone.
+        let _ = handled.wait_for(|n| *n >= number).await;
+    }
+
+    /// Saves what is not saved yet, last prices included.
+    pub async fn flush(&self) {
+        let mut state = self.state.lock().await;
+        state.note_prices();
+        self.save(&mut state).await;
+    }
+
+    /// Saves what waits, then sends its updates. After a failure all of it
+    /// goes on waiting for the next try.
+    async fn save(&self, state: &mut State) -> bool {
+        if let Some(store) = &self.store
+            && !(state.orders.is_empty() && state.positions.is_empty())
+        {
+            let (orders, positions) = (state.orders.clone(), state.positions.clone());
+            if let Err(e) = store.save_paper(orders, positions).await {
+                tracing::error!(error = %e, "paper orders could not be saved");
+                return false;
+            }
+        }
+        state.orders.clear();
+        state.positions.clear();
+        for update in state.updates.drain(..) {
+            // No receiver yet is fine: the order book has it.
+            let _ = self.updates.send(update);
+        }
+        true
+    }
+
+    /// Runs a request on a copy of the book, which takes its place once it
+    /// is saved. In a task of its own, so a caller that goes away midway
+    /// cannot leave the store and the book apart.
+    async fn change<T: Send + 'static>(
+        &self,
+        change: impl FnOnce(&mut Book, DateTime<Utc>, u64) -> BrokerResult<(T, Changed)>
+        + Send
+        + 'static,
+    ) -> BrokerResult<T> {
+        let me = self.me.upgrade().expect("it is borrowed, so it is alive");
+        let task = tokio::spawn(async move {
+            let mut state = me.state.lock().await;
+            let mut next = state.clone();
+            let (out, changed) = change(&mut next.book, me.clock.now(), me.bus.published())?;
+            next.note(&changed);
+            if !me.save(&mut next).await {
+                return Err(BrokerError::Rejected("could not save the order".into()));
+            }
+            *state = next;
+            Ok(out)
+        });
+        task.await
+            .unwrap_or_else(|e| Err(BrokerError::Rejected(format!("paper broker failed: {e}"))))
+    }
+
+    async fn saved_tag(&self, tag: &OrderTag) -> BrokerResult<Option<BrokerOrderId>> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        store.paper_order_by_tag(tag).await.map_err(|e| {
+            tracing::error!(error = %e, "saved paper orders could not be read");
+            BrokerError::Rejected("could not read the saved orders".into())
+        })
+    }
 }
 
 #[async_trait]
@@ -78,82 +348,51 @@ impl ExecutionBroker for PaperBroker {
     }
 
     async fn place_order(&self, tag: &OrderTag, req: &OrderRequest) -> BrokerResult<BrokerOrderId> {
-        req.validate().map_err(BrokerError::Rejected)?;
-        let mut st = self.state.lock().await;
-        if let Some(existing) = st.by_tag.get(tag) {
-            return Ok(existing.clone());
+        // An order from an earlier day is in the store only, and nothing
+        // adds one there behind this check.
+        if let Some(id) = self.saved_tag(tag).await? {
+            return Ok(id);
         }
-        let price = match req.order_type {
-            OrderType::Limit | OrderType::StopLoss => req.price,
-            OrderType::Market | OrderType::StopLossMarket => {
-                self.prices.last_price(&req.instrument)
+        let (tag, req) = (*tag, req.clone());
+        self.change(move |book, now, after| {
+            if let Some(id) = book.by_tag(&tag) {
+                return Ok((id.clone(), Changed::default()));
             }
+            let id = new_order_id();
+            let changed = book.place(id.clone(), Some(tag), &req, now, after)?;
+            Ok((id, changed))
+        })
+        .await
+    }
+
+    async fn find_tag(&self, tag: &OrderTag) -> BrokerResult<Option<BrokerOrderId>> {
+        let held = self.state.lock().await.book.by_tag(tag).cloned();
+        match held {
+            Some(id) => Ok(Some(id)),
+            None => self.saved_tag(tag).await,
         }
-        .ok_or_else(|| BrokerError::Rejected("no recent last price to fill at".into()))?;
-        let id = BrokerOrderId(format!("paper-{}", uuid::Uuid::new_v4().simple()));
-
-        let signed = match req.side {
-            Side::Buy => i64::from(req.quantity),
-            Side::Sell => -i64::from(req.quantity),
-        };
-        let pos = st
-            .positions
-            .entry((req.instrument.clone(), req.product))
-            .or_insert_with(|| Position {
-                instrument: req.instrument.clone(),
-                product: req.product,
-                net_quantity: 0,
-                average_price: Decimal::ZERO,
-                realized_pnl: Decimal::ZERO,
-            });
-        apply_fill(pos, signed, price);
-
-        st.orders.push(BrokerOrder {
-            broker_order_id: id.clone(),
-            tag: Some(*tag),
-            request: req.clone(),
-            status: OrderStatus::Complete,
-            filled_quantity: req.quantity,
-            average_price: Some(price),
-            reason: None,
-        });
-        st.by_tag.insert(*tag, id.clone());
-        drop(st);
-
-        // No receiver yet is fine: the order book has the fill.
-        let _ = self.updates.send(OrderUpdate {
-            broker_order_id: id.clone(),
-            tag: Some(*tag),
-            status: OrderStatus::Complete,
-            filled_quantity: req.quantity,
-            average_price: Some(price),
-            reason: None,
-            time: chrono::Utc::now(),
-        });
-        Ok(id)
     }
 
-    async fn modify_order(&self, _id: &BrokerOrderId, _updated: &OrderRequest) -> BrokerResult<()> {
-        Err(BrokerError::Rejected("order is not open".into()))
+    async fn modify_order(&self, id: &BrokerOrderId, updated: &OrderRequest) -> BrokerResult<()> {
+        let (id, updated) = (id.clone(), updated.clone());
+        self.change(move |book, now, after| Ok(((), book.modify(&id, &updated, now, after)?)))
+            .await
     }
 
-    async fn cancel_order(&self, _id: &BrokerOrderId) -> BrokerResult<()> {
-        Err(BrokerError::Rejected("order is not open".into()))
+    async fn cancel_order(&self, id: &BrokerOrderId) -> BrokerResult<()> {
+        let id = id.clone();
+        self.change(move |book, now, _| Ok(((), book.cancel(&id, now)?)))
+            .await
     }
 
     async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
-        Ok(self.state.lock().await.orders.clone())
+        let state = self.state.lock().await;
+        Ok(state.book.orders(paper_day(self.clock.now())))
     }
 
     async fn positions(&self) -> BrokerResult<Vec<Position>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .positions
-            .values()
-            .cloned()
-            .collect())
+        let state = self.state.lock().await;
+        Ok(state.book.positions(paper_day(self.clock.now())))
     }
 
     fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
@@ -200,15 +439,34 @@ impl BrokerPlugin for PaperPlugin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
-    use rust_decimal_macros::dec;
 
-    fn buy(qty: u32, price: Decimal) -> OrderRequest {
+    /// Paper on Thursday 24 December 2026 at 11:00 IST, with no feed.
+    pub fn paper() -> Arc<PaperBroker> {
+        PaperBroker::detached(hours::tests::hours(), hours::tests::dec(24, 11, 0, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hours::tests::{dec as at, hours, infy};
+    use super::*;
+    use prism_store::{Store, StoreError};
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn t(h: u32, m: u32, s: u32) -> DateTime<Utc> {
+        at(24, h, m, s)
+    }
+
+    fn buy(quantity: u32, price: Decimal) -> OrderRequest {
         OrderRequest {
-            instrument: InstrumentKey::new(Exchange::Nse, "TCS"),
+            instrument: infy(),
             side: Side::Buy,
-            quantity: qty,
+            quantity,
             order_type: OrderType::Limit,
             product: Product::Mis,
             price: Some(price),
@@ -218,70 +476,260 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn same_tag_fills_once() {
-        let paper = PaperBroker::default();
-        let id = OrderTag::new();
-        let a = paper.place_order(&id, &buy(10, dec!(100))).await.unwrap();
-        let b = paper.place_order(&id, &buy(10, dec!(100))).await.unwrap();
-        assert_eq!(a, b);
-        assert_eq!(paper.orders().await.unwrap().len(), 1);
-        assert_eq!(paper.positions().await.unwrap()[0].net_quantity, 10);
+    fn tick(ltp: Decimal, time: DateTime<Utc>) -> Tick {
+        Tick {
+            instrument: infy(),
+            ltp,
+            volume: None,
+            time,
+        }
     }
 
-    #[tokio::test]
-    async fn market_and_slm_fill_at_the_last_price_never_the_requests() {
-        struct At(Decimal);
-        impl LastPrice for At {
-            fn last_price(&self, _: &InstrumentKey) -> Option<Decimal> {
-                Some(self.0)
+    /// Hands the broker its bus's next tick, as its task would.
+    async fn trade(paper: &PaperBroker, ltp: Decimal, time: DateTime<Utc>) {
+        let tick = tick(ltp, time);
+        paper.bus.publish(tick.clone());
+        paper.on_tick(paper.bus.published(), &tick).await;
+    }
+
+    async fn saved_in(store: Arc<dyn PaperStore>, now: DateTime<Utc>) -> Arc<PaperBroker> {
+        let clock = Clock::at(now);
+        PaperBroker::load(Arc::default(), hours(), store, clock)
+            .await
+            .unwrap()
+    }
+
+    /// A store that can fail or dawdle.
+    struct Flaky {
+        store: Store,
+        failures: AtomicUsize,
+        slow: Duration,
+    }
+
+    impl Flaky {
+        fn new(failures: usize, slow: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                store: Store::open_in_memory().unwrap(),
+                failures: AtomicUsize::new(failures),
+                slow,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PaperStore for Flaky {
+        async fn load_paper(
+            &self,
+            since: DateTime<Utc>,
+        ) -> StoreResult<(Vec<PaperOrder>, Vec<PaperPosition>)> {
+            self.store.load_paper(since).await
+        }
+        async fn save_paper(
+            &self,
+            orders: Vec<PaperOrder>,
+            positions: Vec<PaperPosition>,
+        ) -> StoreResult<()> {
+            if self.failures.load(Ordering::SeqCst) > 0 {
+                self.failures.fetch_sub(1, Ordering::SeqCst);
+                return Err(StoreError::Task("disk full".into()));
             }
+            self.store.save_paper(orders, positions).await?;
+            tokio::time::sleep(self.slow).await;
+            Ok(())
         }
-        for order_type in [OrderType::Market, OrderType::StopLossMarket] {
-            let req = OrderRequest {
-                order_type,
-                trigger_price: Some(dec!(90000)),
-                ..buy(5, dec!(90000))
-            };
-            let paper = PaperBroker::new(Arc::new(At(dec!(200))));
-            paper.place_order(&OrderTag::new(), &req).await.unwrap();
-            let book = paper.orders().await.unwrap();
-            assert_eq!(book[0].average_price, Some(dec!(200)));
-            // No last price: rejected, not filled at the request's.
-            let paper = PaperBroker::default();
-            let refused = paper.place_order(&OrderTag::new(), &req).await;
-            assert!(matches!(refused, Err(BrokerError::Rejected(_))));
-            assert!(paper.orders().await.unwrap().is_empty());
+        async fn paper_order_by_tag(&self, tag: &OrderTag) -> StoreResult<Option<BrokerOrderId>> {
+            self.store.paper_order_by_tag(tag).await
         }
     }
 
     #[tokio::test]
-    async fn emits_a_complete_update() {
-        let paper = PaperBroker::default();
-        let mut rx = paper.order_updates();
-        let id = OrderTag::new();
-        let broker_id = paper.place_order(&id, &buy(5, dec!(200))).await.unwrap();
-        let u = rx.try_recv().unwrap();
-        assert_eq!(u.tag, Some(id));
-        assert_eq!(u.broker_order_id, broker_id);
-        assert_eq!(u.status, OrderStatus::Complete);
-        assert_eq!(u.filled_quantity, 5);
-        assert_eq!(u.average_price, Some(dec!(200)));
+    async fn a_restart_keeps_orders_positions_and_tags() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let paper = saved_in(store.clone(), t(10, 0, 0)).await;
+        let (bought, stop) = (OrderTag::new(), OrderTag::new());
+        let mut nrml = buy(75, dec!(101));
+        nrml.product = Product::Nrml;
+        let first = paper.place_order(&bought, &nrml).await.unwrap();
+        trade(&paper, dec!(100), t(10, 0, 1)).await;
+        let sl = OrderRequest {
+            order_type: OrderType::StopLoss,
+            trigger_price: Some(dec!(102)),
+            ..buy(5, dec!(103))
+        };
+        let second = paper.place_order(&stop, &sl).await.unwrap();
+        trade(&paper, dec!(104), t(10, 0, 2)).await;
+        paper.flush().await;
+
+        let again = saved_in(store.clone(), t(10, 5, 0)).await;
+        assert_eq!(again.orders().await.unwrap(), paper.orders().await.unwrap());
+        let positions = again.positions().await.unwrap();
+        assert_eq!(positions, paper.positions().await.unwrap());
+        assert_eq!(positions[0].net_quantity, 75);
+        let key = (infy(), Product::Nrml);
+        let last = again.state.lock().await.book.position(&key).cloned();
+        assert_eq!(last.unwrap().last_price, Some(dec!(104)));
+        // Already triggered: the limit alone decides now.
+        trade(&again, dec!(101), t(10, 5, 1)).await;
+        let orders = again.orders().await.unwrap();
+        assert_eq!(orders[1].average_price, Some(dec!(103)));
+        assert_eq!(again.place_order(&stop, &sl).await.unwrap(), second);
+
+        // Days later the book is empty and the tags are still known.
+        let later = saved_in(store, at(28, 10, 0, 0)).await;
+        assert_eq!(later.find_tag(&bought).await.unwrap(), Some(first.clone()));
+        assert_eq!(later.place_order(&bought, &nrml).await.unwrap(), first);
+        assert_eq!(later.find_tag(&OrderTag::new()).await.unwrap(), None);
+        let shown = later.orders().await.unwrap();
+        assert!(shown.iter().all(|o| o.tag.is_none()), "{shown:?}");
     }
 
     #[tokio::test]
-    async fn modify_and_cancel_reject_until_orders_can_rest() {
-        let paper = PaperBroker::default();
-        let id = OrderTag::new();
-        let broker_id = paper.place_order(&id, &buy(1, dec!(1))).await.unwrap();
-        let err = paper.modify_order(&broker_id, &buy(2, dec!(1))).await;
-        assert!(matches!(err, Err(BrokerError::Rejected(m)) if m == "order is not open"));
-        assert!(paper.cancel_order(&broker_id).await.is_err());
+    async fn flush_saves_last_prices() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let paper = saved_in(store.clone(), t(10, 0, 0)).await;
+        let req = buy(5, dec!(100));
+        paper.place_order(&OrderTag::new(), &req).await.unwrap();
+        trade(&paper, dec!(99), t(10, 0, 1)).await;
+        trade(&paper, dec!(97), t(10, 0, 2)).await;
+        let last = async || {
+            let (_, positions) = store.load_paper(t(9, 0, 0)).await.unwrap();
+            positions[0].last_price
+        };
+        // A price alone is not worth a write per tick.
+        assert_eq!(last().await, Some(dec!(99)));
+        paper.flush().await;
+        assert_eq!(last().await, Some(dec!(97)));
+    }
+
+    #[tokio::test]
+    async fn an_update_goes_out_only_once_its_row_is_saved() {
+        let store = Flaky::new(0, Duration::ZERO);
+        let paper = saved_in(store.clone(), t(10, 0, 0)).await;
+        let (tag, req) = (OrderTag::new(), buy(5, dec!(100)));
+        let id = paper.place_order(&tag, &req).await.unwrap();
+        let mut updates = paper.order_updates();
+        store.failures.store(1, Ordering::SeqCst);
+        trade(&paper, dec!(99), t(10, 0, 1)).await;
+        let shown = paper.orders().await.unwrap();
+        assert_eq!(shown[0].status, OrderStatus::Complete);
+        assert!(updates.try_recv().is_err());
+
+        paper.on_clock(false).await;
+        let update = updates.try_recv().unwrap();
+        assert_eq!(update.broker_order_id, id);
+        assert_eq!(update.status, OrderStatus::Complete);
+        assert_eq!(update.average_price, Some(dec!(100)));
+        assert!(updates.try_recv().is_err());
+        let (orders, positions) = store.load_paper(t(9, 0, 0)).await.unwrap();
+        assert_eq!(orders[0].order.status, OrderStatus::Complete);
+        assert_eq!(positions[0].position.net_quantity, 5);
+    }
+
+    #[tokio::test]
+    async fn an_order_that_cannot_be_saved_is_not_placed() {
+        let store = Flaky::new(1, Duration::ZERO);
+        let paper = saved_in(store, t(10, 0, 0)).await;
+        let tag = OrderTag::new();
+        let refused = paper.place_order(&tag, &buy(5, dec!(100))).await;
+        assert!(matches!(refused, Err(BrokerError::Rejected(_))));
+        assert_eq!(paper.orders().await.unwrap(), []);
+        assert!(paper.place_order(&tag, &buy(5, dec!(100))).await.is_ok());
+        assert_eq!(paper.orders().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_midway_leaves_one_book() {
+        let store = Flaky::new(0, Duration::from_millis(50));
+        let paper = saved_in(store.clone(), t(10, 0, 0)).await;
+        let (tag, req) = (OrderTag::new(), buy(5, dec!(100)));
+        // The app hangs up while the order is being saved.
+        let place = paper.place_order(&tag, &req);
+        let hung_up = tokio::time::timeout(Duration::from_millis(10), place).await;
+        assert!(hung_up.is_err());
+        let shown = paper.orders().await.unwrap();
+        let (saved, _) = store.load_paper(t(9, 0, 0)).await.unwrap();
+        assert_eq!((shown.len(), saved.len()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn placing_and_cancelling_send_updates() {
+        let paper = PaperBroker::detached(hours(), t(10, 0, 0));
+        let mut updates = paper.order_updates();
+        let tag = OrderTag::new();
+        let id = paper.place_order(&tag, &buy(5, dec!(100))).await.unwrap();
+        paper.modify_order(&id, &buy(6, dec!(100))).await.unwrap();
+        paper.cancel_order(&id).await.unwrap();
+        for status in [OrderStatus::Open, OrderStatus::Open, OrderStatus::Cancelled] {
+            let u = updates.try_recv().unwrap();
+            assert_eq!((u.status, u.tag), (status, Some(tag)));
+        }
+        assert_eq!(paper.orders().await.unwrap()[0].request.quantity, 6);
+    }
+
+    #[tokio::test]
+    async fn concurrent_places_with_one_tag_make_one_order() {
+        let paper = PaperBroker::detached(hours(), t(10, 0, 0));
+        let (tag, req) = (OrderTag::new(), buy(5, dec!(100)));
+        let (a, b) = tokio::join!(paper.place_order(&tag, &req), paper.place_order(&tag, &req));
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert_eq!(paper.orders().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fill_and_a_cancel_at_once_leave_one_outcome() {
+        for _ in 0..50 {
+            let paper = PaperBroker::detached(hours(), t(10, 0, 0));
+            let req = buy(5, dec!(100));
+            let id = paper.place_order(&OrderTag::new(), &req).await.unwrap();
+            let other = paper.clone();
+            let fill = tokio::spawn(async move { trade(&other, dec!(99), t(10, 0, 1)).await });
+            let cancelled = paper.cancel_order(&id).await.is_ok();
+            fill.await.unwrap();
+            let filled = paper.orders().await.unwrap()[0].status == OrderStatus::Complete;
+            let held = !paper.positions().await.unwrap().is_empty();
+            assert_eq!((filled, held), (!cancelled, !cancelled));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_tick_after_a_sleep_closes_nothing_at_its_price() {
+        let paper = PaperBroker::detached(hours(), t(15, 0, 0));
+        let req = OrderRequest {
+            order_type: OrderType::Market,
+            price: None,
+            ..buy(10, dec!(0))
+        };
+        paper.place_order(&OrderTag::new(), &req).await.unwrap();
+        trade(&paper, dec!(100), t(15, 0, 1)).await;
+        paper.clock.set(t(15, 15, 0));
+        paper.on_clock(false).await;
+        // The laptop sleeps until Monday.
+        paper.clock.set(at(28, 9, 20, 0));
+        trade(&paper, dec!(150), at(28, 9, 20, 0)).await;
+        let own = paper.orders().await.unwrap();
+        assert_eq!(own[0].average_price, Some(dec!(100)));
+        assert_eq!(paper.positions().await.unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn the_live_tasks_follow_the_bus() {
+        let bus = Arc::new(FeedBus::default());
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let clock = Clock::at(t(10, 0, 0));
+        let paper = PaperBroker::load(bus.clone(), hours(), store, clock);
+        let paper = paper.await.unwrap();
+        paper.start();
+        let req = buy(5, dec!(100));
+        paper.place_order(&OrderTag::new(), &req).await.unwrap();
+        bus.publish(tick(dec!(99), t(10, 0, 1)));
+        paper.caught_up(bus.published()).await;
+        let shown = paper.orders().await.unwrap();
+        assert_eq!(shown[0].status, OrderStatus::Complete);
     }
 
     #[test]
     fn plugin_offers_orders_only_and_is_logged_in() {
-        let plugin = PaperPlugin::new(Arc::new(PaperBroker::default()));
+        let plugin = PaperPlugin::new(PaperBroker::detached(hours(), t(10, 0, 0)));
         let caps = plugin.capabilities();
         assert!(caps.orders && !caps.live_data && !caps.history);
         assert_eq!(plugin.session_status(), SessionStatus::LoggedIn);

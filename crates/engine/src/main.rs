@@ -26,7 +26,8 @@ use prism_broker_dhan::{DhanConfig, DhanPlugin};
 use prism_broker_nuvama::NuvamaPlugin;
 use prism_core::*;
 use prism_oms::{
-    ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperPlugin, Placed, RiskLimits,
+    ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperHours, PaperPlugin, Placed,
+    RiskLimits,
 };
 use prism_secrets::{ExposeSecret, KeychainStore, SecretName, SecretStore, SecretString, names};
 use prism_symbols::Symbols;
@@ -250,24 +251,24 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(store.clone()),
         hours.clone(),
     );
-    let replay = replay::Replay::new(Arc::new(store.clone()), hours.clone());
+    let paper_hours = PaperHours::new(hours.clone(), |key| {
+        prism_symbols::expiry_in_symbol(&key.symbol)
+    });
+    let replay = replay::Replay::new(Arc::new(store.clone()), hours.clone(), paper_hours.clone());
     // The live ticks' feed bus; a replay has one of its own.
     let bus = Arc::new(prism_feed::FeedBus::default());
     let live = nuvama.market_data().expect("Nuvama was given a feed");
     tokio::spawn(feed::publish(live.ticks(), bus.clone()));
     tokio::spawn(history.clone().build(bus.subscribe("candle builder")));
+    let paper = PaperBroker::open(bus.clone(), paper_hours, Arc::new(store.clone())).await?;
     let prices = Arc::new(prism_feed::OrderPrices::new(bus, move |key, now| {
         hours.in_session(key, now)
     }));
     let registry = Registry::new(vec![
-        Arc::new(PaperPlugin::new(Arc::new(PaperBroker::new(prices.clone())))),
+        Arc::new(PaperPlugin::new(paper.clone())),
         Arc::new(dhan),
         nuvama.clone(),
     ]);
-    let paper = registry
-        .get(prism_oms::PAPER_ID)
-        .and_then(|p| p.execution())
-        .expect("paper always has an execution broker");
     let oms = Oms::new(paper.clone(), limits)
         .with_prices(prices)
         .with_tradability(Arc::new(symbols.clone()));
@@ -297,11 +298,12 @@ async fn main() -> anyhow::Result<()> {
         replay,
     });
     let st = state.clone();
+    let paper_book = paper.clone();
     tokio::spawn(feed::keep_subscribed(live, args.watch, move || {
         (
             st.nuvama.session_status(),
             // Live prices go on for these while a replay runs.
-            feed::order_brokers(st.oms.usual_broker(), paper.clone()),
+            feed::order_brokers(st.oms.usual_broker(), paper_book.clone()),
         )
     }));
 
@@ -331,6 +333,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         })
         .await?;
+    paper.flush().await;
     Ok(())
 }
 
@@ -635,7 +638,7 @@ mod tests {
     }
 
     pub(crate) fn state(key: &str) -> AppState {
-        let paper = Arc::new(PaperBroker::default());
+        let paper = replay::tests::paper();
         let oms = Oms::new(paper.clone(), RiskLimits::default());
         let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
         let active = tokio::sync::Mutex::new(ActiveBroker::restore(
