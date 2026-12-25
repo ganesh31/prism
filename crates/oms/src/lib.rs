@@ -13,7 +13,7 @@ mod pnl;
 mod risk;
 mod trades;
 
-pub use active::{ActiveBroker, ActiveError, BrokerSettings, Switch};
+pub use active::{ActiveBroker, ActiveError, BrokerChange, BrokerSettings, Switch};
 pub use paper::{
     DayTimes, PAPER_ID, PaperBroker, PaperHours, PaperPlugin, REPLAY_ID, ReplayDay, paper_day,
 };
@@ -121,7 +121,8 @@ pub struct Oms {
     /// Read by each place, modify and cancel from picking its broker to the
     /// broker's answer, retries included, so a replay cannot start midway.
     in_flight: AsyncRwLock<()>,
-    limits: RiskLimits,
+    /// Changed while the engine runs; each check reads them once.
+    limits: RwLock<RiskLimits>,
     /// Values MARKET and SL-M orders for the order-value limit.
     prices: Arc<dyn LastPrice>,
     halted: AtomicBool,
@@ -139,7 +140,7 @@ impl Oms {
                 replay: None,
             }),
             in_flight: AsyncRwLock::default(),
-            limits,
+            limits: RwLock::new(limits),
             prices: Arc::new(NoPrices),
             halted: AtomicBool::new(false),
             read_deadline: READ_DEADLINE,
@@ -164,7 +165,18 @@ impl Oms {
         };
         let listed = self.tradability.as_ref();
         let lot_size = listed.and_then(|t| t.lot_size(&req.instrument));
-        self.limits.check(req, last_price, lot_size)
+        self.limits().check(req, last_price, lot_size)
+    }
+
+    pub fn limits(&self) -> RiskLimits {
+        let limits = self.limits.read().unwrap_or_else(PoisonError::into_inner);
+        limits.clone()
+    }
+
+    /// Puts `limits` in force from the next order or modify on. Orders
+    /// already with a broker stay as they are.
+    pub fn set_limits(&self, limits: RiskLimits) {
+        *self.limits.write().unwrap_or_else(PoisonError::into_inner) = limits;
     }
 
     /// Refuses new orders for instruments the symbol master does not list,
@@ -1146,6 +1158,21 @@ mod tests {
         assert!(matches!(
             oms.modify("sandbox", &id, &more).await,
             Err(OmsError::Risk(RiskError::NoPrice))
+        ));
+    }
+
+    #[tokio::test]
+    async fn new_limits_apply_to_the_next_order() {
+        let oms = Oms::new(Resting::new("sandbox"), RiskLimits::default());
+        oms.submit(&limit_buy(10, dec!(100)), None).await.unwrap();
+        oms.set_limits(RiskLimits {
+            max_quantity: 5,
+            ..RiskLimits::default()
+        });
+        let refused = oms.submit(&limit_buy(10, dec!(100)), None).await;
+        assert!(matches!(
+            refused,
+            Err(OmsError::Risk(RiskError::Quantity { qty: 10, max: 5 }))
         ));
     }
 

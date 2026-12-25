@@ -1,0 +1,35 @@
+info:
+  name: Write the same limits back
+  type: http
+  seq: 2
+
+http:
+  method: PUT
+  url: "{{baseUrl}}/api/v1/settings"
+  body:
+    type: json
+    data: |-
+      { "risk": {{riskLimits}} }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("nothing changed", () => {
+          expect(res.body.data.risk).to.deep.equal(JSON.parse(bru.getVar("riskLimits")));
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

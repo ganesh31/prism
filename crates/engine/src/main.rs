@@ -13,6 +13,7 @@ mod login;
 mod orders;
 mod replay;
 mod secrets_cmd;
+mod settings;
 mod symbol_master;
 
 use axum::{
@@ -42,10 +43,11 @@ use std::sync::Arc;
 struct AppState {
     oms: Oms,
     symbols: Symbols,
-    /// Read and changed through the settings API (P-19); async because a
-    /// switch first counts the orders it would leave behind.
-    #[allow(dead_code)]
+    /// Read and changed through the settings API; async because a switch
+    /// first counts the orders it would leave behind.
     active: tokio::sync::Mutex<ActiveBroker>,
+    /// Saves the risk limits.
+    store: prism_store::Store,
     api_key: SecretString,
     /// The keychain: the Nuvama callback stores the new session in it.
     secrets: Arc<dyn SecretStore>,
@@ -293,6 +295,7 @@ async fn main() -> anyhow::Result<()> {
         oms,
         symbols,
         active: tokio::sync::Mutex::new(active),
+        store,
         api_key,
         secrets,
         nuvama,
@@ -325,7 +328,14 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/replay",
             post(replay::control).get(replay::progress),
         )
-        .route("/api/v1/killswitch", post(kill_switch))
+        .route(
+            "/api/v1/killswitch",
+            post(kill_switch).get(kill_switch_state),
+        )
+        .route(
+            "/api/v1/settings",
+            get(settings::read).put(settings::change),
+        )
         .route(
             "/api/v1/login/{broker}",
             post(login::start).get(login::progress),
@@ -601,6 +611,18 @@ async fn search(
     )
 }
 
+async fn kill_switch_state(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
+    if !authorized(&st, &headers, None) {
+        return unauthorized();
+    }
+    halted(&st)
+}
+
+fn halted(st: &AppState) -> orders::Answer {
+    let body = json!({ "status": "success", "halted": st.oms.is_halted() });
+    (StatusCode::OK, Json(body))
+}
+
 #[derive(Deserialize)]
 struct KillBody {
     halt: bool,
@@ -620,10 +642,7 @@ async fn kill_switch(
     } else {
         st.oms.resume()
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "status": "success", "halted": st.oms.is_halted() })),
-    )
+    halted(&st)
 }
 
 #[cfg(test)]
@@ -673,6 +692,7 @@ mod tests {
             oms,
             symbols: Symbols::default(),
             active,
+            store: prism_store::Store::open_in_memory().unwrap(),
             api_key: SecretString::from(key),
             secrets: Arc::new(MemoryStore::default()),
             nuvama: Arc::new(NuvamaPlugin::new(None, None)),

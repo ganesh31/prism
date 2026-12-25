@@ -1,0 +1,38 @@
+info:
+  name: Read the settings
+  type: http
+  seq: 1
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/settings"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        const { risk, broker } = res.body.data;
+        bru.setVar("riskLimits", JSON.stringify(risk));
+        test("the four limits and where orders go", () => {
+          expect(risk.max_quantity).to.be.a("number");
+          expect(risk.max_lots).to.be.a("number");
+          expect(risk.max_order_value).to.be.a("string");
+          expect(risk.max_futures_value).to.be.a("string");
+          expect(broker.paper_mode).to.be.a("boolean");
+          expect(broker.orders_to).to.equal("paper");
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

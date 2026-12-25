@@ -81,6 +81,20 @@ impl RiskError {
 }
 
 impl RiskLimits {
+    /// Refuses a limit that would refuse every order.
+    pub fn validate(&self) -> Result<(), String> {
+        let limits = [
+            ("max_quantity", self.max_quantity.into()),
+            ("max_lots", self.max_lots.into()),
+            ("max_order_value", self.max_order_value),
+            ("max_futures_value", self.max_futures_value),
+        ];
+        match limits.iter().find(|(_, limit)| *limit <= Decimal::ZERO) {
+            Some((name, _)) => Err(format!("{name} must be above zero")),
+            None => Ok(()),
+        }
+    }
+
     /// `last_price` values MARKET and SL-M orders. `lot_size` is `None` for
     /// a contract the symbol master does not list.
     pub fn check(
@@ -147,6 +161,46 @@ mod tests {
     use crate::testing::limit_buy;
     use prism_core::{Exchange, InstrumentKey};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn limits_must_be_above_zero() {
+        let ok = RiskLimits::default();
+        assert_eq!(ok.validate(), Ok(()));
+        let bad = [
+            (
+                "max_quantity",
+                RiskLimits {
+                    max_quantity: 0,
+                    ..ok.clone()
+                },
+            ),
+            (
+                "max_lots",
+                RiskLimits {
+                    max_lots: 0,
+                    ..ok.clone()
+                },
+            ),
+            (
+                "max_order_value",
+                RiskLimits {
+                    max_order_value: dec!(-1),
+                    ..ok.clone()
+                },
+            ),
+            (
+                "max_futures_value",
+                RiskLimits {
+                    max_futures_value: dec!(0),
+                    ..ok
+                },
+            ),
+        ];
+        for (name, limits) in bad {
+            let err = limits.validate().unwrap_err();
+            assert!(err.contains(name), "{name}: {err}");
+        }
+    }
 
     const OPTION: &str = "NIFTY29DEC2624000CE";
     const FUTURE: &str = "NIFTY29DEC26FUT";
