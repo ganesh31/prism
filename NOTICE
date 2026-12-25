@@ -28,8 +28,8 @@ This project adapts broker field mappings and API conventions from:
   square-off, the expiry settlement and catching up after time off, from
   sandbox/order_manager.py, sandbox/squareoff_manager.py,
   sandbox/position_manager.py, sandbox/catch_up_processor.py and
-  services/contract_session.py), and the whole-lot
-  check in crates/oms (prism-oms, from sandbox/order_manager.py).
+  services/contract_session.py), and the whole-lot check in
+  crates/oms/src/risk.rs (prism-oms, from sandbox/order_manager.py).
   Reference commits: 166c16a (order, segment and product mappings),
   cc07ae8 (the paper broker and the whole-lot check) and 701f303 (modify-order payload, from
   broker/dhan_sandbox/mapping/transform_data.py; the Nuvama login,

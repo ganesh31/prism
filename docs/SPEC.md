@@ -354,7 +354,7 @@ The order limits are checked on every new order and every modify, before anythin
 
 - Limits are set in the app’s settings and stored by the engine; changing one while the kill switch is on does not turn it off.
 - **Whole lots:** an F&O quantity that is not a multiple of the lot size is refused with `invalid_request`, as in OpenAlgo's sandbox. A contract the symbol master does not list (traded in a replay, or placed outside Prism and modified in it) has no known lot size: 5,000 units is its quantity limit.
-- A rejected order returns the limit's name, the value and the cap (`limit`, `value` and `cap` beside `code`), shown in the app’s toast.
+- An order over a limit returns the limit's name, the value and the cap (`limit`, `value` and `cap` beside `code`), shown in the app’s toast.
 - Market and SL-M orders with no known last price are rejected.
 
 **Kill switch**

@@ -17,7 +17,7 @@ http:
         "pricetype": "LIMIT",
         "product": "NRML",
         "quantity": "{{futureTwoLots}}",
-        "price": "24000"
+        "price": "{{futureOverPrice}}"
       }
   auth:
     type: apikey
