@@ -125,47 +125,26 @@ impl ActiveBroker {
         }
     }
 
-    /// Whether `change` can be made. Changes nothing.
-    pub fn check(&self, change: &BrokerChange) -> Result<(), ActiveError> {
-        self.next(change).map(|_| ())
-    }
-
-    /// How many orders at the current broker would leave Prism's view with
-    /// `change`; the app warns while that is not 0. Changes nothing.
-    pub async fn preview(&self, change: &BrokerChange, oms: &Oms) -> Result<usize, ActiveError> {
-        self.left_behind(&self.next(change)?, oms).await
-    }
-
-    /// Makes `change` and saves it. While paper mode is on, orders go to
-    /// paper, whichever broker is active.
-    pub fn set(&mut self, change: &BrokerChange, oms: &Oms) -> Result<Switch, ActiveError> {
-        self.saved = self.next(change)?;
-        let switch = self.apply(oms);
-        self.persist()?;
-        Ok(switch)
-    }
-
-    /// The choice after `change`, whose active broker must be usable now.
-    fn next(&self, change: &BrokerChange) -> Result<BrokerSettings, ActiveError> {
+    /// The choice after `change`, for [`Self::preview`] and [`Self::set`].
+    /// Changes nothing. Its active broker must be logged in, except to turn
+    /// paper mode on beside the broker already saved.
+    pub fn check(&self, change: &BrokerChange) -> Result<BrokerSettings, ActiveError> {
         let mut next = self.saved.clone();
-        if let Some(id) = &change.active {
-            self.usable(id)?;
-            next.active = Some(id.clone());
-        }
         if let Some(on) = change.paper_mode {
             next.paper_mode = on;
+        }
+        if let Some(id) = &change.active {
+            if !(next.paper_mode && self.saved.active.as_ref() == Some(id)) {
+                self.usable(id)?;
+            }
+            next.active = Some(id.clone());
         }
         Ok(next)
     }
 
-    fn persist(&self) -> Result<(), ActiveError> {
-        match &self.save {
-            Some(save) => save(&self.saved).map_err(ActiveError::Save),
-            None => Ok(()),
-        }
-    }
-
-    async fn left_behind(&self, next: &BrokerSettings, oms: &Oms) -> Result<usize, ActiveError> {
+    /// How many orders at the current broker would leave Prism's view with
+    /// `next`; the app warns while that is not 0. Changes nothing.
+    pub async fn preview(&self, next: &BrokerSettings, oms: &Oms) -> Result<usize, ActiveError> {
         let current = oms.usual_broker().id();
         let next = self.target(next).map_or(current, |b| b.id());
         if next == current {
@@ -174,6 +153,23 @@ impl ActiveBroker {
         oms.open_orders()
             .await
             .map_err(|e| ActiveError::Orders(e.to_string()))
+    }
+
+    /// Applies and saves a choice that [`Self::check`] allowed. If its
+    /// broker has logged out since, orders go to paper until you log in, as
+    /// for any saved broker. In paper mode they go to paper too.
+    pub fn set(&mut self, next: BrokerSettings, oms: &Oms) -> Result<Switch, ActiveError> {
+        self.saved = next;
+        let switch = self.apply(oms);
+        self.persist()?;
+        Ok(switch)
+    }
+
+    fn persist(&self) -> Result<(), ActiveError> {
+        match &self.save {
+            Some(save) => save(&self.saved).map_err(ActiveError::Save),
+            None => Ok(()),
+        }
     }
 
     /// Where orders go under `s`: the active broker if it is usable and
@@ -335,6 +331,24 @@ mod tests {
         }
     }
 
+    fn set(
+        active: &mut ActiveBroker,
+        change: &BrokerChange,
+        oms: &Oms,
+    ) -> Result<Switch, ActiveError> {
+        let next = active.check(change)?;
+        active.set(next, oms)
+    }
+
+    async fn preview(
+        active: &ActiveBroker,
+        change: &BrokerChange,
+        oms: &Oms,
+    ) -> Result<usize, ActiveError> {
+        let next = active.check(change)?;
+        active.preview(&next, oms).await
+    }
+
     type Row = Arc<Mutex<Option<BrokerSettings>>>;
 
     /// A stand-in for the settings row, and a saver that writes to it.
@@ -353,19 +367,19 @@ mod tests {
         let mut active = ActiveBroker::restore(w.registry, BrokerSettings::default(), &w.oms);
         assert_eq!(w.oms.broker().id(), "paper", "no active broker means paper");
         assert_eq!(
-            active.set(&to("feed"), &w.oms),
+            set(&mut active, &to("feed"), &w.oms),
             Err(ActiveError::NoOrders("feed".into()))
         );
         assert_eq!(
-            active.set(&to("paper"), &w.oms),
+            set(&mut active, &to("paper"), &w.oms),
             Err(ActiveError::PaperIsAMode)
         );
         assert_eq!(
-            active.set(&to("gone"), &w.oms),
+            set(&mut active, &to("gone"), &w.oms),
             Err(ActiveError::UnknownBroker("gone".into()))
         );
         assert!(matches!(
-            active.set(&to("expired"), &w.oms),
+            set(&mut active, &to("expired"), &w.oms),
             Err(ActiveError::NotLoggedIn {
                 status: SessionStatus::Expired,
                 ..
@@ -377,7 +391,7 @@ mod tests {
             "refusals change nothing"
         );
 
-        let switch = active.set(&to("sandbox"), &w.oms).unwrap();
+        let switch = set(&mut active, &to("sandbox"), &w.oms).unwrap();
         assert_eq!(
             switch,
             Switch {
@@ -400,13 +414,16 @@ mod tests {
         w.sandbox.add_outside_order(limit_buy(2, dec!(10)));
 
         // The warning comes before the switch, and changes nothing.
-        assert_eq!(active.preview(&to("other"), &w.oms).await.unwrap(), 2);
-        assert_eq!(active.preview(&to("sandbox"), &w.oms).await.unwrap(), 0);
-        assert_eq!(active.preview(&paper_mode(true), &w.oms).await.unwrap(), 2);
-        assert!(active.preview(&to("feed"), &w.oms).await.is_err());
+        assert_eq!(preview(&active, &to("other"), &w.oms).await.unwrap(), 2);
+        assert_eq!(preview(&active, &to("sandbox"), &w.oms).await.unwrap(), 0);
+        assert_eq!(
+            preview(&active, &paper_mode(true), &w.oms).await.unwrap(),
+            2
+        );
+        assert!(preview(&active, &to("feed"), &w.oms).await.is_err());
         assert_eq!(w.oms.broker().id(), "sandbox");
 
-        active.set(&to("other"), &w.oms).unwrap();
+        set(&mut active, &to("other"), &w.oms).unwrap();
         assert!(
             w.oms.orders().await.unwrap().rows.is_empty(),
             "sandbox orders leave the view"
@@ -428,7 +445,7 @@ mod tests {
             paper_mode: false,
         };
         let mut active = ActiveBroker::restore(w.registry, saved, &w.oms).with_saver(save);
-        let switch = active.set(&paper_mode(true), &w.oms).unwrap();
+        let switch = set(&mut active, &paper_mode(true), &w.oms).unwrap();
         assert_eq!(
             switch,
             Switch {
@@ -441,7 +458,7 @@ mod tests {
         assert_eq!(w.oms.orders().await.unwrap().rows[0].broker, "paper");
 
         // Picking another broker in paper mode saves it but keeps paper.
-        active.set(&to("other"), &w.oms).unwrap();
+        set(&mut active, &to("other"), &w.oms).unwrap();
         assert_eq!(w.oms.broker().id(), "paper");
         let written = row.lock().unwrap().clone().unwrap();
         assert_eq!(
@@ -452,7 +469,7 @@ mod tests {
             }
         );
 
-        active.set(&paper_mode(false), &w.oms).unwrap();
+        set(&mut active, &paper_mode(false), &w.oms).unwrap();
         assert_eq!(w.oms.broker().id(), "other");
     }
 
@@ -473,13 +490,31 @@ mod tests {
             active: Some("sandbox".into()),
             paper_mode: Some(false),
         };
-        let switch = active.set(&both, &w.oms).unwrap();
+        let switch = set(&mut active, &both, &w.oms).unwrap();
         assert_eq!((switch.previous, switch.current), ("paper", "sandbox"));
         let once = BrokerSettings {
             active: Some("sandbox".into()),
             paper_mode: false,
         };
         assert_eq!(*saves.lock().unwrap(), [once]);
+    }
+
+    #[test]
+    fn paper_mode_can_be_turned_on_with_the_logged_out_broker_named() {
+        let w = world();
+        w.sandbox_session.set(SessionStatus::Expired);
+        let saved = BrokerSettings {
+            active: Some("sandbox".into()),
+            paper_mode: false,
+        };
+        let active = ActiveBroker::restore(w.registry, saved, &w.oms);
+        let change = |id: &str, paper_mode| BrokerChange {
+            active: Some(id.into()),
+            paper_mode: Some(paper_mode),
+        };
+        assert!(active.check(&change("sandbox", true)).is_ok());
+        assert!(active.check(&change("sandbox", false)).is_err());
+        assert!(active.check(&change("expired", true)).is_err());
     }
 
     #[test]
@@ -497,8 +532,8 @@ mod tests {
         assert_eq!(*row.lock().unwrap(), None, "restore never saves");
 
         // Another change keeps the logged-out broker in the saved row.
-        active.set(&paper_mode(true), &w.oms).unwrap();
-        active.set(&paper_mode(false), &w.oms).unwrap();
+        set(&mut active, &paper_mode(true), &w.oms).unwrap();
+        set(&mut active, &paper_mode(false), &w.oms).unwrap();
         assert_eq!(
             row.lock().unwrap().as_ref().unwrap().active.as_deref(),
             Some("sandbox")
@@ -516,7 +551,7 @@ mod tests {
         let mut active =
             ActiveBroker::restore(w.registry.clone(), BrokerSettings::default(), &w.oms)
                 .with_saver(save);
-        active.set(&to("sandbox"), &w.oms).unwrap();
+        set(&mut active, &to("sandbox"), &w.oms).unwrap();
         let json = serde_json::to_string(row.lock().unwrap().as_ref().unwrap()).unwrap();
         let loaded: BrokerSettings = serde_json::from_str(&json).unwrap();
         let fresh = Oms::new(paper(), RiskLimits::default());
@@ -533,7 +568,7 @@ mod tests {
         let mut active = ActiveBroker::restore(w.registry, BrokerSettings::default(), &w.oms)
             .with_saver(|_| Err("disk full".into()));
         assert_eq!(
-            active.set(&to("sandbox"), &w.oms),
+            set(&mut active, &to("sandbox"), &w.oms),
             Err(ActiveError::Save("disk full".into()))
         );
         assert_eq!(

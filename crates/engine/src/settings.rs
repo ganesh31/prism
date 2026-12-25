@@ -113,18 +113,23 @@ async fn make(st: &AppState, change: SettingsChange) -> Result<Answer, Answer> {
     if let Some(limits) = &limits {
         limits.validate().map_err(invalid)?;
     }
+    // Checked once, so nothing below can refuse after a part has changed.
+    let next = change.broker.map(|broker| active.check(&broker));
+    let next = next.transpose().map_err(|e| refused(&e))?;
     // New orders wait while this is held, so none reaches the old broker
     // after its open orders are counted.
     let mut _quiet = None;
-    if let Some(broker) = &change.broker {
-        active.check(broker).map_err(|e| refused(&e))?;
-        let Some(quiet) = st.oms.quiesce().await else {
-            let message = "an order is still waiting for its broker's answer: try again shortly";
-            return Err(unavailable(message));
-        };
-        _quiet = Some(quiet);
+    if let Some(next) = &next {
+        _quiet = st.oms.quiesce().await;
+        // With `confirm`, not even an order that never gets an answer keeps
+        // you at its broker. It stays there.
         if !change.confirm {
-            let open = active.preview(broker, &st.oms).await;
+            if _quiet.is_none() {
+                return Err(unavailable(
+                    "an order is still waiting for its broker's answer: try again shortly, or send confirm to switch anyway",
+                ));
+            }
+            let open = active.preview(next, &st.oms).await;
             match open.map_err(|e| refused(&e))? {
                 0 => {}
                 open => return Err(open_orders(open, st.oms.usual_broker().id())),
@@ -139,8 +144,8 @@ async fn make(st: &AppState, change: SettingsChange) -> Result<Answer, Answer> {
             Err(e) => return Err(not_saved(format!("risk limits not changed: {e}"))),
         }
     }
-    if let Some(broker) = &change.broker {
-        active.set(broker, &st.oms).map_err(|e| refused(&e))?;
+    if let Some(next) = next {
+        active.set(next, &st.oms).map_err(|e| refused(&e))?;
     }
     Ok(current(st, &active))
 }
@@ -178,6 +183,10 @@ mod tests {
     struct Sandbox(Arc<Inner>);
 
     struct Inner {
+        id: &'static str,
+        session: Mutex<SessionStatus>,
+        /// Places never get an answer.
+        hung: Mutex<bool>,
         orders: Mutex<Vec<OrderRequest>>,
         /// How long the order book takes, or `None` if it cannot be read.
         read: Mutex<Option<Duration>>,
@@ -185,8 +194,11 @@ mod tests {
     }
 
     impl Sandbox {
-        fn new() -> Self {
+        fn new(id: &'static str) -> Self {
             Self(Arc::new(Inner {
+                id,
+                session: Mutex::new(SessionStatus::LoggedIn),
+                hung: Mutex::default(),
                 orders: Mutex::default(),
                 read: Mutex::new(Some(Duration::ZERO)),
                 updates: broadcast::channel(1).0,
@@ -200,7 +212,7 @@ mod tests {
 
     impl BrokerPlugin for Sandbox {
         fn id(&self) -> &'static str {
-            "sandbox"
+            self.0.id
         }
         fn display_name(&self) -> &'static str {
             "Sandbox"
@@ -213,7 +225,7 @@ mod tests {
             }
         }
         fn session_status(&self) -> SessionStatus {
-            SessionStatus::LoggedIn
+            *self.0.session.lock().unwrap()
         }
         fn execution(&self) -> Option<Arc<dyn ExecutionBroker>> {
             Some(Arc::new(self.clone()))
@@ -223,13 +235,16 @@ mod tests {
     #[async_trait]
     impl ExecutionBroker for Sandbox {
         fn id(&self) -> &'static str {
-            "sandbox"
+            self.0.id
         }
         async fn place_order(
             &self,
             _: &OrderTag,
             req: &OrderRequest,
         ) -> BrokerResult<BrokerOrderId> {
+            if *self.0.hung.lock().unwrap() {
+                std::future::pending::<()>().await;
+            }
             self.0.orders.lock().unwrap().push(req.clone());
             Ok(BrokerOrderId(self.held().to_string()))
         }
@@ -265,10 +280,21 @@ mod tests {
 
     /// An engine with paper and the sandbox, the latter active or not.
     fn engine(active: Option<&str>) -> (Shared, Sandbox) {
-        let (sandbox, paper, store) = (Sandbox::new(), paper(), Store::open_in_memory().unwrap());
+        let (st, sandbox, _) = two_brokers(active);
+        (st, sandbox)
+    }
+
+    fn two_brokers(active: Option<&str>) -> (Shared, Sandbox, Sandbox) {
+        let other = Sandbox::new("other");
+        let (sandbox, paper, store) = (
+            Sandbox::new("sandbox"),
+            paper(),
+            Store::open_in_memory().unwrap(),
+        );
         let registry = Registry::new(vec![
             Arc::new(PaperPlugin::new(paper.clone())),
             Arc::new(sandbox.clone()),
+            Arc::new(other.clone()),
         ]);
         let oms = Oms::new(paper, RiskLimits::default());
         let saved = BrokerSettings {
@@ -284,7 +310,7 @@ mod tests {
             store,
             ..state("key")
         };
-        (Arc::new(st), sandbox)
+        (Arc::new(st), sandbox, other)
     }
 
     async fn get(st: &Shared) -> Value {
@@ -418,6 +444,44 @@ mod tests {
         let confirmed = json!({ "broker": { "paper_mode": true }, "confirm": true });
         assert_eq!(put(&st, confirmed).await.0, 200);
         assert_eq!(st.oms.broker().id(), "paper");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broker_with_a_hung_order_can_be_left() {
+        let (st, sandbox) = engine(Some("sandbox"));
+        *sandbox.0.hung.lock().unwrap() = true;
+        let hung = st.clone();
+        let order = tokio::spawn(async move { hung.oms.submit(&infy(1), None).await });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        let (status, body) = put(&st, json!({ "broker": { "paper_mode": true } })).await;
+        assert_eq!((status, &body["code"]), (502, &json!("broker_unavailable")));
+        assert_eq!(st.oms.broker().id(), "sandbox");
+        let confirmed = json!({ "broker": { "paper_mode": true }, "confirm": true });
+        let (status, body) = put(&st, confirmed).await;
+        assert_eq!(status, 200, "{body}");
+        st.oms.submit(&infy(2), None).await.unwrap();
+        assert_eq!(st.oms.orders().await.unwrap().broker, "paper");
+        assert!(!order.is_finished());
+        order.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_ends_midway_leaves_no_half_change() {
+        let (st, sandbox, other) = two_brokers(Some("sandbox"));
+        *sandbox.0.read.lock().unwrap() = Some(Duration::from_secs(1));
+        let both = json!({ "risk": { "max_lots": 5 }, "broker": { "active": "other" } });
+        // While the sandbox's open orders are being counted.
+        let ends = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            *other.0.session.lock().unwrap() = SessionStatus::Expired;
+        };
+        let ((status, body), ()) = tokio::join!(put(&st, both), ends);
+        // As if it had ended just after the switch: paper until you log in.
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(st.oms.limits().max_lots, 5);
+        let broker = json!({ "active": "other", "paper_mode": false, "orders_to": "paper" });
+        assert_eq!(body["data"]["broker"], broker);
     }
 
     #[tokio::test(start_paused = true)]

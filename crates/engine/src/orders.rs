@@ -260,6 +260,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_lowercase_action_works_as_in_openalgo() {
+        let st = Arc::new(state("key"));
+        for action in ["buy", "sell"] {
+            let (status, body) = place(&st, openalgo(json!({ "action": action }))).await;
+            let refused = status == 400 && body["code"] == "invalid_request";
+            assert!(!refused, "{action}: {body}");
+        }
+        let id = st.oms.orders().await.unwrap().rows[0].order.clone();
+        assert_eq!(id.request.side, Side::Buy);
+        let change = json!({ "orderid": id.broker_order_id, "broker": "paper", "action": "buy" });
+        assert_eq!(modify_with(&st, openalgo(change)).await.0, 200);
+    }
+
+    #[tokio::test]
     async fn a_part_quantity_is_refused() {
         let (st, id) = with_order().await;
         let (status, body) = place(&st, openalgo(json!({ "quantity": 10.5 }))).await;
