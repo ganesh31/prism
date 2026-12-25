@@ -6,10 +6,11 @@
 //! app knows to read everything again. Sending never waits for anyone.
 
 use axum::extract::ws::Utf8Bytes;
-use prism_core::{InstrumentKey, Tick};
+use prism_core::{Candle, InstrumentKey, Tick};
 use prism_feed::FeedBus;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{broadcast, watch};
 
@@ -43,6 +44,16 @@ struct Inner {
     wanted: Mutex<HashMap<InstrumentKey, usize>>,
     /// Raised when a symbol gets its first connection or loses its last.
     changed: watch::Sender<()>,
+    /// The replay being heard. Held while a tick or candle is sent, so no
+    /// live one slips in after a replay starts.
+    replay: Mutex<Option<Playing>>,
+    replays: AtomicU64,
+}
+
+struct Playing {
+    id: u64,
+    key: InstrumentKey,
+    last: Option<Tick>,
 }
 
 fn tick_text(tick: &Tick, replay: bool) -> Utf8Bytes {
@@ -60,6 +71,8 @@ impl Live {
             account: broadcast::channel(ACCOUNT_HELD).0,
             wanted: Mutex::default(),
             changed: watch::channel(()).0,
+            replay: Mutex::default(),
+            replays: AtomicU64::new(0),
         }))
     }
 
@@ -77,13 +90,34 @@ impl Live {
 
     /// A live tick, for the connections subscribed to it.
     pub fn tick(&self, tick: &Tick) {
+        let playing = self.playing();
+        if playing.as_ref().is_none_or(|p| p.key != tick.instrument) {
+            self.send_tick(tick, false);
+        }
+    }
+
+    fn send_tick(&self, tick: &Tick, replay: bool) {
         if self.clients() == 0 {
             return;
         }
         let key = Some(tick.instrument.clone());
-        let text = tick_text(tick, false);
+        let text = tick_text(tick, replay);
         // No receiver left is not an error.
         let _ = self.0.ticks.send(Arc::new(Message { key, text }));
+    }
+
+    fn send_candle(&self, key: &InstrumentKey, candle: &Candle, replay: bool) {
+        if self.clients() == 0 {
+            return;
+        }
+        let body = json!({
+            "type": "candle",
+            "instrument": key,
+            "replay": replay,
+            "candle": crate::history::row(candle),
+        });
+        let (key, text) = (Some(key.clone()), body.to_string().into());
+        let _ = self.0.account.send(Arc::new(Message { key, text }));
     }
 
     /// A message for every connection.
@@ -96,16 +130,50 @@ impl Live {
         let _ = self.0.account.send(Arc::new(Message { key: None, text }));
     }
 
-    /// The last price known for `key`, as a tick. The bus keeps no volume.
+    /// The last price known for `key`, as a tick: the replayed one while it
+    /// is being replayed.
     pub fn last(&self, key: &InstrumentKey) -> Option<Utf8Bytes> {
+        match self.playing().as_ref().filter(|p| p.key == *key) {
+            Some(p) => p.last.as_ref().map(|t| tick_text(t, true)),
+            None => self.last_live(key).map(|t| tick_text(&t, false)),
+        }
+    }
+
+    /// The bus keeps no volume.
+    fn last_live(&self, key: &InstrumentKey) -> Option<Tick> {
         let last = self.0.bus.latest(key)?;
-        let tick = Tick {
+        Some(Tick {
             instrument: key.clone(),
             ltp: last.price,
             volume: None,
             time: last.time,
-        };
-        Some(tick_text(&tick, false))
+        })
+    }
+
+    /// A finished 1m candle built from live ticks.
+    pub fn candle(&self, key: &InstrumentKey, candle: &Candle) {
+        let playing = self.playing();
+        if playing.as_ref().is_none_or(|p| p.key != *key) {
+            self.send_candle(key, candle, false);
+        }
+    }
+
+    fn playing(&self) -> MutexGuard<'_, Option<Playing>> {
+        self.0.replay.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `key` is being replayed.
+    pub fn replays(&self, key: &InstrumentKey) -> bool {
+        self.playing().as_ref().is_some_and(|p| p.key == *key)
+    }
+
+    /// What a new replay of `key` plays. Nobody hears it before it starts.
+    pub fn replayed(&self, key: InstrumentKey) -> Replayed {
+        Replayed {
+            live: self.clone(),
+            id: self.0.replays.fetch_add(1, Ordering::Relaxed),
+            key,
+        }
     }
 
     /// The symbols of a new connection.
@@ -148,6 +216,49 @@ impl Live {
 
     fn counts(&self) -> MutexGuard<'_, HashMap<InstrumentKey, usize>> {
         self.0.wanted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One replay's ticks and candles.
+pub struct Replayed {
+    live: Live,
+    id: u64,
+    key: InstrumentKey,
+}
+
+impl Replayed {
+    /// From here on the app hears this replay for its instrument, not the
+    /// live feed or an earlier replay.
+    pub fn start(&self) {
+        *self.live.playing() = Some(Playing {
+            id: self.id,
+            key: self.key.clone(),
+            last: None,
+        });
+    }
+
+    pub fn tick(&self, tick: &Tick) {
+        if let Some(p) = self.live.playing().as_mut().filter(|p| p.id == self.id) {
+            p.last = Some(tick.clone());
+            self.live.send_tick(tick, true);
+        }
+    }
+
+    pub fn candle(&self, candle: &Candle) {
+        if let Some(p) = self.live.playing().as_ref().filter(|p| p.id == self.id) {
+            self.live.send_candle(&p.key, candle, true);
+        }
+    }
+
+    /// The live feed is heard again, from its last price.
+    pub fn end(&self) {
+        let mut playing = self.live.playing();
+        if playing.as_ref().is_some_and(|p| p.id == self.id) {
+            *playing = None;
+            if let Some(tick) = self.live.last_live(&self.key) {
+                self.live.send_tick(&tick, false);
+            }
+        }
     }
 }
 
@@ -241,6 +352,59 @@ pub(crate) mod tests {
         assert!(live.wanted().is_empty());
         drop(b);
         assert!(!raised());
+    }
+
+    /// Every tick waiting, as (symbol, price, replay).
+    pub fn ticks(feeds: &mut Feeds) -> Vec<(String, String, bool)> {
+        std::iter::from_fn(|| feeds.ticks.try_recv().ok())
+            .map(|m| {
+                let v: Value = serde_json::from_str(&m.text).unwrap();
+                let text = |v: &Value| v.as_str().unwrap().to_owned();
+                (
+                    text(&v["instrument"]["symbol"]),
+                    text(&v["ltp"]),
+                    v["replay"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Every message waiting that all or some connections must not miss.
+    pub fn account(feeds: &mut Feeds) -> Vec<Value> {
+        std::iter::from_fn(|| feeds.account.try_recv().ok())
+            .map(|m| serde_json::from_str(&m.text).unwrap())
+            .collect()
+    }
+
+    pub fn heard(symbol: &str, ltp: &str, replay: bool) -> (String, String, bool) {
+        (symbol.into(), ltp.into(), replay)
+    }
+
+    #[test]
+    fn only_the_last_replay_started_is_heard() {
+        let live = Live::new(Arc::default());
+        let mut feeds = live.subscribe();
+        let (old, new) = (live.replayed(nse("INFY")), live.replayed(nse("INFY")));
+        old.start();
+        old.tick(&tick("INFY", dec!(1)));
+        new.tick(&tick("INFY", dec!(2)));
+        new.start();
+        old.tick(&tick("INFY", dec!(3)));
+        old.end();
+        new.tick(&tick("INFY", dec!(4)));
+        live.tick(&tick("INFY", dec!(5)));
+        assert!(live.replays(&nse("INFY")) && !live.replays(&nse("TCS")));
+        new.end();
+        assert!(!live.replays(&nse("INFY")));
+        live.tick(&tick("INFY", dec!(6)));
+        assert_eq!(
+            ticks(&mut feeds),
+            [
+                heard("INFY", "1", true),
+                heard("INFY", "4", true),
+                heard("INFY", "6", false),
+            ]
+        );
     }
 
     #[test]

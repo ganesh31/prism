@@ -256,18 +256,24 @@ async fn main() -> anyhow::Result<()> {
             ),
     );
     tracing::info!(session = ?nuvama.session_status(), "nuvama");
+    // The live ticks' feed bus; a replay has one of its own.
+    let bus = Arc::new(prism_feed::FeedBus::default());
+    let hub = live::Live::new(bus.clone());
     let history = history::History::new(
         nuvama.history().expect("Nuvama was given history"),
         Arc::new(store.clone()),
         hours.clone(),
+        hub.clone(),
     );
     let paper_hours = PaperHours::new(hours.clone(), |key| {
         prism_symbols::expiry_in_symbol(&key.symbol)
     });
-    let replay = replay::Replay::new(Arc::new(store.clone()), hours.clone(), paper_hours.clone());
-    // The live ticks' feed bus; a replay has one of its own.
-    let bus = Arc::new(prism_feed::FeedBus::default());
-    let hub = live::Live::new(bus.clone());
+    let replay = replay::Replay::new(
+        Arc::new(store.clone()),
+        hours.clone(),
+        paper_hours.clone(),
+        hub.clone(),
+    );
     let live = nuvama.market_data().expect("Nuvama was given a feed");
     tokio::spawn(feed::publish(live.ticks(), bus.clone(), hub.clone()));
     tokio::spawn(history.clone().build(bus.subscribe("candle builder")));

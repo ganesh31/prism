@@ -1,7 +1,7 @@
 //! `GET /ws`: one connection of the app (docs/SPEC.md, Engine API,
 //! WebSocket). The subscribe message has OpenAlgo's shape; no code is ported.
 
-use crate::live::Hold;
+use crate::live::{self, Hold};
 use crate::orders::invalid;
 use crate::{AppState, Shared, authorized, unauthorized};
 use axum::extract::State;
@@ -70,7 +70,8 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
             // Ticks last: a flood of them must not hold up the rest.
             biased;
             message = feeds.account.recv() => match message {
-                Ok(m) => vec![Message::Text(m.text.clone())],
+                Ok(m) if hears(&hold, &m) => vec![Message::Text(m.text.clone())],
+                Ok(_) => continue,
                 Err(RecvError::Lagged(missed)) => {
                     tracing::warn!(missed, "an app connection fell behind; closing it");
                     let close = Message::Close(Some(CloseFrame {
@@ -90,9 +91,7 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
                 Some(Message::Close(_)) | None => return,
             },
             tick = feeds.ticks.recv() => match tick {
-                Ok(m) if m.key.as_ref().is_none_or(|key| hold.has(key)) => {
-                    vec![Message::Text(m.text.clone())]
-                }
+                Ok(m) if hears(&hold, &m) => vec![Message::Text(m.text.clone())],
                 Ok(_) => continue,
                 Err(RecvError::Lagged(missed)) => {
                     tracing::debug!(missed, "an app connection missed old ticks");
@@ -112,6 +111,10 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
             }
         }
     }
+}
+
+fn hears(hold: &Hold, message: &live::Message) -> bool {
+    message.key.as_ref().is_none_or(|key| hold.has(key))
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -159,7 +162,8 @@ fn answer(request: &str, st: &AppState, hold: &mut Hold) -> Vec<Message> {
         Action::Subscribe => {
             let master = st.symbols.current();
             for key in keys.filter(|key| !hold.has(key)).collect::<Vec<_>>() {
-                let code = if master.get(&key).is_none() {
+                let known = master.get(&key).is_some() || st.live.replays(&key);
+                let code = if !known {
                     "unknown_symbol"
                 } else if hold.keys().len() >= MAX_SYMBOLS {
                     "too_many_symbols"
@@ -352,6 +356,52 @@ pub(crate) mod tests {
         assert_eq!(last["volume"], Value::Null);
         app.subscribe(&["INFY"]).await;
         assert!(app.message().await.is_none(), "it had it already");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn candles_reach_only_their_subscribers() {
+        let st = engine();
+        let (mut a, mut b) = (App::connect(&st, 16), App::connect(&st, 16));
+        a.subscribe(&["INFY"]).await;
+        b.subscribe(&["TCS"]).await;
+        let candle = prism_core::Candle {
+            time: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            open: dec!(1500),
+            high: dec!(1502.5),
+            low: dec!(1499),
+            close: dec!(1501),
+            volume: 700,
+        };
+        st.live.candle(&nse("INFY"), &candle);
+        let expected = json!({
+            "type": "candle",
+            "instrument": { "exchange": "NSE", "symbol": "INFY" },
+            "replay": false,
+            "candle": {
+                "timestamp": 1_800_000_000,
+                "open": "1500", "high": "1502.5", "low": "1499", "close": "1501",
+                "volume": 700,
+            },
+        });
+        assert_eq!(a.hear().await, expected);
+        assert!(b.message().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_symbol_not_listed_any_more_can_be_subscribed() {
+        let st = engine();
+        let mut app = App::connect(&st, 16);
+        let refused = app.subscribe(&["OLD"]).await;
+        assert_eq!(refused["refused"][0]["code"], "unknown_symbol");
+        let replay = st.live.replayed(nse("OLD"));
+        replay.start();
+        replay.tick(&tick("OLD", dec!(42)));
+        assert_eq!(app.subscribe(&["OLD"]).await["refused"], json!([]));
+        let last = app.hear().await;
+        assert_eq!(
+            (&last["ltp"], &last["replay"]),
+            (&json!("42"), &json!(true))
+        );
     }
 
     #[tokio::test(start_paused = true)]
