@@ -334,7 +334,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
     if !paper.shut_down().await {
-        anyhow::bail!("the last paper orders and prices could not be saved");
+        anyhow::bail!("the paper book may be missing its last fills and prices: see the log");
     }
     Ok(())
 }

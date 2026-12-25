@@ -233,6 +233,8 @@ impl PaperBroker {
 
     fn follow_ticks(&self) {
         let mut ticks = self.bus.subscribe("paper broker");
+        // Earlier ones never come, so nobody should wait for them.
+        self.handled.send_replace(self.bus.published());
         let me = self.me.clone();
         tokio::spawn(async move {
             while let Some((number, tick)) = ticks.recv_numbered().await {
@@ -284,20 +286,23 @@ impl PaperBroker {
     }
 
     /// Handles the ticks published so far, then saves everything. `false` if
-    /// it could not be saved: what is missing is lost once the engine stops.
+    /// either did not work: what is missing is lost once the engine stops.
     #[must_use]
     pub async fn shut_down(&self) -> bool {
         let ticks = self.caught_up(self.bus.published());
-        if tokio::time::timeout(DRAIN, ticks).await.is_err() {
-            tracing::warn!("the last ticks were not handled in time");
+        let handled = tokio::time::timeout(DRAIN, ticks).await.is_ok();
+        if !handled {
+            tracing::error!("the last ticks were not handled in time");
         }
+        let mut saved = self.flush().await;
         for _ in 1..LAST_SAVES {
-            if self.flush().await {
-                return true;
+            if saved {
+                break;
             }
             tokio::time::sleep(SAVE_AGAIN).await;
+            saved = self.flush().await;
         }
-        self.flush().await
+        handled && saved
     }
 
     /// Saves what is not saved yet, last prices included. Whether it could.
@@ -329,8 +334,8 @@ impl PaperBroker {
     }
 
     /// Runs a request on a copy of the book, which takes its place once it
-    /// is saved. What is due by now is done first, so the request meets the
-    /// book as it should be. In a task of its own, so a caller that goes away midway
+    /// is saved. What is due by now is done first, and stands even if the
+    /// request is refused. In a task of its own, so a caller that goes away midway
     /// cannot leave the store and the book apart.
     async fn change<T: Send + 'static>(
         &self,
@@ -341,10 +346,14 @@ impl PaperBroker {
         let me = self.me.upgrade().expect("it is borrowed, so it is alive");
         let task = tokio::spawn(async move {
             let mut state = me.state.lock().await;
-            let mut next = state.clone();
             let (now, after) = (me.clock.now(), me.bus.published());
-            let due = next.book.advance(now, after);
-            next.note(&due);
+            let due = state.book.advance(now, after);
+            if due != Changed::default() {
+                state.note(&due);
+                // What can't be saved now goes on waiting, as on the clock.
+                me.save(&mut state).await;
+            }
+            let mut next = state.clone();
             let (out, changed) = change(&mut next.book, now, after)?;
             next.note(&changed);
             if !me.save(&mut next).await {
@@ -663,6 +672,28 @@ mod tests {
         assert_eq!(positions[0].last_price, Some(dec!(99)));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_says_if_ticks_were_left_unhandled() {
+        let paper = PaperBroker::detached(hours(), t(10, 0, 0));
+        assert!(paper.shut_down().await);
+        // No task handles it.
+        paper.bus.publish(tick(dec!(99), t(10, 0, 1)));
+        assert!(!paper.shut_down().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_waits_for_no_tick_from_before_paper_began() {
+        let bus = Arc::new(FeedBus::default());
+        bus.publish(tick(dec!(99), t(9, 59, 0)));
+        let day = ReplayDay {
+            open: t(9, 15, 0),
+            close: t(15, 30, 0),
+            ticks: 100,
+        };
+        let paper = PaperBroker::for_replay(bus, hours(), day);
+        assert!(paper.shut_down().await);
+    }
+
     #[tokio::test]
     async fn a_shutdown_tries_to_save_again_and_says_if_it_could_not() {
         for (failures, saves) in [(2, true), (100, false)] {
@@ -696,7 +727,9 @@ mod tests {
         let sold = market(Side::Sell, 5);
         let refused = paper.place_order(&OrderTag::new(), &sold).await;
         assert!(matches!(refused, Err(BrokerError::Rejected(_))));
-        paper.on_clock(false).await;
+        // Refused, and what was due stands.
+        let own = paper.orders().await.unwrap().split_off(1);
+        assert_eq!((own.len(), own[0].request.quantity), (1, 10));
         trade(&paper, dec!(101), t(15, 15, 1)).await;
         let sells: Vec<_> = paper.orders().await.unwrap().split_off(1);
         assert_eq!((sells.len(), sells[0].filled_quantity), (1, 10));
