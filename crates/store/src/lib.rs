@@ -1,8 +1,8 @@
 //! All engine state lives in one SQLite file (docs/adr/0002).
 //!
 //! [`Store`] opens the file, runs the migrations and serves candles behind
-//! the [`CandleStore`] trait, typed settings sections, and the symbol
-//! master (`instruments`). Other tables arrive with the tickets that first use them, each
+//! the [`CandleStore`] trait, typed settings sections, the symbol master
+//! (`instruments`), and the paper broker's book behind [`PaperStore`]. Other tables arrive with the tickets that first use them, each
 //! as a new migration.
 //!
 //! Encoding: money and prices are `TEXT` holding the `Decimal` string, never
@@ -14,11 +14,15 @@ use prism_core::{Candle, InstrumentKey, SettingsSection, Timeframe, ist_date};
 use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
 use rust_decimal::Decimal;
+use serde::{Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 mod instruments;
+mod paper;
+
+pub use paper::{PaperOrder, PaperPosition, PaperStore};
 
 /// The file name inside the data directory.
 pub const DB_FILE: &str = "prism.db";
@@ -50,6 +54,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../migrations/0002_instruments.sql")),
         M::up(include_str!("../migrations/0003_history_coverage.sql")),
         M::up(include_str!("../migrations/0004_coverage_checked.sql")),
+        M::up(include_str!("../migrations/0005_paper.sql")),
     ])
 }
 
@@ -250,6 +255,24 @@ fn from_ms(ms: i64) -> StoreResult<DateTime<Utc>> {
 
 fn decimal(s: &str) -> StoreResult<Decimal> {
     Decimal::from_str(s).map_err(|e| StoreError::Corrupt(format!("decimal {s:?}: {e}")))
+}
+
+/// A unit enum as its serde name, e.g. `NSE_INDEX` or `future`.
+fn code<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        other => unreachable!("not a unit enum: {other:?}"),
+    }
+}
+
+fn parse<T: DeserializeOwned>(s: String) -> StoreResult<T> {
+    serde_json::from_value(serde_json::Value::String(s.clone()))
+        .map_err(|e| StoreError::Corrupt(format!("field {s:?}: {e}")))
+}
+
+fn date(s: &str) -> StoreResult<NaiveDate> {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|e| StoreError::Corrupt(format!("date {s:?}: {e}")))
 }
 
 #[async_trait]
@@ -500,6 +523,8 @@ mod tests {
                 "candles",
                 "history_coverage",
                 "instruments",
+                "paper_orders",
+                "paper_positions",
                 "settings",
                 "symbol_master"
             ]
