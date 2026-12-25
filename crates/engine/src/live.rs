@@ -121,7 +121,6 @@ impl Live {
     }
 
     /// A message for every connection.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 3 sends orders"))]
     pub fn account(&self, message: &Value) {
         if self.clients() == 0 {
             return;

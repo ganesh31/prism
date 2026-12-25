@@ -30,7 +30,7 @@ use prism_feed::{LastPrice, NoPrices};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
-use tokio::sync::{RwLock as AsyncRwLock, RwLockWriteGuard, broadcast};
+use tokio::sync::{RwLock as AsyncRwLock, RwLockWriteGuard, broadcast, watch};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OmsError {
@@ -118,6 +118,7 @@ pub struct Quiet<'a>(#[allow(dead_code)] RwLockWriteGuard<'a, ()>);
 pub struct Oms {
     /// Where orders go and are read from.
     route: RwLock<Route>,
+    routes: watch::Sender<u64>,
     /// Read by each place, modify and cancel from picking its broker to the
     /// broker's answer, retries included, so a replay cannot start midway.
     in_flight: AsyncRwLock<()>,
@@ -139,6 +140,7 @@ impl Oms {
                 usual: route,
                 replay: None,
             }),
+            routes: watch::channel(0).0,
             in_flight: AsyncRwLock::default(),
             limits: RwLock::new(limits),
             prices: Arc::new(NoPrices),
@@ -246,14 +248,22 @@ impl Oms {
 
     fn set_replay(&self, replay: Option<ReplayRoute>) {
         let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
+        let changed = route.replay.is_some() || replay.is_some();
         route.replay = replay;
+        if changed {
+            self.routes.send_modify(|n| *n += 1);
+        }
     }
 
     /// Points the OMS at another broker; returns the previous one's id.
     fn set_route(&self, broker: Arc<dyn ExecutionBroker>) -> &'static str {
         let mut route = self.route.write().unwrap_or_else(PoisonError::into_inner);
         let previous = route.usual.id();
+        let changed = route.replay.is_none() && !Arc::ptr_eq(&route.usual, &broker);
         route.usual = broker;
+        if changed {
+            self.routes.send_modify(|n| *n += 1);
+        }
         if previous != route.usual.id() {
             tracing::info!(
                 from = previous,
@@ -414,22 +424,46 @@ impl Oms {
         Ok(Book { broker, rows })
     }
 
+    /// The number of the route, raised each time orders go to another broker
+    /// or replay from then on.
+    pub fn route_changes(&self) -> watch::Receiver<u64> {
+        self.routes.subscribe()
+    }
+
+    /// `book` at the latest prices, without asking its broker. `None` once
+    /// orders go to another one.
+    pub fn revalue(&self, book: &Positions) -> Option<Positions> {
+        let (route, replay) = self.route();
+        (route.id() == book.broker).then(|| {
+            let positions = book.rows.iter().map(|row| row.position.clone());
+            self.value(book.broker, positions, replay.as_ref())
+        })
+    }
+
     /// The route's positions, each valued at the last price, and their total.
     pub async fn positions(&self) -> Result<Positions, OmsError> {
         let (route, replay) = self.route();
-        let prices = replay.as_ref().map_or(&self.prices, |r| &r.prices);
-        let broker = route.id();
         let positions = self.read(route.positions()).await?.into_iter();
+        Ok(self.value(route.id(), positions, replay.as_ref()))
+    }
+
+    fn value(
+        &self,
+        broker: &'static str,
+        positions: impl Iterator<Item = Position>,
+        replay: Option<&ReplayRoute>,
+    ) -> Positions {
+        let prices = replay.map_or(&self.prices, |r| &r.prices);
         let value = |position: Position| {
             let price = prices.latest(&position.instrument);
             PositionRow::new(broker, position, price)
         };
         let rows: Vec<_> = positions.map(value).collect();
-        Ok(Positions {
+        Positions {
             broker,
             total: DayPnl::of(&rows),
             rows,
-        })
+        }
     }
 
     /// Orders at the usual broker that may still change. The app warns before a
@@ -1364,5 +1398,72 @@ mod tests {
         assert_eq!(oms.open_orders().await.unwrap(), 2);
         broker.set_status(&a, OrderStatus::Complete);
         assert_eq!(oms.open_orders().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_route_change_is_seen() {
+        let (first, other) = (Resting::new("first"), Resting::new("other"));
+        let oms = Oms::new(first.clone(), RiskLimits::default());
+        let mut routes = oms.route_changes();
+        let mut raised = || {
+            let raised = routes.has_changed().unwrap();
+            routes.mark_unchanged();
+            raised
+        };
+        oms.set_route(first.clone());
+        assert!(!raised(), "the same broker");
+        oms.set_route(other.clone());
+        assert!(raised());
+        let infy = limit_buy(1, dec!(1)).instrument;
+        let replay = |broker: &Arc<Resting>| ReplayRoute {
+            broker: broker.clone(),
+            prices: Arc::new(NoPrices),
+            instrument: infy.clone(),
+        };
+        oms.set_replay(Some(replay(&Resting::new("replay"))));
+        assert!(raised());
+        oms.set_route(first.clone());
+        assert!(!raised(), "hidden behind the replay");
+        oms.set_replay(Some(replay(&Resting::new("replay"))));
+        assert!(raised(), "another replay has another book");
+        oms.set_replay(None);
+        assert!(raised());
+        oms.set_replay(None);
+        assert!(!raised());
+    }
+
+    #[tokio::test]
+    async fn revalue_changes_only_prices_and_pnl() {
+        struct Now(std::sync::Mutex<Option<Decimal>>);
+        impl LastPrice for Now {
+            fn last_price(&self, _: &InstrumentKey) -> Option<Decimal> {
+                *self.0.lock().unwrap()
+            }
+        }
+        let broker = Resting::new("first");
+        *broker.held.lock().unwrap() = vec![Position {
+            instrument: limit_buy(1, dec!(1)).instrument,
+            product: prism_core::Product::Mis,
+            net_quantity: 10,
+            average_price: dec!(100),
+            last_price: Some(dec!(101)),
+            realized_pnl: dec!(5),
+        }];
+        let prices = Arc::new(Now(None.into()));
+        let oms = Oms::new(broker.clone(), RiskLimits::default()).with_prices(prices.clone());
+        let read = oms.positions().await.unwrap();
+        assert_eq!(read.total.pnl, dec!(15));
+        assert_eq!(oms.revalue(&read), Some(read.clone()), "no newer price");
+
+        *prices.0.lock().unwrap() = Some(dec!(103));
+        // The broker is not asked again.
+        *broker.reads.lock().unwrap() = Reads::Fail;
+        let now = oms.revalue(&read).unwrap();
+        assert_eq!((now.total.pnl, now.rows[0].pnl), (dec!(35), Some(dec!(35))));
+        assert_eq!(now.rows[0].position.last_price, Some(dec!(103)));
+        assert_eq!(now.rows[0].position.net_quantity, 10);
+
+        oms.set_route(Resting::new("other"));
+        assert_eq!(oms.revalue(&read), None);
     }
 }

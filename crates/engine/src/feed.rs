@@ -164,33 +164,40 @@ pub fn recorder(dir: &Path) -> anyhow::Result<impl FnMut(&str) + Send + 'static>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_trait::async_trait;
     use prism_core::*;
     use rust_decimal_macros::dec;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn nse(symbol: &str) -> InstrumentKey {
         InstrumentKey::new(Exchange::Nse, symbol)
     }
 
-    struct Fake {
+    pub struct Fake {
         id: &'static str,
         /// `None`: cannot be read.
-        book: Mutex<Option<(Vec<BrokerOrder>, Vec<Position>)>>,
-        updates: broadcast::Sender<OrderUpdate>,
+        pub book: Mutex<Option<(Vec<BrokerOrder>, Vec<Position>)>>,
+        pub updates: broadcast::Sender<OrderUpdate>,
+        /// Reads of its orders, and of its positions.
+        pub reads: [AtomicUsize; 2],
         /// Accepts a read and never answers it.
-        stalled: AtomicBool,
+        pub stalled: AtomicBool,
     }
 
     impl Fake {
-        fn new(id: &'static str, orders: Vec<BrokerOrder>, positions: Vec<Position>) -> Arc<Self> {
+        pub fn new(
+            id: &'static str,
+            orders: Vec<BrokerOrder>,
+            positions: Vec<Position>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 id,
                 book: Mutex::new(Some((orders, positions))),
-                updates: broadcast::channel(1).0,
+                updates: broadcast::channel(16).0,
+                reads: Default::default(),
                 stalled: AtomicBool::new(false),
             })
         }
@@ -216,12 +223,14 @@ mod tests {
             unreachable!()
         }
         async fn orders(&self) -> BrokerResult<Vec<BrokerOrder>> {
+            self.reads[0].fetch_add(1, Ordering::Relaxed);
             if self.stalled.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await;
             }
             Ok(self.read()?.0)
         }
         async fn positions(&self) -> BrokerResult<Vec<Position>> {
+            self.reads[1].fetch_add(1, Ordering::Relaxed);
             Ok(self.read()?.1)
         }
         fn order_updates(&self) -> broadcast::Receiver<OrderUpdate> {
@@ -229,7 +238,7 @@ mod tests {
         }
     }
 
-    fn order(symbol: &str, status: OrderStatus) -> BrokerOrder {
+    pub fn order(symbol: &str, status: OrderStatus) -> BrokerOrder {
         BrokerOrder {
             broker_order_id: BrokerOrderId(symbol.into()),
             tag: None,
@@ -252,7 +261,7 @@ mod tests {
         }
     }
 
-    fn position(symbol: &str, net_quantity: i64) -> Position {
+    pub fn position(symbol: &str, net_quantity: i64) -> Position {
         Position {
             instrument: nse(symbol),
             product: Product::Mis,

@@ -500,12 +500,12 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | --- | --- | --- |
 | `tick` | A subscribed symbol trades | `instrument`, `ltp`, `volume` (the day's), `time`, `replay` |
 | `candle` | A 1m candle of a subscribed symbol finishes | `instrument`, `replay`, and `candle` as a history row |
-| `order` | An order changes, at the broker orders go to | The whole order, as in the order book |
+| `order` | An order changes, at the broker orders go to | `data`: the whole order, as a row of the order book |
 | `position` | Positions or P&L change, at most once a second | `broker`, `data` and `total`, as the position book |
 | `risk` | The kill switch changes, or an order or modify goes over a limit | `event` of `kill_switch` with `halted`, or `limit` with `limit`, `value`, `cap`, `instrument` and `message` |
-| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `halted`, `replay` (`state`, instrument, date, speed), each broker's `session`, and `symbols` (how many, and the last download's error) |
+| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `books`, `halted`, `replay` (`state`, instrument, date, speed), each broker's `session`, and `symbols` (how many, and the last download's error) |
 
-- `order`, `position`, `risk` and `status` go to every connection. After a `status` with another `orders_to` the client reads the books again: changes made before it are not sent.
+- `order`, `position`, `risk` and `status` go to every connection. `books` is a number that changes when orders go to another broker or another replay starts or ends. The client then reads the books again: changes made before that `status` are not sent.
 - While a replay runs, its instrument's ticks and candles come from the replay only, with `replay` true. The others stay live.
 - The engine never waits for a client. One that falls behind misses old ticks. If it misses any other message, or takes over 10 s to accept one, the engine closes the connection; the client connects again, subscribes and reads the books.
 - Positions are read after an order change and every 15 s, only while a client is connected. In between they are valued at new prices without asking the broker.

@@ -8,6 +8,7 @@
 //! broker credentials come from the OS keychain.
 
 mod feed;
+mod follow;
 mod history;
 mod live;
 mod login;
@@ -325,6 +326,8 @@ async fn main() -> anyhow::Result<()> {
             feed::order_brokers(st.oms.usual_broker(), paper_book.clone()),
         )
     }));
+
+    tokio::spawn(follow::run(state.clone()));
 
     let app = Router::new()
         .route("/ws", get(ws::upgrade))
