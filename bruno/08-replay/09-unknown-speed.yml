@@ -1,0 +1,32 @@
+info:
+  name: An unknown speed is refused
+  type: http
+  seq: 9
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/replay"
+  body:
+    type: json
+    data: |-
+      { "action": "speed", "speed": 2 }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("1, 5, 20 or 60 only", () => {
+          expect(res.status).to.equal(400);
+          expect(res.body.code).to.equal("invalid_request");
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

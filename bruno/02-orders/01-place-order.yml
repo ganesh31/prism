@@ -39,19 +39,21 @@ runtime:
         });
         bru.setVar("orderTag", uuid);
     - type: after-response
-      code: bru.setVar("orderId", res.body.orderid);
-  assertions:
-    - expression: res.status
-      operator: eq
-      value: "200"
-    - expression: res.body.status
-      operator: eq
-      value: success
-    - expression: res.body.broker
-      operator: eq
-      value: paper
-    - expression: res.body.orderid
-      operator: isString
+      code: |-
+        bru.setVar("orderTaken", res.status === 200);
+        bru.setVar("orderId", res.body.orderid);
+    - type: tests
+      code: |-
+        test("taken by paper, or refused because the session is over", () => {
+          if (res.status !== 200) {
+            expect(res.status).to.equal(422);
+            expect(res.body.code).to.equal("market_closed");
+            return;
+          }
+          expect(res.body.status).to.equal("success");
+          expect(res.body.broker).to.equal("paper");
+          expect(res.body.orderid).to.be.a("string");
+        });
 
 settings:
   encodeUrl: true

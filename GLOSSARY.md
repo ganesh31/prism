@@ -76,6 +76,18 @@ _Avoid_: Client order id, correlation id
 Prism's own simulated broker, which fills orders against the live or replayed feed without money moving.
 _Avoid_: Simulator, mock broker
 
+**Square-off**:
+Closing every open MIS position before the session ends; the paper broker does it at 15:15.
+_Avoid_: Auto-exit, liquidation
+
+**Expiry settlement**:
+Closing a position in a contract that has stopped trading for good, at its last price.
+_Avoid_: Auto-close, expiry square-off
+
+**Paper day**:
+The day paper's order book and realised P&L cover, starting at 09:00 IST.
+_Avoid_: Session, calendar day
+
 **Sandbox**:
 A broker's test environment that accepts orders with test credentials and never trades real money.
 _Avoid_: Test mode, demo account
