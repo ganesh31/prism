@@ -42,6 +42,8 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Click flow | Mini ticket by default; one-click trading is a setting, off by default |
 | Default quantity | Set per symbol; F&O in lots; editable in the mini ticket |
 | Paper fills | A limit fills only when price trades through it |
+| Paper MIS | Squared off at 15:15 as in OpenAlgo's sandbox (25 Dec 2026); this replaced "closing nothing automatically" |
+| Paper expiry | Settled when the contract stops trading, at its last price, as in OpenAlgo's sandbox (25 Dec 2026) |
 | P&L | Gross and net after charges; paper uses Dhan’s charges |
 | Risk limits | Max order value, max quantity, max daily loss |
 | Kill switch | Blocks new orders only; open orders and positions stay |
@@ -141,7 +143,7 @@ One instruments table maps every NSE equity, the NIFTY and BANKNIFTY indices and
 - **Fields:** symbol, exchange (`NSE`, `NFO` or `NSE_INDEX`), exchange token, ISIN for equity, display name, instrument type, expiry, strike, option type, lot size, tick size, Nuvama token, Dhan security id, and the `data_only`/`orders_only` flag.
 - **Scope:** NSE EQ series; NFO contracts whose underlying is NIFTY or BANKNIFTY; the NIFTY and BANKNIFTY indices.
 - **Storage:** SQLite table `instruments`, swapped in one transaction; the old copy stays until the new one has loaded.
-- **Expired contracts:** a refresh drops contracts past expiry, so they can't be searched or ordered; their stored candles stay in `candles`. An order for one still gets `not_tradable`, not `unknown_symbol`, after the refresh and after a restart: an NFO symbol in OpenAlgo's format names its expiry, so the check reads it back from the symbol. How a paper position in an expired contract is closed is P-13's.
+- **Expired contracts:** a refresh drops contracts past expiry, so they can't be searched or ordered; their stored candles stay in `candles`. An order for one still gets `not_tradable`, not `unknown_symbol`, after the refresh and after a restart: an NFO symbol in OpenAlgo's format names its expiry, so the check reads it back from the symbol. A paper position in one is settled at expiry (Orders, paper broker and Dhan sandbox).
 - **Search:** prefix and fuzzy match on symbol and display name, under 50 ms on the full table, served at `GET /api/v1/search?query=…&exchange=…&limit=…` (limit 20 by default, 100 at most) from P-06 with its Bruno requests. Results come best first: exact symbol, then contracts on that underlying (so `NIFTY` lists the index and NIFTY contracts before NIFTYBEES), then other matches; rows use OpenAlgo's field names (`symbol`, `exchange`, `token`, `instrumenttype`, `expiry` as `29-DEC-26`, `lotsize`, `tick_size`) plus `availability`.
 - **Orders:** every new order is checked against the table before any broker sees it: a `data_only` or expired contract gets `not_tradable`, and any other unlisted symbol gets `unknown_symbol`. An unlisted NFO symbol whose own expiry has passed counts as expired, whether or not it was ever listed, since the table keeps no old rows. Paper is checked too.
 - **Failure:** if a download fails, keep the last table, try again every 15 minutes, and warn (in the log from P-06; in the app through the `status` message from P-20). On a first run with no table, the engine waits for the first download attempt before serving; if that fails it serves anyway (health, order book), returns empty searches, and refuses every new order with `unknown_symbol` until a retry succeeds. A refresh whose file lacks a whole segment (NSE equity, an index, or the unexpired futures or options of an underlying) counts as failed, so it never replaces the stored table. So does a download over 256 MiB, or a Nuvama CSV that unpacks to more (both files are under 30 MB today): the read stops at that file's limit. The limits are per file: both downloads and the unpacked CSV can be held at once.
@@ -185,7 +187,7 @@ Every tick flows through a feed bus, so the chart, the paper broker and the risk
 - A tokio broadcast channel of ticks, plus a latest-price map per instrument.
 - Consumers: candle builder, paper broker, risk checks, the app's WebSocket.
 - A slow consumer drops old ticks rather than blocking the feed, and logs how many it dropped.
-- The latest price values MARKET and SL-M orders for the order-value limit, on new orders and modifies; it counts only if under 60 s old during a session (or under 60 s ahead, for clocks that differ), and at any age outside one (no ticks are expected then). Without one, such orders are still refused; an SL-M's trigger price never stands in for it. Until P-13, the paper broker fills MARKET and SL-M orders at once at this latest price, never at a price in the request. The market calendar says when the order's segment is in session, so an F&O price goes stale until 15:45, not 15:30.
+- The latest price values MARKET and SL-M orders for the order-value limit, on new orders and modifies; it counts only if under 60 s old during a session (or under 60 s ahead, for clocks that differ), and at any age outside one (no ticks are expected then). Without one, such orders are still refused; an SL-M's trigger price never stands in for it. It only values them: paper fills them at a later tick. The market calendar says when the order's segment is in session, so an F&O price goes stale until 15:45, not 15:30.
 - The bus lives in `prism-feed`; the OMS asks it for prices through a `LastPrice` trait, so the OMS needs no feed of its own.
 
 **Market calendar**
@@ -193,7 +195,7 @@ Every tick flows through a feed bus, so the chart, the paper broker and the risk
 - `calendar/nse.toml` lists each year's trading holidays and special sessions (Muhurat, weekend budget sessions) with their session times and source links, plus dated normal session times. The first data is ported from OpenAlgo's seeded 2026 holidays (credit in NOTICE) and checked against NSE's circulars; it is reviewed each release, and each new year is added from NSE's circular when it is published (usually mid-December).
 - It answers, for a segment, whether an IST date is a trading day and what its session times are. Segments: cash (NSE equity and the `NSE_INDEX` indices) runs 09:15 to 15:30 IST; F&O (`NFO`) runs 09:15 to 15:45 IST since 7 December 2026 (15:40 from 3 August 2026, 15:30 before). The stall check, candle alignment, the replay session list and "is the market open" all ask it.
 - A date in a year the file does not cover is unknown, never guessed. Callers that must go on assume a normal weekday with the latest session times and log that the year's holidays are not known.
-- An index future or option stops at 15:30 on its own expiry day (OpenAlgo applies this per contract); the calendar does not model it, so the last few F&O candles of an index expiry day may be empty.
+- An index future or option stops at 15:30 on its own expiry day (OpenAlgo applies this per contract); the calendar does not model it, so the last few F&O candles of an index expiry day may be empty. Paper's expiry settlement does apply it.
 
 **Candle builder**
 
@@ -214,10 +216,10 @@ Every tick flows through a feed bus, so the chart, the paper broker and the risk
 - The replay's paper broker is named `replay` in order rows, so a modify or cancel meant for it or for paper never reaches the other. Only the replayed instrument can be ordered. The kill switch and the risk limits hold, with MARKET and SL-M orders valued at the replayed price, which is gone when the replay stops. A contract that has expired since can be traded in its replay; an index still can't.
 - Open orders at the active broker, or in paper, keep running out of view while a replay runs, so the app warns before starting one, as before a switch (P-33). A broker switch made meanwhile takes effect when it stops.
 - While an instrument is replayed, `GET /api/v1/history` for it ends at the minute being played, so the chart can't show what is still to come. Its default range counts back from the day played.
-- Until paper broker v2 (P-13), a limit order in a replay fills at once, as in paper.
+- The replay's paper broker follows paper's rules by the replayed time, square-off and expiry included, and saves nothing. A step answers once its ticks' fills are in the book. When the last candle has played, the session is closed: open orders are cancelled and new ones refused.
 - Served at `/api/v1/replay`: `POST` with an `action` of `start` (`symbol`, `exchange`, and optional `date` and `speed`; the newest stored session and 1× if left out), `play`, `pause`, `step`, `speed` or `stop`; `GET` for how it stands, and with `symbol` and `exchange` also the days that can be replayed and whether the market is open. A day can be replayed if the calendar has a session on it and it has stored 1m candles.
 
-**Acceptance:** unit tests build 1m, 3m and 75m candles from a recorded tick file; a 60m day ends with a short bar; replay of a known session reproduces its stored candles; a replayed limit order fills on the right candle (from P-13, when paper orders can wait for a price); a replayed fill leaves the live paper broker untouched; the calendar knows a 2026 holiday and a special session.
+**Acceptance:** unit tests build 1m, 3m and 75m candles from a recorded tick file; a 60m day ends with a short bar; replay of a known session reproduces its stored candles; a replayed limit order fills on the right candle; a replayed fill leaves the live paper broker untouched; the calendar knows a 2026 holiday and a special session.
 
 ## Chart
 
@@ -299,12 +301,38 @@ Orders follow one lifecycle whichever broker gets them. The broker's order book 
 
 **Paper broker**
 
-- Orders rest on a book until prices from the feed bus reach them.
+The rules for what closes by itself are ported from OpenAlgo's sandbox (`sandbox/squareoff_manager.py`, `position_manager.py`, `catch_up_processor.py`, `order_manager.py` and `services/contract_session.py`). The fill rules are Prism's own and stricter: OpenAlgo fills a limit when price only touches it, and a market order at once from a quote.
+
+*Fills*
+
+- Orders rest on a book until prices from the feed bus reach them. Only ticks published after an order was placed, or last modified, count for it, and only trades from inside the session: a pre-open print, a tick stamped at or after the close, or an old trade repeated on subscribing (over 60 s before the order) fills nothing.
 - Buy limit fills when a trade prints below the limit; sell limit when one prints above it. Fill price is the limit.
-- SL triggers when price trades at or through the trigger, then behaves as a limit; SL-M triggers the same way and fills at the next tick.
-- Market orders fill at the next tick’s last price.
-- F&O and equity follow the same rules; no partial fills in the MVP.
-- State survives an engine restart (stored in SQLite); paper day resets at 09:00 IST, keeping CNC and NRML positions overnight and closing nothing automatically.
+- SL triggers when price trades at or through the trigger, then behaves as a limit from the next tick; SL-M triggers the same way and fills at the next tick's last price. A triggered order stays triggered, also across a restart.
+- Market orders fill at the next tick's last price.
+- F&O and equity follow the same rules; no partial fills in the MVP. IOC is refused.
+- A price crossed while the engine was off fills nothing: orders carry on from the next tick.
+
+*Changing and refusing orders*
+
+- An open order can be modified or cancelled and keeps its id. A modify may only set a price the order type has, and not the trigger of an order already triggered. Whichever of a fill, a modify and a cancel comes first wins; the others see the order as it then stands.
+- A new order carrying the tag of an order paper holds gets that order back, before any other check, the kill switch included, since nothing new is placed.
+- From the instrument's session close until 09:00 on its next trading day, new orders are refused with `market_closed`, whose message points to replay. From 09:00 they wait for the open.
+- From the square-off time to the close, an MIS order is accepted only if it reduces an open MIS position.
+- A CNC sell for more than the CNC shares held, less those in open CNC sells, is refused.
+
+*What closes by itself*
+
+- **Orders:** every order still open at its instrument's session close is cancelled, as all are DAY orders.
+- **MIS square-off:** at 15:15 IST, for cash and F&O, open MIS orders are cancelled, then each MIS position is closed by a market order. In a session that does not include 15:15 (an evening Muhurat), it is 15 minutes before the close. If no tick fills a closing order by the close, it fills at the last price seen.
+- **Expiry:** when a contract stops trading on its expiry day (15:30 for an index contract, even while F&O runs to 15:45), its open orders are cancelled and its position is settled at its last price. If none was ever seen, an option settles at zero and a future at its average price.
+- **Missed while the engine was off:** done at the next start, at the last price saved with the position, or the average price if there is none. If the session is still running, a missed square-off uses the next tick instead. Its P&L belongs to the day it was due, never to today.
+- These run inside the paper broker, so the kill switch and risk limits never stop them. Each shows in the order book as an order, with the strategy `AUTO_SQUARE_OFF` or `EXPIRY_SETTLEMENT`, and can't be modified or cancelled; one missed while the engine was off shows in the book of the day it was done, with the day it was due as its reason. What happens at a close runs 5 s after it, so the session's last ticks count.
+- CNC and NRML positions carry overnight. CNC stays a position: there are no holdings or T+1 settlement in the MVP. A delisted share stays open at its last price, since the exchange sets no price to close it at.
+
+*Storage*
+
+- Orders and positions are saved in SQLite (`paper_orders`, `paper_positions`), an order's fill and its position in one transaction, before the update goes out. A position's last price is saved at least every 30 s while it changes, and at shutdown.
+- The paper day starts at 09:00 IST: the order book shows only that day's orders, and realised P&L starts again from zero. Older rows are kept, so a tag still finds its order.
 
 **Dhan sandbox**
 
@@ -312,7 +340,7 @@ Orders follow one lifecycle whichever broker gets them. The broker's order book 
 - Order updates by polling the order book every 2 s if the sandbox has no push feed, plus once after login and at startup.
 - Symbols map through the symbol master’s Dhan security id.
 
-**Acceptance:** unit tests cover every lifecycle transition, trade-through fills, SL triggers, modify keeping the id, restart recovery, Dhan payload mapping for all four order types, a retry after a network error finding the order by its tag, the `unknown` answer, and an order placed outside Prism showing in the book.
+**Acceptance:** unit tests cover every lifecycle transition, trade-through fills, SL triggers, modify keeping the id, a fill and a cancel racing, square-off on a normal day and in an evening session, expiry settlement at 15:30, both after days with the engine off, restart recovery, Dhan payload mapping for all four order types, a retry after a network error finding the order by its tag, the `unknown` answer, and an order placed outside Prism showing in the book.
 
 ## Risk limits and kill switch
 
@@ -389,7 +417,7 @@ The app has one fixed layout in the MVP: watchlists on the left, the chart in th
 All engine state lives in one SQLite file in the OS data directory (for example `~/.local/share/prism/prism.db`), reached through the `prism-store` crate (ADR-0002).
 
 - **Library:** rusqlite with SQLite bundled, migrations by rusqlite_migration; the engine calls it through `spawn_blocking`.
-- **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, `history_coverage` in P-09, the paper broker's `paper_orders` in P-13, `fills` in P-18, `watchlists` in P-24. Each is a new migration. There is no table of orders sent to other brokers (ADR-0004).
+- **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, `history_coverage` in P-09, the paper broker's `paper_orders` and `paper_positions` in P-13, `fills` in P-18, `watchlists` in P-24. Each is a new migration. There is no table of orders sent to other brokers (ADR-0004).
 - **Encoding:** money and prices are `TEXT` holding the `Decimal` string; timestamps are `INTEGER` Unix milliseconds in UTC.
 - **Settings:** `settings(key TEXT PRIMARY KEY, value TEXT)`, one JSON row per section (`risk`, `broker`, `trading`) read into a typed struct with defaults; a missing row means defaults, and new fields need no migration.
 - **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`, plus the hidden development flags `--watch` and `--record-dir`.
@@ -456,7 +484,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 
 **WebSocket** at `/ws`: the client subscribes to instruments and receives `tick`, `candle` (each finished 1m), `order` (every order update), `position`, `risk` (limit breach or kill switch change) and `status` (feed and broker health) messages, all JSON with a `type` field.
 
-**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`, `not_tradable`, `no_candles`, `no_replay`, `login_ended`, `login_changed`.
+**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`.
 
 **Acceptance:** unit tests cover request parsing, the API key check and the error codes for each endpoint.
 
