@@ -77,7 +77,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | P-19 | REST endpoints and error codes (search and history come from P-06 and P-09), including `broker_not_active` and switching the active broker with the open-orders warning; a changed risk limit applies without a restart; modify checks the kill switch again after reading the order book; `placeorder` takes OpenAlgo's JSON numbers and refuses part quantities | Engine API | P-37, P-13, P-15 | Done |
-| P-20 | WebSocket `/ws`: tick, candle, order, position, risk, status | Engine API | P-10, P-13 | To do |
+| P-20 | WebSocket `/ws`: tick, candle, order, position, risk, status; subscribing changes the live feed's symbols at once | Engine API | P-10, P-13 | To do |
 | P-21 | Login API for the app: read each broker's login status (starting a login, following it and confirming its account, `/api/v1/login/{broker}`, and the Nuvama callback are built in P-07) | Broker login and secrets | P-07 | To do |
 
 ## M5 · Desktop app
