@@ -21,10 +21,7 @@ mod ws;
 
 use axum::{
     Json, Router,
-    extract::{
-        Query, State,
-        rejection::{JsonRejection, QueryRejection},
-    },
+    extract::{Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -474,7 +471,7 @@ struct PlaceOrderBody {
 async fn place_order(
     State(st): State<Shared>,
     headers: HeaderMap,
-    body: Result<Json<serde_json::Value>, JsonRejection>,
+    body: orders::Body,
 ) -> impl IntoResponse {
     let b: PlaceOrderBody = match orders::read_body(&st, &headers, body) {
         Ok(b) => b,
@@ -657,7 +654,7 @@ struct KillBody {
 async fn kill_switch(
     State(st): State<Shared>,
     headers: HeaderMap,
-    body: Result<Json<serde_json::Value>, JsonRejection>,
+    body: orders::Body,
 ) -> impl IntoResponse {
     let b: KillBody = match orders::read_body(&st, &headers, body) {
         Ok(b) => b,

@@ -10,9 +10,12 @@ use prism_core::{BrokerOrderId, Exchange, OrderExpect, OrderModify, OrderType, P
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 pub type Answer = (StatusCode, Json<Value>);
+/// A request's body as it was sent: a `Value` would hold its numbers as `f64`.
+pub type Body = Result<Json<Box<RawValue>>, JsonRejection>;
 
 pub fn invalid(message: impl ToString) -> Answer {
     error(StatusCode::BAD_REQUEST, "invalid_request", message)
@@ -24,46 +27,48 @@ pub fn invalid(message: impl ToString) -> Answer {
 pub fn read_body<T: DeserializeOwned>(
     st: &AppState,
     headers: &HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
+    body: Body,
 ) -> Result<T, Answer> {
-    let key = match &body {
-        Ok(Json(body)) => body["apikey"].as_str(),
-        Err(_) => None,
-    };
-    if !authorized(st, headers, key) {
+    #[derive(Deserialize)]
+    struct Key {
+        apikey: Option<Value>,
+    }
+    let sent = body.as_ref().ok().map(|Json(body)| body.get());
+    let key = sent.and_then(|body| serde_json::from_str::<Key>(body).ok()?.apikey);
+    if !authorized(st, headers, key.as_ref().and_then(Value::as_str)) {
         return Err(unauthorized());
     }
     let Json(body) = body.map_err(|e| invalid(e.body_text()))?;
-    serde_json::from_value(body).map_err(invalid)
+    serde_json::from_str(body.get()).map_err(invalid)
 }
 
-/// A JSON number or a string, as a decimal. A number is read from its text,
-/// so 16.5 is 16.5. `serde_json` holds it as an `f64` until P-40, which is
-/// exact up to 15 digits; a string has no such limit.
+/// A JSON number or a string, as a decimal. A number is read from its text
+/// and never becomes an `f64`; one a decimal cannot hold exactly is refused.
+/// Only for fields of a [`read_body`] body, which still has that text.
 pub fn number<'de, D: Deserializer<'de>>(from: D) -> Result<Decimal, D::Error> {
-    match Value::deserialize(from)? {
-        Value::Number(n) => exact(&n.to_string()),
-        Value::String(s) => exact(&s),
-        _ => None,
-    }
-    .ok_or_else(|| D::Error::custom("expected a number, or one as a string"))
+    required(&Box::<RawValue>::deserialize(from)?).map_err(D::Error::custom)
 }
 
 /// As [`number`]; `None` for `null`.
 pub fn number_or_null<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Decimal>, D::Error> {
-    match Value::deserialize(from)? {
-        Value::Null => Ok(None),
-        given => number(given).map(Some).map_err(D::Error::custom),
+    match Box::<RawValue>::deserialize(from)? {
+        given if given.get() == "null" => Ok(None),
+        given => required(&given).map(Some).map_err(D::Error::custom),
     }
 }
 
 /// As [`number`]; `None` for `null` and for `""`, which webhook templates
 /// send for a price that does not apply.
 pub fn number_or_empty<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Decimal>, D::Error> {
-    match Value::deserialize(from)? {
-        Value::String(s) if s.is_empty() => Ok(None),
-        given => number_or_null(given).map_err(D::Error::custom),
+    match Box::<RawValue>::deserialize(from)? {
+        given if matches!(given.get(), "null" | "\"\"") => Ok(None),
+        given => required(&given).map(Some).map_err(D::Error::custom),
     }
+}
+
+fn required(given: &RawValue) -> Result<Decimal, &'static str> {
+    let string = serde_json::from_str::<String>(given.get()).ok();
+    exact(string.as_deref().unwrap_or(given.get())).ok_or("expected a number, or one as a string")
 }
 
 fn exact(text: &str) -> Option<Decimal> {
@@ -108,11 +113,7 @@ pub struct ModifyBody {
     disclosed_quantity: Option<Decimal>,
 }
 
-pub async fn modify(
-    State(st): State<Shared>,
-    headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
-) -> impl IntoResponse {
+pub async fn modify(State(st): State<Shared>, headers: HeaderMap, body: Body) -> impl IntoResponse {
     let b: ModifyBody = match read_body(&st, &headers, body) {
         Ok(b) => b,
         Err(refused) => return refused,
@@ -149,11 +150,7 @@ pub struct CancelBody {
     broker: String,
 }
 
-pub async fn cancel(
-    State(st): State<Shared>,
-    headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
-) -> impl IntoResponse {
+pub async fn cancel(State(st): State<Shared>, headers: HeaderMap, body: Body) -> impl IntoResponse {
     let b: CancelBody = match read_body(&st, &headers, body) {
         Ok(b) => b,
         Err(refused) => return refused,
@@ -181,16 +178,16 @@ pub async fn trade_book(State(st): State<Shared>, headers: HeaderMap) -> impl In
 pub(crate) mod tests {
     use super::*;
     use crate::tests::state;
-    use axum::body::{Body, to_bytes};
+    use axum::body::{Body as Sent, to_bytes};
     use axum::extract::{FromRequest, Request};
     use rust_decimal_macros::dec;
     use std::sync::Arc;
 
     /// What axum makes of `body` before a handler sees it.
-    pub async fn parsed(body: impl ToString) -> Result<Json<Value>, JsonRejection> {
+    pub async fn parsed(body: impl ToString) -> super::Body {
         let request = Request::post("/")
             .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
+            .body(Sent::from(body.to_string()))
             .unwrap();
         Json::from_request(request, &()).await
     }
@@ -269,24 +266,37 @@ pub(crate) mod tests {
 
     #[test]
     fn a_number_is_read_exactly_or_refused() {
-        let read = |v: Value| number(v).ok();
         for (sent, expected) in [
-            (json!(16.5), Some(dec!(16.5))),
-            (json!(0.1), Some(dec!(0.1))),
-            (json!(1e16), Some(dec!(10000000000000000))),
-            (json!("16.50"), Some(dec!(16.50))),
-            (json!("1e2"), Some(dec!(100))),
+            ("16.5", Some(dec!(16.5))),
+            ("0.1", Some(dec!(0.1))),
+            ("1e16", Some(dec!(10000000000000000))),
+            // An `f64` holds neither.
+            ("10.000000000000001", Some(dec!(10.000000000000001))),
+            ("9007199254740992.5", Some(dec!(9007199254740992.5))),
+            ("\"16.50\"", Some(dec!(16.50))),
+            ("\"1e2\"", Some(dec!(100))),
             // More digits than a decimal holds.
-            (json!("10.00000000000000000000000000000001"), None),
-            (json!(""), None),
-            (json!(null), None),
-            (json!(true), None),
-            (json!("ten"), None),
+            ("10.00000000000000000000000000000001", None),
+            ("\"10.00000000000000000000000000000001\"", None),
+            ("\"\"", None),
+            ("null", None),
+            ("true", None),
+            ("[1]", None),
+            ("\"ten\"", None),
         ] {
-            assert_eq!(read(sent.clone()), expected, "{sent}");
+            let read = number(&mut serde_json::Deserializer::from_str(sent)).ok();
+            assert_eq!(read, expected, "{sent}");
         }
-        let parts: Value = serde_json::from_str("10.0000000000001").unwrap();
-        assert_eq!(whole(read(parts).unwrap()), None);
+    }
+
+    #[tokio::test]
+    async fn a_quantity_only_just_not_whole_is_refused() {
+        let st = Arc::new(state("key"));
+        let body = openalgo(json!({ "quantity": "Q" })).to_string();
+        let body = body.replace("\"Q\"", "10.000000000000001");
+        let (status, answer) = place(&st, body).await;
+        assert_eq!((status, &answer["code"]), (400, &json!("invalid_request")));
+        assert!(answer["message"].as_str().unwrap().contains("whole number"));
     }
 
     #[tokio::test]
