@@ -27,9 +27,9 @@ pub struct PaperOrder {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaperPosition {
     /// `realized_pnl` is that of the day it was last traded.
+    /// Its `last_price` is the last seen in a session, to close at when no
+    /// tick comes.
     pub position: Position,
-    /// The last price seen in a session, to close at when no tick comes.
-    pub last_price: Option<Decimal>,
     /// IST day of the last fill.
     pub traded: NaiveDate,
 }
@@ -111,9 +111,9 @@ fn read_position(r: &Row<'_>) -> rusqlite::Result<StoreResult<PaperPosition>> {
                 product: parse(product)?,
                 net_quantity,
                 average_price: decimal(&average)?,
+                last_price: last.as_deref().map(decimal).transpose()?,
                 realized_pnl: decimal(&realized)?,
             },
-            last_price: last.as_deref().map(decimal).transpose()?,
             traded: date(&traded)?,
         })
     };
@@ -211,7 +211,7 @@ impl PaperStore for Store {
                         p.position.net_quantity,
                         p.position.average_price.to_string(),
                         p.position.realized_pnl.to_string(),
-                        text(p.last_price),
+                        text(p.position.last_price),
                         p.traded.format("%Y-%m-%d").to_string(),
                     ])?;
                 }
@@ -284,9 +284,9 @@ mod tests {
                 product: Product::Nrml,
                 net_quantity: -75,
                 average_price: dec!(101.05),
+                last_price: Some(dec!(99.95)),
                 realized_pnl: dec!(-12.35),
             },
-            last_price: Some(dec!(99.95)),
             traded: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
         }
     }

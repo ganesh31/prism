@@ -373,6 +373,8 @@ pub struct Position {
     /// Positive = long, negative = short.
     pub net_quantity: i64,
     pub average_price: Decimal,
+    /// The last price known for it, of any age.
+    pub last_price: Option<Decimal>,
     pub realized_pnl: Decimal,
 }
 

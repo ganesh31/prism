@@ -273,8 +273,8 @@ impl Book {
             }
         }
         for (held, position) in &mut self.positions {
-            if held.0 == *key && position.last_price != Some(tick.ltp) {
-                position.last_price = Some(tick.ltp);
+            if held.0 == *key && position.position.last_price != Some(tick.ltp) {
+                position.position.last_price = Some(tick.ltp);
                 if position.position.net_quantity != 0 {
                     self.priced.insert(held.clone());
                 }
@@ -360,7 +360,7 @@ impl Book {
                 None => entry.row.placed,
             };
             if let Some(p) = held {
-                let price = p.last_price.unwrap_or(p.position.average_price);
+                let price = p.position.last_price.unwrap_or(p.position.average_price);
                 self.fill_late(at, price, close, now, changed);
             } else {
                 let entry = &mut self.orders[at];
@@ -380,7 +380,7 @@ impl Book {
             .filter_map(|p| {
                 let expired = self.hours.expires(&p.position.instrument)?;
                 (expired + GRACE <= now).then(|| {
-                    let price = p.last_price.unwrap_or_else(|| unseen(&p.position));
+                    let price = p.position.last_price.unwrap_or_else(|| unseen(&p.position));
                     (closing(&p.position, SETTLEMENT), price, expired)
                 })
             })
@@ -438,9 +438,9 @@ impl Book {
                     product: req.product,
                     net_quantity: 0,
                     average_price: Decimal::ZERO,
+                    last_price: None,
                     realized_pnl: Decimal::ZERO,
                 },
-                last_price: None,
                 traded: day,
             });
         if held.traded != day {
@@ -823,6 +823,15 @@ mod tests {
     }
 
     #[test]
+    fn the_position_book_carries_the_last_price() {
+        let mis = holding(infy(), Product::Mis, 10, None, day(24));
+        let mut d = Desk::with(hours(), vec![mis]);
+        assert_eq!(d.book.positions(day(24))[0].last_price, None);
+        d.tick(dec!(101), t(10, 0, 0));
+        assert_eq!(d.book.positions(day(24))[0].last_price, Some(dec!(101)));
+    }
+
+    #[test]
     fn ticks_outside_the_session_fill_nothing() {
         let mut d = Desk::new();
         let id = d.place(&market(Side::Buy, 10, Product::Mis), t(9, 5, 0));
@@ -831,7 +840,13 @@ mod tests {
         assert_eq!(d.filled(&id), None);
         d.tick(dec!(100), t(9, 15, 0));
         assert_eq!(d.filled(&id), Some(dec!(100)));
-        let last = |d: &Desk| d.book.position(&(infy(), Product::Mis)).unwrap().last_price;
+        let last = |d: &Desk| {
+            d.book
+                .position(&(infy(), Product::Mis))
+                .unwrap()
+                .position
+                .last_price
+        };
         d.tick(dec!(110), t(15, 30, 0));
         assert_eq!(last(&d), Some(dec!(100)));
         d.tick(dec!(108), t(15, 29, 59));
@@ -1009,9 +1024,9 @@ mod tests {
                 product: Product::Nrml,
                 net_quantity: net,
                 average_price: average,
+                last_price: None,
                 realized_pnl: realized,
             },
-            last_price: None,
             traded: day(23),
         }
     }
@@ -1080,9 +1095,9 @@ mod tests {
                 product,
                 net_quantity: net,
                 average_price: dec!(100),
+                last_price: last,
                 realized_pnl: dec!(0),
             },
-            last_price: last,
             traded,
         }
     }

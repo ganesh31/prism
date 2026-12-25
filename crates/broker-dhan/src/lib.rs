@@ -480,6 +480,8 @@ impl ExecutionBroker for Dhan {
                     product: product_from_dhan(&p.product_type),
                     net_quantity: p.net_qty,
                     average_price: p.cost_price,
+                    // Dhan's positions carry no price.
+                    last_price: None,
                     realized_pnl: p.realized_profit,
                 })
             })
