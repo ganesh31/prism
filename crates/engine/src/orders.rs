@@ -71,9 +71,19 @@ fn required(given: &RawValue) -> Result<Decimal, &'static str> {
     exact(string.as_deref().unwrap_or(given.get())).ok_or("expected a number, or one as a string")
 }
 
+/// `None` unless a decimal holds `text` to its last digit.
+/// `Decimal::from_scientific` would round the part before the `e`.
 fn exact(text: &str) -> Option<Decimal> {
-    let plain = Decimal::from_str_exact(text).ok();
-    plain.or_else(|| Decimal::from_scientific(text).ok())
+    let Some((digits, power)) = text.split_once(['e', 'E']) else {
+        return Decimal::from_str_exact(text).ok();
+    };
+    let mut value = Decimal::from_str_exact(digits).ok()?.normalize();
+    let scale = i64::from(value.scale()) - i64::from(power.parse::<i32>().ok()?);
+    // Below zero, the power leaves zeros to add to a whole number.
+    value.set_scale(scale.max(0).try_into().ok()?).ok()?;
+    let zeros = u32::try_from((-scale).max(0)).ok()?;
+    let zeros = Decimal::try_from_i128_with_scale(10_i128.checked_pow(zeros)?, 0).ok()?;
+    value.checked_mul(zeros)
 }
 
 /// An order quantity: a whole number above zero.
@@ -278,6 +288,14 @@ pub(crate) mod tests {
             // More digits than a decimal holds.
             ("10.00000000000000000000000000000001", None),
             ("\"10.00000000000000000000000000000001\"", None),
+            ("10.00000000000000000000000000000001e0", None),
+            ("1.5e-28", None),
+            ("1e-28", Some(Decimal::new(1, 28))),
+            ("1.05E+1", Some(dec!(10.5))),
+            ("1e40", None),
+            ("-2.50e2", Some(dec!(-250))),
+            ("1e99999999999", None),
+            ("100000000000000000000000000001e-1", None),
             ("\"\"", None),
             ("null", None),
             ("true", None),
