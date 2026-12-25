@@ -378,6 +378,7 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
         OmsError::NotReplayed(_) => (StatusCode::UNPROCESSABLE_ENTITY, "not_tradable"),
         OmsError::Broker(B::Unauthorized) => (StatusCode::BAD_GATEWAY, "broker_expired"),
         OmsError::Broker(B::UnknownInstrument(_)) => (StatusCode::BAD_REQUEST, "unknown_symbol"),
+        OmsError::Broker(B::MarketClosed(_)) => (StatusCode::UNPROCESSABLE_ENTITY, "market_closed"),
         OmsError::Broker(B::Rejected(_)) => (StatusCode::BAD_GATEWAY, "broker_rejected"),
         OmsError::Broker(B::RateLimited | B::Network(_) | B::Decode(_)) => {
             (StatusCode::BAD_GATEWAY, "broker_unavailable")
@@ -700,6 +701,11 @@ mod tests {
         assert_eq!(
             code(OmsError::Broker(B::Rejected("x".into()))).1,
             "broker_rejected"
+        );
+        let closed = B::MarketClosed(InstrumentKey::new(Exchange::Nse, "INFY"));
+        assert_eq!(
+            code(OmsError::Broker(closed)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "market_closed".into())
         );
         let refused = |reason| OmsError::NotTradable {
             instrument: InstrumentKey::new(Exchange::NseIndex, "NIFTY"),
