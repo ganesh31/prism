@@ -10,13 +10,17 @@
 mod feed;
 mod history;
 mod login;
+mod orders;
 mod replay;
 mod secrets_cmd;
 mod symbol_master;
 
 use axum::{
     Json, Router,
-    extract::{Query, State, rejection::QueryRejection},
+    extract::{
+        Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -310,6 +314,8 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/placeorder", post(place_order))
+        .route("/api/v1/modifyorder", post(orders::modify))
+        .route("/api/v1/cancelorder", post(orders::cancel))
         .route("/api/v1/orderbook", get(order_book))
         .route("/api/v1/positionbook", get(position_book))
         .route("/api/v1/search", get(search))
@@ -409,7 +415,6 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
 /// webhook templates work unchanged.
 #[derive(Deserialize)]
 struct PlaceOrderBody {
-    apikey: Option<String>,
     #[serde(default)]
     strategy: Option<String>,
     symbol: String,
@@ -417,11 +422,10 @@ struct PlaceOrderBody {
     action: Side,
     pricetype: OrderType,
     product: Product,
-    #[serde(with = "rust_decimal::serde::str")]
+    /// This and the prices may be JSON numbers, as OpenAlgo sends them, or
+    /// strings.
     quantity: rust_decimal::Decimal,
-    #[serde(default, with = "rust_decimal::serde::str_option")]
     price: Option<rust_decimal::Decimal>,
-    #[serde(default, with = "rust_decimal::serde::str_option")]
     trigger_price: Option<rust_decimal::Decimal>,
     /// Prism's addition to the OpenAlgo body: an order tag. Send the same
     /// tag again and the broker returns the same order instead of placing a
@@ -433,17 +437,14 @@ struct PlaceOrderBody {
 async fn place_order(
     State(st): State<Shared>,
     headers: HeaderMap,
-    Json(b): Json<PlaceOrderBody>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> impl IntoResponse {
-    if !authorized(&st, &headers, b.apikey.as_deref()) {
-        return unauthorized();
-    }
-    let Ok(quantity) = u32::try_from(b.quantity.trunc().mantissa()) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "quantity must be a positive whole number",
-        );
+    let b: PlaceOrderBody = match orders::read_body(&st, &headers, body) {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
+    let Some(quantity) = orders::whole(b.quantity) else {
+        return orders::part_quantity();
     };
     let zero_to_none = |p: Option<rust_decimal::Decimal>| p.filter(|v| !v.is_zero());
     let req = OrderRequest {
@@ -607,11 +608,12 @@ struct KillBody {
 async fn kill_switch(
     State(st): State<Shared>,
     headers: HeaderMap,
-    Json(b): Json<KillBody>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> impl IntoResponse {
-    if !authorized(&st, &headers, None) {
-        return unauthorized();
-    }
+    let b: KillBody = match orders::read_body(&st, &headers, body) {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
     if b.halt {
         st.oms.halt()
     } else {

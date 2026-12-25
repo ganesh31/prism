@@ -1,0 +1,41 @@
+info:
+  name: Changing the price type is refused
+  type: http
+  seq: 6
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/modifyorder"
+  body:
+    type: json
+    data: |-
+      {
+        "orderid": "{{orderId}}",
+        "broker": "paper",
+        "pricetype": "MARKET",
+        "price": 1480
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("only an open order can say what differs", () => {
+          if (res.body.code === "invalid_request") {
+            expect(res.status).to.equal(400);
+            expect(res.body.message).to.include("pricetype");
+          } else {
+            expect(res.body.code).to.be.oneOf(["order_not_found", "order_not_open"]);
+          }
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

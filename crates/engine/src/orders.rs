@@ -1,0 +1,338 @@
+//! `POST /api/v1/modifyorder` and `/cancelorder` (docs/SPEC.md, Engine
+//! API), and what every order request shares: its body and its quantity.
+
+use crate::{AppState, Shared, authorized, error, oms_error, unauthorized};
+use axum::Json;
+use axum::extract::{State, rejection::JsonRejection};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use prism_core::{BrokerOrderId, Exchange, OrderExpect, OrderModify, OrderType, Product, Side};
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+pub type Answer = (StatusCode, Json<Value>);
+
+pub fn invalid(message: impl ToString) -> Answer {
+    error(StatusCode::BAD_REQUEST, "invalid_request", message)
+}
+
+/// The body of an authorized request. The key is looked for before the
+/// fields are, so a wrong field is never reported as a wrong key; a body
+/// that is not JSON needs the key in the header.
+pub fn read_body<T: DeserializeOwned>(
+    st: &AppState,
+    headers: &HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<T, Answer> {
+    let key = match &body {
+        Ok(Json(body)) => body["apikey"].as_str(),
+        Err(_) => None,
+    };
+    if !authorized(st, headers, key) {
+        return Err(unauthorized());
+    }
+    let Json(body) = body.map_err(|e| invalid(e.body_text()))?;
+    serde_json::from_value(body).map_err(invalid)
+}
+
+/// An order quantity: a whole number above zero.
+pub fn whole(quantity: Decimal) -> Option<u32> {
+    let whole = quantity.fract().is_zero().then(|| quantity.to_u32())?;
+    whole.filter(|&q| q > 0)
+}
+
+pub fn part_quantity() -> Answer {
+    invalid("quantity must be a positive whole number")
+}
+
+/// The answer of a modify or a cancel, as OpenAlgo's plus the broker.
+fn changed(broker: &str, orderid: &BrokerOrderId) -> Answer {
+    let body = json!({ "status": "success", "broker": broker, "orderid": orderid });
+    (StatusCode::OK, Json(body))
+}
+
+/// OpenAlgo's `/api/v1/modifyorder` body plus `broker`. What cannot change
+/// is optional, and refused if it differs from the order.
+#[derive(Deserialize)]
+pub struct ModifyBody {
+    orderid: BrokerOrderId,
+    broker: String,
+    symbol: Option<String>,
+    exchange: Option<Exchange>,
+    action: Option<Side>,
+    product: Option<Product>,
+    pricetype: Option<OrderType>,
+    quantity: Option<Decimal>,
+    price: Option<Decimal>,
+    trigger_price: Option<Decimal>,
+    disclosed_quantity: Option<Decimal>,
+}
+
+pub async fn modify(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> impl IntoResponse {
+    let b: ModifyBody = match read_body(&st, &headers, body) {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
+    if b.disclosed_quantity.is_some_and(|q| !q.is_zero()) {
+        return invalid("disclosed_quantity is not supported");
+    }
+    let quantity = match b.quantity.map(whole) {
+        Some(None) => return part_quantity(),
+        given => given.flatten(),
+    };
+    let change = OrderModify {
+        price: b.price,
+        trigger_price: b.trigger_price,
+        quantity,
+        expect: OrderExpect {
+            symbol: b.symbol,
+            exchange: b.exchange,
+            side: b.action,
+            product: b.product,
+            order_type: b.pricetype,
+        },
+    };
+    match st.oms.modify(&b.broker, &b.orderid, &change).await {
+        Ok(_) => changed(&b.broker, &b.orderid),
+        Err(e) => oms_error(e),
+    }
+}
+
+/// OpenAlgo's `/api/v1/cancelorder` body plus `broker`.
+#[derive(Deserialize)]
+pub struct CancelBody {
+    orderid: BrokerOrderId,
+    broker: String,
+}
+
+pub async fn cancel(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> impl IntoResponse {
+    let b: CancelBody = match read_body(&st, &headers, body) {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
+    match st.oms.cancel(&b.broker, &b.orderid).await {
+        Ok(()) => changed(&b.broker, &b.orderid),
+        Err(e) => oms_error(e),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::tests::state;
+    use axum::body::{Body, to_bytes};
+    use axum::extract::{FromRequest, Request};
+    use rust_decimal_macros::dec;
+    use std::sync::Arc;
+
+    /// What axum makes of `body` before a handler sees it.
+    pub async fn parsed(body: impl ToString) -> Result<Json<Value>, JsonRejection> {
+        let request = Request::post("/")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        Json::from_request(request, &()).await
+    }
+
+    pub async fn read(answer: impl IntoResponse) -> (u16, Value) {
+        let answer = answer.into_response();
+        let status = answer.status().as_u16();
+        let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    pub fn keyed(key: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", key.parse().unwrap());
+        headers
+    }
+
+    async fn place(st: &Shared, body: impl ToString) -> (u16, Value) {
+        let body = parsed(body).await;
+        read(crate::place_order(State(st.clone()), HeaderMap::new(), body).await).await
+    }
+
+    async fn modify_with(st: &Shared, body: impl ToString) -> (u16, Value) {
+        let body = parsed(body).await;
+        read(modify(State(st.clone()), HeaderMap::new(), body).await).await
+    }
+
+    async fn cancel_with(st: &Shared, body: impl ToString) -> (u16, Value) {
+        let body = parsed(body).await;
+        read(cancel(State(st.clone()), HeaderMap::new(), body).await).await
+    }
+
+    /// OpenAlgo's documented bodies, with `changes` on top.
+    fn openalgo(changes: Value) -> Value {
+        let mut body = json!({
+            "apikey": "key",
+            "strategy": "Python",
+            "symbol": "YESBANK",
+            "action": "BUY",
+            "exchange": "NSE",
+            "pricetype": "LIMIT",
+            "product": "CNC",
+            "quantity": 1,
+            "price": 16.5,
+            "trigger_price": 0,
+            "disclosed_quantity": 0
+        });
+        for (k, v) in changes.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    }
+
+    /// An engine with one open order, and that order's id.
+    async fn with_order() -> (Shared, String) {
+        let st = Arc::new(state("key"));
+        let (status, placed) = place(&st, openalgo(json!({}))).await;
+        assert_eq!(status, 200, "{placed}");
+        (st, placed["orderid"].as_str().unwrap().to_owned())
+    }
+
+    async fn the_order(st: &Shared) -> prism_core::BrokerOrder {
+        let mut rows = st.oms.orders().await.unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        rows.remove(0).order
+    }
+
+    #[test]
+    fn whole_quantities_only() {
+        assert_eq!(whole(dec!(10)), Some(10));
+        assert_eq!(whole(dec!(10.0)), Some(10));
+        for bad in [dec!(10.5), dec!(0), dec!(-1), dec!(4294967296)] {
+            assert_eq!(whole(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_openalgo_body_places_modifies_and_cancels() {
+        let (st, id) = with_order().await;
+        assert_eq!(the_order(&st).await.request.price, Some(dec!(16.5)));
+
+        let change = json!({ "orderid": id, "broker": "paper", "price": 16.75, "quantity": 2 });
+        let (status, body) = modify_with(&st, openalgo(change)).await;
+        assert_eq!(status, 200, "{body}");
+        let same = json!({ "status": "success", "broker": "paper", "orderid": id });
+        assert_eq!(body, same);
+        let order = the_order(&st).await;
+        assert_eq!(order.request.price, Some(dec!(16.75)));
+        assert_eq!(order.request.quantity, 2);
+
+        let body =
+            json!({ "apikey": "key", "orderid": id, "strategy": "Python", "broker": "paper" });
+        assert_eq!(cancel_with(&st, body).await, (200, same));
+        let status = the_order(&st).await.status;
+        assert_eq!(status, prism_core::OrderStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn strings_still_work_and_a_price_alone_is_enough() {
+        let (st, id) = with_order().await;
+        let body = json!({ "apikey": "key", "orderid": id, "broker": "paper", "price": "16.75" });
+        assert_eq!(modify_with(&st, body).await.0, 200);
+        let order = the_order(&st).await;
+        assert_eq!(order.request.price, Some(dec!(16.75)));
+        assert_eq!(order.request.quantity, 1);
+    }
+
+    #[tokio::test]
+    async fn a_part_quantity_is_refused() {
+        let (st, id) = with_order().await;
+        let (status, body) = place(&st, openalgo(json!({ "quantity": 10.5 }))).await;
+        assert_eq!((status, &body["code"]), (400, &json!("invalid_request")));
+        let change = json!({ "orderid": id, "broker": "paper", "quantity": "10.5" });
+        let (status, body) = modify_with(&st, openalgo(change)).await;
+        assert_eq!((status, &body["code"]), (400, &json!("invalid_request")));
+        assert_eq!(the_order(&st).await.request.quantity, 1);
+    }
+
+    #[tokio::test]
+    async fn what_cannot_change_is_refused() {
+        let (st, id) = with_order().await;
+        for change in [
+            json!({ "pricetype": "MARKET" }),
+            json!({ "symbol": "INFY" }),
+            json!({ "disclosed_quantity": 1 }),
+        ] {
+            let mut body = openalgo(change.clone());
+            body["orderid"] = json!(id);
+            body["broker"] = json!("paper");
+            body["price"] = json!(17);
+            let (status, answer) = modify_with(&st, body).await;
+            let code = &answer["code"];
+            assert_eq!((status, code), (400, &json!("invalid_request")), "{change}");
+        }
+        assert_eq!(the_order(&st).await.request.price, Some(dec!(16.5)));
+    }
+
+    #[tokio::test]
+    async fn modify_and_cancel_name_their_broker() {
+        let (st, id) = with_order().await;
+        let body = |id: &str, broker: Option<&str>| json!({ "apikey": "key", "orderid": id, "broker": broker, "price": 17 });
+        for (sent, status, code) in [
+            (body(&id, Some("dhan_sandbox")), 409, "broker_not_active"),
+            (body(&id, None), 400, "invalid_request"),
+            (body("nope", Some("paper")), 404, "order_not_found"),
+        ] {
+            let (s, b) = modify_with(&st, &sent).await;
+            assert_eq!((s, &b["code"]), (status, &json!(code)), "modify {sent}");
+            let (s, b) = cancel_with(&st, &sent).await;
+            assert_eq!((s, &b["code"]), (status, &json!(code)), "cancel {sent}");
+        }
+        assert_eq!(cancel_with(&st, body(&id, Some("paper"))).await.0, 200);
+        let (status, again) = cancel_with(&st, body(&id, Some("paper"))).await;
+        assert_eq!((status, &again["code"]), (409, &json!("order_not_open")));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_works_while_halted() {
+        let (st, id) = with_order().await;
+        st.oms.halt();
+        let body = json!({ "apikey": "key", "orderid": id, "broker": "paper", "price": 17 });
+        let (status, refused) = modify_with(&st, &body).await;
+        assert_eq!((status, &refused["code"]), (503, &json!("kill_switch")));
+        assert_eq!(cancel_with(&st, &body).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn unreadable_bodies_are_json_errors() {
+        let st = Arc::new(state("key"));
+        for (key, status, code) in [
+            ("wrong", 401, "invalid_api_key"),
+            ("key", 400, "invalid_request"),
+        ] {
+            let (s, h) = (|| State(st.clone()), || keyed(key));
+            let broken = "{ \"apikey\": ";
+            let answers = [
+                read(crate::place_order(s(), h(), parsed(broken).await).await).await,
+                read(modify(s(), h(), parsed(broken).await).await).await,
+                read(cancel(s(), h(), parsed(broken).await).await).await,
+                read(crate::kill_switch(s(), h(), parsed(broken).await).await).await,
+            ];
+            for (i, (got, body)) in answers.into_iter().enumerate() {
+                assert_eq!((got, &body["code"]), (status, &json!(code)), "{i}");
+                assert_eq!(body["status"], "error");
+            }
+        }
+        assert!(!st.oms.is_halted());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_in_the_body_is_refused() {
+        let (st, id) = with_order().await;
+        let body = json!({ "apikey": "wrong", "orderid": id, "broker": "paper", "price": 17 });
+        assert_eq!(modify_with(&st, &body).await.0, 401);
+        assert_eq!(cancel_with(&st, &body).await.0, 401);
+    }
+}
