@@ -4,7 +4,7 @@ use prism_core::Position;
 use rust_decimal::{Decimal, RoundingStrategy};
 
 /// To the paisa: an average rarely divides evenly.
-fn paise(amount: Decimal) -> Decimal {
+pub(crate) fn paise(amount: Decimal) -> Decimal {
     amount.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
 }
 

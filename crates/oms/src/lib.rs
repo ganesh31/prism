@@ -11,6 +11,7 @@ mod active;
 mod paper;
 mod pnl;
 mod risk;
+mod trades;
 
 pub use active::{ActiveBroker, ActiveError, BrokerSettings, Switch};
 pub use paper::{
@@ -18,6 +19,7 @@ pub use paper::{
 };
 pub use pnl::{DayPnl, PositionRow, Positions};
 pub use risk::{Exceeded, RiskError, RiskLimits};
+pub use trades::TradeRow;
 
 use prism_broker::{BrokerError, ExecutionBroker, Tradability};
 use prism_core::{
@@ -387,6 +389,19 @@ impl Oms {
         })
     }
 
+    /// The route's fills of today, newest first.
+    pub async fn trades(&self) -> Result<Book<TradeRow>, OmsError> {
+        let route = self.broker();
+        let broker = route.id();
+        let orders = self.read(route.orders()).await?;
+        let mut rows: Vec<_> = orders
+            .iter()
+            .filter_map(|order| TradeRow::of(broker, order))
+            .collect();
+        rows.sort_by_key(|trade| std::cmp::Reverse(trade.time));
+        Ok(Book { broker, rows })
+    }
+
     /// The route's positions, each valued at the last price, and their total.
     pub async fn positions(&self) -> Result<Positions, OmsError> {
         let (route, replay) = self.route();
@@ -530,6 +545,7 @@ pub(crate) mod testing {
                 filled_quantity: 0,
                 average_price: None,
                 reason: None,
+                updated_at: None,
             });
             id
         }
@@ -784,6 +800,38 @@ mod tests {
         assert_eq!((replay.broker, replay.rows.len()), (REPLAY_ID, 1));
         assert_eq!(replay.rows[0].pnl, Some(dec!(100)));
         assert_eq!(replay.total.pnl, dec!(100));
+    }
+
+    #[tokio::test]
+    async fn trades_are_newest_first_and_the_routes_own() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(1_800_000_000 + s, 0);
+        let fill = |broker: &Resting, time| {
+            let id = broker.add_outside_order(limit_buy(1, dec!(10)));
+            let mut orders = broker.orders.lock().unwrap();
+            let order = orders.last_mut().unwrap();
+            (order.status, order.filled_quantity) = (OrderStatus::Complete, 1);
+            order.updated_at = time;
+            id
+        };
+        let sandbox = Resting::new("sandbox");
+        let ids = [at(5), None, at(9)].map(|time| fill(&sandbox, time));
+        sandbox.add_outside_order(limit_buy(1, dec!(10)));
+        let oms = Oms::new(sandbox, RiskLimits::default());
+        let book = oms.trades().await.unwrap();
+        assert_eq!(book.broker, "sandbox");
+        let order: Vec<_> = book.rows.iter().map(|t| &t.broker_order_id).collect();
+        assert_eq!(order, [&ids[2], &ids[0], &ids[1]], "no time goes last");
+
+        let played = Resting::new(REPLAY_ID);
+        let id = fill(&played, at(1));
+        oms.set_replay(Some(ReplayRoute {
+            broker: played,
+            ..replay_of(limit_buy(1, dec!(1)).instrument, dec!(110))
+        }));
+        let replay = oms.trades().await.unwrap();
+        assert_eq!((replay.broker, replay.rows.len()), (REPLAY_ID, 1));
+        assert_eq!(replay.rows[0].broker, REPLAY_ID);
+        assert_eq!(replay.rows[0].broker_order_id, id);
     }
 
     fn replay_of(instrument: InstrumentKey, price: Decimal) -> ReplayRoute {

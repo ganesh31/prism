@@ -316,6 +316,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/placeorder", post(place_order))
         .route("/api/v1/modifyorder", post(orders::modify))
         .route("/api/v1/cancelorder", post(orders::cancel))
+        .route("/api/v1/tradebook", get(orders::trade_book))
         .route("/api/v1/orderbook", get(order_book))
         .route("/api/v1/positionbook", get(position_book))
         .route("/api/v1/search", get(search))

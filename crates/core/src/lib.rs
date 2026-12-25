@@ -325,6 +325,8 @@ pub struct BrokerOrder {
     pub average_price: Option<Decimal>,
     /// Why the order was rejected or cancelled, when the broker says.
     pub reason: Option<String>,
+    /// When it last changed, if the broker says; for a fill, when it filled.
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// One change to an order, pushed by a broker or found by polling. It

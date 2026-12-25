@@ -1,5 +1,5 @@
-//! `POST /api/v1/modifyorder` and `/cancelorder` (docs/SPEC.md, Engine
-//! API), and what every order request shares: its body and its quantity.
+//! `POST /api/v1/modifyorder` and `/cancelorder`, `GET /api/v1/tradebook`
+//! (docs/SPEC.md, Engine API), and what every order request shares: its body and its quantity.
 
 use crate::{AppState, Shared, authorized, error, oms_error, unauthorized};
 use axum::Json;
@@ -121,6 +121,19 @@ pub async fn cancel(
     };
     match st.oms.cancel(&b.broker, &b.orderid).await {
         Ok(()) => changed(&b.broker, &b.orderid),
+        Err(e) => oms_error(e),
+    }
+}
+
+pub async fn trade_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
+    if !authorized(&st, &headers, None) {
+        return unauthorized();
+    }
+    match st.oms.trades().await {
+        Ok(book) => {
+            let body = json!({ "status": "success", "broker": book.broker, "data": book.rows });
+            (StatusCode::OK, Json(body))
+        }
         Err(e) => oms_error(e),
     }
 }
@@ -326,6 +339,15 @@ pub(crate) mod tests {
             }
         }
         assert!(!st.oms.is_halted());
+    }
+
+    #[tokio::test]
+    async fn an_unfilled_order_is_not_in_the_trade_book() {
+        let (st, _) = with_order().await;
+        let book = |key| trade_book(State(st.clone()), keyed(key));
+        assert_eq!(read(book("wrong").await).await.0, 401);
+        let empty = json!({ "status": "success", "broker": "paper", "data": [] });
+        assert_eq!(read(book("key").await).await, (200, empty));
     }
 
     #[tokio::test]
