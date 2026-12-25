@@ -8,7 +8,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use prism_core::{BrokerOrderId, Exchange, OrderExpect, OrderModify, OrderType, Product, Side};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::{DeserializeOwned, Error};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 pub type Answer = (StatusCode, Json<Value>);
@@ -34,6 +35,40 @@ pub fn read_body<T: DeserializeOwned>(
     }
     let Json(body) = body.map_err(|e| invalid(e.body_text()))?;
     serde_json::from_value(body).map_err(invalid)
+}
+
+/// A JSON number or a string, as a decimal. A number is read from its text,
+/// so 16.5 is 16.5. `serde_json` holds it as an `f64` until P-40, which is
+/// exact up to 15 digits; a string has no such limit.
+pub fn number<'de, D: Deserializer<'de>>(from: D) -> Result<Decimal, D::Error> {
+    match Value::deserialize(from)? {
+        Value::Number(n) => exact(&n.to_string()),
+        Value::String(s) => exact(&s),
+        _ => None,
+    }
+    .ok_or_else(|| D::Error::custom("expected a number, or one as a string"))
+}
+
+/// As [`number`]; `None` for `null`.
+pub fn number_or_null<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Decimal>, D::Error> {
+    match Value::deserialize(from)? {
+        Value::Null => Ok(None),
+        given => number(given).map(Some).map_err(D::Error::custom),
+    }
+}
+
+/// As [`number`]; `None` for `null` and for `""`, which webhook templates
+/// send for a price that does not apply.
+pub fn number_or_empty<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Decimal>, D::Error> {
+    match Value::deserialize(from)? {
+        Value::String(s) if s.is_empty() => Ok(None),
+        given => number_or_null(given).map_err(D::Error::custom),
+    }
+}
+
+fn exact(text: &str) -> Option<Decimal> {
+    let plain = Decimal::from_str_exact(text).ok();
+    plain.or_else(|| Decimal::from_scientific(text).ok())
 }
 
 /// An order quantity: a whole number above zero.
@@ -63,9 +98,13 @@ pub struct ModifyBody {
     action: Option<Side>,
     product: Option<Product>,
     pricetype: Option<OrderType>,
+    #[serde(default, deserialize_with = "number_or_empty")]
     quantity: Option<Decimal>,
+    #[serde(default, deserialize_with = "number_or_empty")]
     price: Option<Decimal>,
+    #[serde(default, deserialize_with = "number_or_empty")]
     trigger_price: Option<Decimal>,
+    #[serde(default, deserialize_with = "number_or_empty")]
     disclosed_quantity: Option<Decimal>,
 }
 
@@ -226,6 +265,46 @@ pub(crate) mod tests {
         for bad in [dec!(10.5), dec!(0), dec!(-1), dec!(4294967296)] {
             assert_eq!(whole(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_number_is_read_exactly_or_refused() {
+        let read = |v: Value| number(v).ok();
+        for (sent, expected) in [
+            (json!(16.5), Some(dec!(16.5))),
+            (json!(0.1), Some(dec!(0.1))),
+            (json!(1e16), Some(dec!(10000000000000000))),
+            (json!("16.50"), Some(dec!(16.50))),
+            (json!("1e2"), Some(dec!(100))),
+            // More digits than a decimal holds.
+            (json!("10.00000000000000000000000000000001"), None),
+            (json!(""), None),
+            (json!(null), None),
+            (json!(true), None),
+            (json!("ten"), None),
+        ] {
+            assert_eq!(read(sent.clone()), expected, "{sent}");
+        }
+        let parts: Value = serde_json::from_str("10.0000000000001").unwrap();
+        assert_eq!(whole(read(parts).unwrap()), None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_price_does_not_apply() {
+        let st = Arc::new(state("key"));
+        let body = openalgo(json!({ "price": "16.5", "trigger_price": "" }));
+        let (status, placed) = place(&st, body).await;
+        assert_eq!(status, 200, "{placed}");
+        let change = json!({
+            "apikey": "key", "orderid": placed["orderid"], "broker": "paper",
+            "price": 17, "trigger_price": "", "quantity": null
+        });
+        let (status, body) = modify_with(&st, change).await;
+        assert_eq!(status, 200, "{body}");
+        let request = the_order(&st).await.request;
+        assert_eq!((request.price, request.quantity), (Some(dec!(17)), 1));
+        let (status, _) = place(&st, openalgo(json!({ "quantity": "" }))).await;
+        assert_eq!(status, 400);
     }
 
     #[tokio::test]

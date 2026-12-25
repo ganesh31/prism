@@ -30,7 +30,7 @@ use prism_feed::{LastPrice, NoPrices};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
-use tokio::sync::{RwLock as AsyncRwLock, RwLockWriteGuard, broadcast, watch};
+use tokio::sync::{RwLock as AsyncRwLock, RwLockReadGuard, RwLockWriteGuard, broadcast, watch};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OmsError {
@@ -49,6 +49,8 @@ pub enum OmsError {
     NotFound(BrokerOrderId),
     #[error("order is {0:?}, not open")]
     NotOpen(OrderStatus),
+    #[error("a broker switch or a replay start is taking too long: nothing was sent, try again")]
+    HeldBack,
     #[error("a replay of {0} is running: only it can be traded until the replay stops")]
     NotReplayed(InstrumentKey),
     #[error("{instrument} {reason}")]
@@ -94,6 +96,8 @@ pub struct Book<T> {
 
 /// How long a broker gets to answer an order-book or positions read.
 pub const READ_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a place, modify or cancel waits while they are held back.
+pub const HOLD_DEADLINE: Duration = Duration::from_secs(10);
 
 /// What a running replay puts in place of the route: its own paper broker,
 /// the prices it plays, and the one instrument it plays.
@@ -124,9 +128,23 @@ pub enum RiskEvent {
     },
 }
 
-/// Held while no place, modify or cancel is on its way to a broker; new ones
-/// wait until it is dropped. See [`Oms::quiesce`].
-pub struct Quiet<'a>(#[allow(dead_code)] RwLockWriteGuard<'a, ()>);
+/// Holds back new places, modifies and cancels until it is dropped. See
+/// [`Oms::hold`].
+pub struct Hold<'a> {
+    _admission: RwLockWriteGuard<'a, ()>,
+    /// `None` if a request is still waiting for its broker's answer.
+    quiet: Option<RwLockWriteGuard<'a, ()>>,
+}
+
+impl Hold<'_> {
+    /// Whether no place, modify or cancel is on its way to a broker.
+    pub fn is_quiet(&self) -> bool {
+        self.quiet.is_some()
+    }
+}
+
+/// A [`Hold`] with nothing on its way to a broker. See [`Oms::quiesce`].
+pub struct Quiet<'a>(#[allow(dead_code)] Hold<'a>);
 
 pub struct Oms {
     /// Where orders go and are read from.
@@ -135,6 +153,9 @@ pub struct Oms {
     /// Read by each place, modify and cancel from picking its broker to the
     /// broker's answer, retries included, so a replay cannot start midway.
     in_flight: AsyncRwLock<()>,
+    /// Read by each of them just before it takes `in_flight`. Apart from it,
+    /// so new ones can be held back also while an old one never ends.
+    admission: AsyncRwLock<()>,
     /// Changed while the engine runs; each check reads them once.
     limits: RwLock<RiskLimits>,
     /// Values MARKET and SL-M orders for the order-value limit.
@@ -156,6 +177,7 @@ impl Oms {
             }),
             routes: watch::channel(0).0,
             in_flight: AsyncRwLock::default(),
+            admission: AsyncRwLock::default(),
             limits: RwLock::new(limits),
             prices: Arc::new(NoPrices),
             halted: AtomicBool::new(false),
@@ -249,13 +271,34 @@ impl Oms {
         route.usual.clone()
     }
 
-    /// Waits for every place, modify and cancel under way to finish, and
-    /// holds back new ones meanwhile and while the result is kept. `None` if
-    /// a broker takes longer than a read may: new requests, cancels
-    /// included, must not wait on one that never answers.
-    pub async fn quiesce(&self) -> Option<Quiet<'_>> {
+    /// Holds back new places, modifies and cancels while the result is kept,
+    /// and waits for those under way, though no longer than a read may take:
+    /// a broker may never answer.
+    pub async fn hold(&self) -> Hold<'_> {
+        let admission = self.admission.write().await;
         let quiet = tokio::time::timeout(self.read_deadline, self.in_flight.write());
-        quiet.await.ok().map(Quiet)
+        Hold {
+            _admission: admission,
+            quiet: quiet.await.ok(),
+        }
+    }
+
+    /// A [`Self::hold`] for what must not begin while a request is under way:
+    /// `None`, and nothing held back, if one does not finish in time.
+    pub async fn quiesce(&self) -> Option<Quiet<'_>> {
+        let hold = tokio::time::timeout(HOLD_DEADLINE, self.hold());
+        hold.await.ok().filter(Hold::is_quiet).map(Quiet)
+    }
+
+    /// Lets a place, modify or cancel through once nothing holds them back.
+    /// Kept until the broker has answered.
+    async fn admitted(&self) -> Result<RwLockReadGuard<'_, ()>, OmsError> {
+        let admitted = async {
+            let _open = self.admission.read().await;
+            self.in_flight.read().await
+        };
+        let admitted = tokio::time::timeout(HOLD_DEADLINE, admitted).await;
+        admitted.map_err(|_| OmsError::HeldBack)
     }
 
     /// Sends every order to a replay's paper broker, and reads the books
@@ -325,7 +368,7 @@ impl Oms {
         req: &OrderRequest,
         tag: Option<OrderTag>,
     ) -> Result<Placed, OmsError> {
-        let _in_flight = self.in_flight.read().await;
+        let _in_flight = self.admitted().await?;
         // Taken once, so a switch mid-call cannot split the order.
         let (broker, replay) = self.route();
         // A repeat places nothing new, so nothing that stops new orders
@@ -391,7 +434,7 @@ impl Oms {
         orderid: &BrokerOrderId,
         change: &OrderModify,
     ) -> Result<BrokerOrder, OmsError> {
-        let _in_flight = self.in_flight.read().await;
+        let _in_flight = self.admitted().await?;
         if self.is_halted() {
             return Err(OmsError::Halted);
         }
@@ -414,7 +457,7 @@ impl Oms {
     /// Allowed while the kill switch is on. If the order book cannot be
     /// read, the cancel is sent anyway, so you can always reduce risk.
     pub async fn cancel(&self, broker: &str, orderid: &BrokerOrderId) -> Result<(), OmsError> {
-        let _in_flight = self.in_flight.read().await;
+        let _in_flight = self.admitted().await?;
         let (route, _) = self.route_for(broker)?;
         match self.open_order(route.as_ref(), orderid).await {
             Ok(_) => {}
@@ -1048,6 +1091,41 @@ mod tests {
         }
         assert_eq!(oms.broker().id(), "sandbox");
         *sandbox.slow.lock().unwrap() = Duration::ZERO;
+        accepted(oms.submit(&req, None).await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_requests_wait_behind_a_hung_one_but_not_for_ever() {
+        let sandbox = Resting::new("sandbox");
+        let oms = Oms::new(sandbox.clone(), RiskLimits::default());
+        let req = limit_buy(1, dec!(10));
+        let (_, id) = accepted(oms.submit(&req, None).await.unwrap());
+        *sandbox.slow.lock().unwrap() = Duration::from_secs(3600);
+        let mut stuck = std::pin::pin!(oms.submit(&req, None));
+        let hold = tokio::select! {
+            biased;
+            _ = &mut stuck => panic!("answered"),
+            hold = oms.hold() => hold,
+        };
+        assert!(!hold.is_quiet());
+        *sandbox.slow.lock().unwrap() = Duration::ZERO;
+
+        let begun = tokio::time::Instant::now();
+        let change = OrderModify {
+            price: Some(dec!(11)),
+            ..OrderModify::default()
+        };
+        let (placed, modified, cancelled) = tokio::join!(
+            oms.submit(&req, None),
+            oms.modify("sandbox", &id, &change),
+            oms.cancel("sandbox", &id),
+        );
+        assert!(matches!(placed, Err(OmsError::HeldBack)));
+        assert!(matches!(modified, Err(OmsError::HeldBack)));
+        assert!(matches!(cancelled, Err(OmsError::HeldBack)));
+        assert_eq!(begun.elapsed(), HOLD_DEADLINE);
+
+        drop(hold);
         accepted(oms.submit(&req, None).await.unwrap());
     }
 

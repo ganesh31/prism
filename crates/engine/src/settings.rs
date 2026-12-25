@@ -1,7 +1,7 @@
 //! `GET` and `PUT /api/v1/settings` (docs/SPEC.md, Engine API): the risk
 //! limits, the active broker and paper mode.
 
-use crate::orders::{Answer, invalid, read_body};
+use crate::orders::{Answer, invalid, number_or_null, read_body};
 use crate::{AppState, Shared, authorized, error, unauthorized};
 use axum::Json;
 use axum::extract::{State, rejection::JsonRejection};
@@ -31,7 +31,9 @@ struct SettingsChange {
 struct RiskChange {
     max_quantity: Option<u32>,
     max_lots: Option<u32>,
+    #[serde(default, deserialize_with = "number_or_null")]
     max_order_value: Option<Decimal>,
+    #[serde(default, deserialize_with = "number_or_null")]
     max_futures_value: Option<Decimal>,
 }
 
@@ -46,10 +48,6 @@ impl RiskChange {
     }
 }
 
-fn unavailable(message: impl ToString) -> Answer {
-    error(StatusCode::BAD_GATEWAY, "broker_unavailable", message)
-}
-
 fn not_saved(message: impl ToString) -> Answer {
     error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message)
 }
@@ -60,9 +58,10 @@ fn refused(e: &ActiveError) -> Answer {
         ActiveError::UnknownBroker(_) => error(StatusCode::NOT_FOUND, "unknown_broker", e),
         ActiveError::PaperIsAMode | ActiveError::NoOrders(_) => invalid(e),
         ActiveError::NotLoggedIn { .. } => error(StatusCode::CONFLICT, "not_logged_in", e),
-        ActiveError::Orders(_) => {
-            unavailable(format!("{e}; send confirm to switch without counting them"))
-        }
+        ActiveError::Orders(_) => needs_confirm(
+            None,
+            format!("{e}; send confirm to switch without counting them"),
+        ),
         ActiveError::Save(_) => not_saved(e),
     }
 }
@@ -117,15 +116,16 @@ async fn make(st: &AppState, change: SettingsChange) -> Result<Answer, Answer> {
     let next = change.broker.map(|broker| active.check(&broker));
     let next = next.transpose().map_err(|e| refused(&e))?;
     // New orders wait while this is held, so none reaches the old broker
-    // after its open orders are counted.
-    let mut _quiet = None;
+    // after its open orders are counted, or while the limits are saved.
+    let mut _hold = None;
     if let Some(next) = &next {
-        _quiet = st.oms.quiesce().await;
+        let hold = _hold.insert(st.oms.hold().await);
         // With `confirm`, not even an order that never gets an answer keeps
         // you at its broker. It stays there.
         if !change.confirm {
-            if _quiet.is_none() {
-                return Err(unavailable(
+            if !hold.is_quiet() {
+                return Err(needs_confirm(
+                    None,
                     "an order is still waiting for its broker's answer: try again shortly, or send confirm to switch anyway",
                 ));
             }
@@ -154,6 +154,12 @@ fn open_orders(open: usize, broker: &str) -> Answer {
     let message = format!(
         "{open} open at {broker}: they keep running there, out of Prism's view; send confirm to switch"
     );
+    needs_confirm(Some(open), message)
+}
+
+/// The refusal of a switch that would leave `open` orders behind; `None` if
+/// they could not be counted.
+fn needs_confirm(open: Option<usize>, message: impl ToString) -> Answer {
     let (status, Json(mut body)) = error(StatusCode::CONFLICT, "open_orders", message);
     body["open_orders"] = json!(open);
     (status, Json(body))
@@ -439,7 +445,8 @@ mod tests {
         let (st, sandbox) = engine(Some("sandbox"));
         *sandbox.0.read.lock().unwrap() = None;
         let (status, body) = put(&st, json!({ "broker": { "paper_mode": true } })).await;
-        assert_eq!((status, &body["code"]), (502, &json!("broker_unavailable")));
+        assert_eq!((status, &body["code"]), (409, &json!("open_orders")));
+        assert_eq!(body["open_orders"], Value::Null);
         assert_eq!(st.oms.broker().id(), "sandbox");
         let confirmed = json!({ "broker": { "paper_mode": true }, "confirm": true });
         assert_eq!(put(&st, confirmed).await.0, 200);
@@ -455,7 +462,8 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
 
         let (status, body) = put(&st, json!({ "broker": { "paper_mode": true } })).await;
-        assert_eq!((status, &body["code"]), (502, &json!("broker_unavailable")));
+        assert_eq!((status, &body["code"]), (409, &json!("open_orders")));
+        assert_eq!(body["open_orders"], Value::Null);
         assert_eq!(st.oms.broker().id(), "sandbox");
         let confirmed = json!({ "broker": { "paper_mode": true }, "confirm": true });
         let (status, body) = put(&st, confirmed).await;
@@ -463,6 +471,31 @@ mod tests {
         st.oms.submit(&infy(2), None).await.unwrap();
         assert_eq!(st.oms.orders().await.unwrap().broker, "paper");
         assert!(!order.is_finished());
+        order.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_order_slips_to_a_broker_that_is_being_left() {
+        let (st, sandbox) = engine(Some("sandbox"));
+        *sandbox.0.hung.lock().unwrap() = true;
+        let hung = st.clone();
+        let order = tokio::spawn(async move { hung.oms.submit(&infy(1), None).await });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        *sandbox.0.hung.lock().unwrap() = false;
+
+        // It waits behind the hung one, and still does while the limits are
+        // saved.
+        let late = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            st.oms.submit(&infy(2), None).await.unwrap()
+        };
+        let both = json!({
+            "risk": { "max_lots": 5 }, "broker": { "paper_mode": true }, "confirm": true
+        });
+        let ((status, body), _) = tokio::join!(put(&st, both), late);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(sandbox.held(), 0);
+        assert_eq!(st.oms.orders().await.unwrap().rows.len(), 1);
         order.abort();
     }
 
