@@ -699,6 +699,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_replay_of_another_symbol_gives_the_first_its_live_price_back() {
+        let bus = Arc::new(FeedBus::default());
+        let app = Live::new(bus.clone());
+        let mut feeds = app.subscribe();
+        let store = Store::open_in_memory().unwrap();
+        let tcs = InstrumentKey::new(Exchange::Nse, "TCS");
+        for key in [infy(), tcs.clone()] {
+            let played = minutes(day(23), 2);
+            let saved = store.upsert_candles(&key, Timeframe::Minute1, &played);
+            saved.await.unwrap();
+        }
+        let (r, oms) = (heard_by(&store, app), oms());
+        bus.publish(tick("INFY", dec!(1500)));
+        for key in [infy(), infy(), tcs] {
+            r.start(&oms, key, None, Speed(1)).await.unwrap();
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            ticks(&mut feeds),
+            [
+                heard("INFY", "100", true),
+                // Again: still replayed, so no live price between.
+                heard("INFY", "100", true),
+                heard("INFY", "1500", false),
+                heard("TCS", "100", true),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn its_orders_fill_in_a_book_of_its_own() {
         let (r, oms) = (stored().await, oms());
         oms.submit(&order("INFY", OrderType::Limit), None)

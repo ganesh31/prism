@@ -152,6 +152,14 @@ impl Live {
         }
     }
 
+    /// For a symbol no longer replayed: with the market closed, no tick
+    /// would replace its replayed price.
+    fn send_last_live(&self, key: &InstrumentKey) {
+        if let Some(tick) = self.last_live(key) {
+            self.send_tick(&tick, false);
+        }
+    }
+
     /// The bus keeps no volume.
     fn last_live(&self, key: &InstrumentKey) -> Option<Tick> {
         let last = self.0.bus.latest(key)?;
@@ -243,11 +251,15 @@ impl Replayed {
     /// From here on the app hears this replay for its instrument, not the
     /// live feed or an earlier replay.
     pub fn start(&self) {
-        *self.live.playing() = Some(Playing {
+        let mut playing = self.live.playing();
+        let before = playing.replace(Playing {
             id: self.id,
             key: self.key.clone(),
             last: None,
         });
+        if let Some(before) = before.filter(|p| p.key != self.key) {
+            self.live.send_last_live(&before.key);
+        }
     }
 
     pub fn tick(&self, tick: &Tick) {
@@ -268,9 +280,7 @@ impl Replayed {
         let mut playing = self.live.playing();
         if playing.as_ref().is_some_and(|p| p.id == self.id) {
             *playing = None;
-            if let Some(tick) = self.live.last_live(&self.key) {
-                self.live.send_tick(&tick, false);
-            }
+            self.live.send_last_live(&self.key);
         }
     }
 }

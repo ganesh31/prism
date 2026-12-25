@@ -1610,6 +1610,24 @@ pub(crate) mod tests {
         assert_eq!(c.volume, 100);
     }
 
+    #[test]
+    fn a_minute_the_clock_finishes_is_sent_once() {
+        let app = crate::live::Live::new(Arc::default());
+        let mut feeds = app.subscribe();
+        let mut live = Live::new(Arc::new(MarketHours::new(Calendar::nse())), app);
+        // The day's last minute: no tick follows it.
+        let t = tick("2026-12-18T09:59:30Z", dec!(100), 1);
+        assert!(!live.push(&t, t.time));
+        assert!(crate::live::tests::account(&mut feeds).is_empty());
+        for _ in 0..2 {
+            live.take_finished(utc("2026-12-18T10:01:00Z"));
+        }
+        let sent = crate::live::tests::account(&mut feeds);
+        assert_eq!(sent.len(), 1);
+        let start = utc("2026-12-18T09:59:00Z").timestamp();
+        assert_eq!(sent[0]["candle"]["timestamp"], start);
+    }
+
     #[tokio::test]
     async fn finished_minutes_from_the_bus_are_stored_and_sent() {
         let store = Store::open_in_memory().unwrap();

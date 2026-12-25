@@ -454,6 +454,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_order_changed_while_the_new_book_is_on_its_way_is_not_lost() {
+        let mut desk = follow(Fake::new("first", vec![], vec![])).await;
+        let other = Fake::new("other", vec![open("SBIN")], vec![]);
+        *other.slow.lock().unwrap() = Duration::from_millis(500);
+        desk.replay(other.clone()).await;
+        soon().await;
+        // The answer under way does not have this.
+        edit(&other, |o| o[0].status = OrderStatus::Complete);
+        announce(&other);
+        *other.slow.lock().unwrap() = Duration::ZERO;
+        sleep(Duration::from_secs(1)).await;
+        let sent = desk.heard("order");
+        assert_eq!(ids(&sent), ["SBIN"]);
+        assert_eq!(sent[0]["data"]["status"], "complete");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_broker_that_hangs_is_named_within_a_second() {
+        let mut desk = follow(Fake::new("first", vec![], vec![])).await;
+        let other = Fake::new("other", vec![], vec![]);
+        other.stalled.store(true, Ordering::Relaxed);
+        desk.replay(other).await;
+        sleep(Duration::from_millis(1100)).await;
+        let status = desk.heard("status");
+        assert_eq!(status.last().unwrap()["orders_to"], "other");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_broker_that_hangs_does_not_hold_up_a_switch() {
         let mut desk = follow(Fake::new("first", vec![], vec![])).await;
         desk.broker.stalled.store(true, Ordering::Relaxed);
