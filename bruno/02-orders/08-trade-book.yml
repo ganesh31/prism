@@ -1,0 +1,43 @@
+info:
+  name: Trade book
+  type: http
+  seq: 8
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/tradebook"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("every trade has a time and adds up, newest first", () => {
+          const rows = res.body.data;
+          for (const t of rows) {
+            const value = Number(t.average_price) * t.quantity;
+            expect(Math.abs(Number(t.trade_value) - value) < 0.006).to.equal(true);
+            expect(t.time).to.be.a("string");
+          }
+          const times = rows.map((t) => Date.parse(t.time));
+          expect(times).to.deep.equal([...times].sort((a, b) => b - a));
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+    - expression: res.body.status
+      operator: eq
+      value: success
+    - expression: res.body.data
+      operator: isArray
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

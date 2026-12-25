@@ -1,0 +1,41 @@
+info:
+  name: A body that cannot be read is a JSON error
+  type: http
+  seq: 7
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/cancelorder"
+  body:
+    type: json
+    data: |-
+      {
+        "orderid": 5
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("the message says what is wrong", () => {
+          expect(res.body.status).to.equal("error");
+          expect(res.body.message).to.be.a("string").that.is.not.empty;
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "400"
+    - expression: res.body.code
+      operator: eq
+      value: "invalid_request"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

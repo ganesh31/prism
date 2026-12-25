@@ -331,6 +331,8 @@ impl DhanOrder {
                 .then_some(self.oms_error_description)
                 .flatten()
                 .filter(|r| !r.is_empty()),
+            // P-14 reads Dhan's `updateTime`.
+            updated_at: None,
         })
     }
 }

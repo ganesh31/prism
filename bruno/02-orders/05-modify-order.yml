@@ -1,0 +1,54 @@
+info:
+  name: Modify the order
+  type: http
+  seq: 5
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/modifyorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "orderid": "{{orderId}}",
+        "broker": "paper",
+        "symbol": "INFY",
+        "exchange": "NSE",
+        "action": "BUY",
+        "pricetype": "LIMIT",
+        "product": "MIS",
+        "quantity": 10,
+        "price": 1490,
+        "trigger_price": 0,
+        "disclosed_quantity": 0
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("changed, or already filled, or never taken", () => {
+          if (!bru.getVar("orderTaken")) {
+            expect(res.status).to.equal(404);
+            expect(res.body.code).to.equal("order_not_found");
+          } else if (res.status !== 200) {
+            // INFY traded below its limit first.
+            expect(res.status).to.equal(409);
+            expect(res.body.code).to.equal("order_not_open");
+          } else {
+            expect(res.body.orderid).to.equal(bru.getVar("orderId"));
+            expect(res.body.broker).to.equal("paper");
+          }
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

@@ -163,6 +163,7 @@ impl Book {
                     filled_quantity: 0,
                     average_price: None,
                     reason: None,
+                    updated_at: None,
                 },
                 triggered: false,
                 placed: now,
@@ -566,7 +567,10 @@ impl Book {
         self.orders
             .iter()
             .filter(|e| paper_day(e.row.placed) == today)
-            .map(|e| e.row.order.clone())
+            .map(|e| BrokerOrder {
+                updated_at: Some(e.row.changed),
+                ..e.row.order.clone()
+            })
             .collect()
     }
 
@@ -743,6 +747,16 @@ mod tests {
 
     fn rejected<T: std::fmt::Debug>(r: BrokerResult<T>) -> bool {
         matches!(r, Err(BrokerError::Rejected(_)))
+    }
+
+    #[test]
+    fn orders_say_when_they_last_changed() {
+        let mut d = Desk::new();
+        d.place(&limit(Side::Buy, dec!(100)), t(10, 0, 0));
+        let updated_at = |d: &Desk| d.book.orders(day(24))[0].updated_at;
+        assert_eq!(updated_at(&d), Some(t(10, 0, 0)));
+        d.tick(dec!(99), t(10, 1, 0));
+        assert_eq!(updated_at(&d), Some(t(10, 1, 0)), "when it filled");
     }
 
     #[test]

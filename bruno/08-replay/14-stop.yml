@@ -1,7 +1,7 @@
 info:
-  name: Pause the replay
+  name: Stop the replay
   type: http
-  seq: 12
+  seq: 14
 
 http:
   method: POST
@@ -9,7 +9,7 @@ http:
   body:
     type: json
     data: |-
-      { "action": "pause" }
+      { "action": "stop" }
   auth:
     type: apikey
     key: x-api-key
@@ -18,18 +18,17 @@ http:
 
 runtime:
   scripts:
+    - type: before-request
+      code: bru.setVar("replayStarted", false);
     - type: tests
       code: |-
-        test("the replay is paused", () => {
+        test("the replay is over", () => {
           if (!bru.getVar("canReplay")) {
             expect(res.status).to.equal(409);
-            expect(res.body.code).to.equal("no_replay");
             return;
           }
           expect(res.status).to.equal(200);
-          const { state, candles, candles_played } = res.body.data;
-          // After its last candle a replay stays finished.
-          expect(state).to.equal(candles_played === candles ? "finished" : "paused");
+          expect(res.body.data.state).to.equal("off");
         });
 
 settings:

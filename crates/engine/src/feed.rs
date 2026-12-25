@@ -233,6 +233,7 @@ mod tests {
             filled_quantity: 0,
             average_price: None,
             reason: None,
+            updated_at: None,
         }
     }
 

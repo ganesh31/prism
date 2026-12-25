@@ -10,8 +10,10 @@
 mod feed;
 mod history;
 mod login;
+mod orders;
 mod replay;
 mod secrets_cmd;
+mod settings;
 mod symbol_master;
 
 use axum::{
@@ -38,10 +40,11 @@ use std::sync::Arc;
 struct AppState {
     oms: Oms,
     symbols: Symbols,
-    /// Read and changed through the settings API (P-19); async because a
-    /// switch first counts the orders it would leave behind.
-    #[allow(dead_code)]
+    /// Read and changed through the settings API; async because a switch
+    /// first counts the orders it would leave behind.
     active: tokio::sync::Mutex<ActiveBroker>,
+    /// Saves the risk limits.
+    store: prism_store::Store,
     api_key: SecretString,
     /// The keychain: the Nuvama callback stores the new session in it.
     secrets: Arc<dyn SecretStore>,
@@ -289,6 +292,7 @@ async fn main() -> anyhow::Result<()> {
         oms,
         symbols,
         active: tokio::sync::Mutex::new(active),
+        store,
         api_key,
         secrets,
         nuvama,
@@ -310,6 +314,9 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/api/v1/placeorder", post(place_order))
+        .route("/api/v1/modifyorder", post(orders::modify))
+        .route("/api/v1/cancelorder", post(orders::cancel))
+        .route("/api/v1/tradebook", get(orders::trade_book))
         .route("/api/v1/orderbook", get(order_book))
         .route("/api/v1/positionbook", get(position_book))
         .route("/api/v1/search", get(search))
@@ -318,7 +325,14 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/replay",
             post(replay::control).get(replay::progress),
         )
-        .route("/api/v1/killswitch", post(kill_switch))
+        .route(
+            "/api/v1/killswitch",
+            post(kill_switch).get(kill_switch_state),
+        )
+        .route(
+            "/api/v1/settings",
+            get(settings::read).put(settings::change),
+        )
         .route(
             "/api/v1/login/{broker}",
             post(login::start).get(login::progress),
@@ -371,7 +385,9 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
     use prism_broker::BrokerError as B;
     let (status, code) = match &e {
         OmsError::Halted => (StatusCode::SERVICE_UNAVAILABLE, "kill_switch"),
-        OmsError::Risk(RiskError::PartLot { .. }) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        OmsError::Risk(RiskError::PartLot { .. } | RiskError::Invalid(_)) => {
+            (StatusCode::BAD_REQUEST, "invalid_request")
+        }
         OmsError::Risk(_) => (StatusCode::UNPROCESSABLE_ENTITY, "risk_limit"),
         OmsError::NotActive { .. } => (StatusCode::CONFLICT, "broker_not_active"),
         OmsError::NotFound(_) => (StatusCode::NOT_FOUND, "order_not_found"),
@@ -386,7 +402,7 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
         OmsError::Broker(B::UnknownInstrument(_)) => (StatusCode::BAD_REQUEST, "unknown_symbol"),
         OmsError::Broker(B::MarketClosed(_)) => (StatusCode::UNPROCESSABLE_ENTITY, "market_closed"),
         OmsError::Broker(B::Rejected(_)) => (StatusCode::BAD_GATEWAY, "broker_rejected"),
-        OmsError::Broker(B::RateLimited | B::Network(_) | B::Decode(_)) => {
+        OmsError::HeldBack | OmsError::Broker(B::RateLimited | B::Network(_) | B::Decode(_)) => {
             (StatusCode::BAD_GATEWAY, "broker_unavailable")
         }
     };
@@ -407,7 +423,6 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
 /// webhook templates work unchanged.
 #[derive(Deserialize)]
 struct PlaceOrderBody {
-    apikey: Option<String>,
     #[serde(default)]
     strategy: Option<String>,
     symbol: String,
@@ -415,11 +430,13 @@ struct PlaceOrderBody {
     action: Side,
     pricetype: OrderType,
     product: Product,
-    #[serde(with = "rust_decimal::serde::str")]
+    /// This and the prices may be JSON numbers, as OpenAlgo sends them, or
+    /// strings.
+    #[serde(deserialize_with = "orders::number")]
     quantity: rust_decimal::Decimal,
-    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(default, deserialize_with = "orders::number_or_empty")]
     price: Option<rust_decimal::Decimal>,
-    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(default, deserialize_with = "orders::number_or_empty")]
     trigger_price: Option<rust_decimal::Decimal>,
     /// Prism's addition to the OpenAlgo body: an order tag. Send the same
     /// tag again and the broker returns the same order instead of placing a
@@ -431,17 +448,14 @@ struct PlaceOrderBody {
 async fn place_order(
     State(st): State<Shared>,
     headers: HeaderMap,
-    Json(b): Json<PlaceOrderBody>,
+    body: orders::Body,
 ) -> impl IntoResponse {
-    if !authorized(&st, &headers, b.apikey.as_deref()) {
-        return unauthorized();
-    }
-    let Ok(quantity) = u32::try_from(b.quantity.trunc().mantissa()) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "quantity must be a positive whole number",
-        );
+    let b: PlaceOrderBody = match orders::read_body(&st, &headers, body) {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
+    let Some(quantity) = orders::whole(b.quantity) else {
+        return orders::part_quantity();
     };
     let zero_to_none = |p: Option<rust_decimal::Decimal>| p.filter(|v| !v.is_zero());
     let req = OrderRequest {
@@ -597,6 +611,18 @@ async fn search(
     )
 }
 
+async fn kill_switch_state(State(st): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
+    if !authorized(&st, &headers, None) {
+        return unauthorized();
+    }
+    halted(&st)
+}
+
+fn halted(st: &AppState) -> orders::Answer {
+    let body = json!({ "status": "success", "halted": st.oms.is_halted() });
+    (StatusCode::OK, Json(body))
+}
+
 #[derive(Deserialize)]
 struct KillBody {
     halt: bool,
@@ -605,20 +631,18 @@ struct KillBody {
 async fn kill_switch(
     State(st): State<Shared>,
     headers: HeaderMap,
-    Json(b): Json<KillBody>,
+    body: orders::Body,
 ) -> impl IntoResponse {
-    if !authorized(&st, &headers, None) {
-        return unauthorized();
-    }
+    let b: KillBody = match orders::read_body(&st, &headers, body) {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
     if b.halt {
         st.oms.halt()
     } else {
         st.oms.resume()
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "status": "success", "halted": st.oms.is_halted() })),
-    )
+    halted(&st)
 }
 
 #[cfg(test)]
@@ -668,6 +692,7 @@ mod tests {
             oms,
             symbols: Symbols::default(),
             active,
+            store: prism_store::Store::open_in_memory().unwrap(),
             api_key: SecretString::from(key),
             secrets: Arc::new(MemoryStore::default()),
             nuvama: Arc::new(NuvamaPlugin::new(None, None)),
@@ -761,6 +786,9 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "invalid_request");
         assert!(body.get("limit").is_none());
+        let (status, Json(body)) = oms_error(RiskError::Invalid("x".into()).into());
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_request");
         let (_, Json(body)) = oms_error(RiskError::NoPrice.into());
         assert_eq!(body["code"], "risk_limit");
         assert!(body.get("limit").is_none());

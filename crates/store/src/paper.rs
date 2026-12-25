@@ -14,6 +14,7 @@ use rust_decimal::Decimal;
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaperOrder {
     /// Its tag is `None` on orders Prism makes itself (square-off, expiry).
+    /// Its `updated_at` is not set here: `changed` says it.
     pub order: BrokerOrder,
     /// An SL or SL-M whose trigger price has been reached.
     pub triggered: bool,
@@ -90,6 +91,7 @@ fn read_order(r: &Row<'_>) -> rusqlite::Result<StoreResult<PaperOrder>> {
                 filled_quantity,
                 average_price: price(2)?,
                 reason,
+                updated_at: None,
             },
             triggered,
             placed: from_ms(placed)?,
@@ -270,6 +272,7 @@ mod tests {
                 filled_quantity: 0,
                 average_price: None,
                 reason: None,
+                updated_at: None,
             },
             triggered: true,
             placed,

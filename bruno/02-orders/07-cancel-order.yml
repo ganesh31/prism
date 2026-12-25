@@ -1,0 +1,45 @@
+info:
+  name: Cancel the order
+  type: http
+  seq: 7
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/cancelorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "orderid": "{{orderId}}",
+        "broker": "paper"
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("cancelled, or already filled, or never taken", () => {
+          if (!bru.getVar("orderTaken")) {
+            expect(res.status).to.equal(404);
+            expect(res.body.code).to.equal("order_not_found");
+          } else if (res.status !== 200) {
+            // INFY traded below its limit first.
+            expect(res.status).to.equal(409);
+            expect(res.body.code).to.equal("order_not_open");
+          } else {
+            expect(res.body.orderid).to.equal(bru.getVar("orderId"));
+            expect(res.body.broker).to.equal("paper");
+          }
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
