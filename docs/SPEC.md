@@ -157,7 +157,7 @@ A `prism-broker-nuvama` crate implements `MarketData` for live ticks and a `Hist
 
 - Nuvama's feed is a plain TCP socket (`ncst.nuvamawealth.com:9443`) carrying one JSON message per line, not a WebSocket.
 - A subscribe replaces the whole symbol set, and requests sent back to back can be dropped, so the engine sends the full set in one batched request whenever it changes, as OpenAlgo does.
-- The set is the union of the open chart's symbol, the visible watchlist tab, and every symbol with an open order or position (so paper fills and the loss limit keep working). One subscription per symbol, however many views use it. If two wanted instruments share a Nuvama streaming symbol, neither gets live prices, and the log says so. Open orders and positions are read every 15 s from the active broker and paper; if a broker can't be read within 5 s, its last symbols stay subscribed. Until the app sends the chart and watchlist symbols (P-19, P-20), the engine's hidden `--watch EXCHANGE:SYMBOL` flag stands in for them.
+- The set is the union of the open chart's symbol, the visible watchlist tab, and every symbol with an open order or position (so paper fills and P&L keep working). One subscription per symbol, however many views use it. If two wanted instruments share a Nuvama streaming symbol, neither gets live prices, and the log says so. Open orders and positions are read every 15 s from the active broker and paper; if a broker can't be read within 5 s, its last symbols stay subscribed. Until the app sends the chart and watchlist symbols (P-19, P-20), the engine's hidden `--watch EXCHANGE:SYMBOL` flag stands in for them.
 - Each tick carries last price, volume, timestamp, and best bid and ask where Nuvama sends them. A quote without a readable time is skipped, since its price could be hours old. Ticks are kept in memory only; nothing stores raw ticks (the hidden `--record-dir` flag, for test data, is the one exception). The engine subscribes to Nuvama's `quote` type, from which OpenAlgo maps no best bid and ask (it takes those from the `quote2` depth type), so ticks have no bid and ask for now. Real quotes do carry them for a stock (`bPr`, `aPr`, seen 24 Dec 2026; zero for an index), so P-41 can add them without `quote2`.
 - A heartbeat goes out every 30 s. With nothing at all received for 180 s while a subscribed symbol's market is open, the engine reconnects (OpenAlgo's rule plus the market calendar; 30 s of quiet is normal on illiquid symbols). Quiet before the open does not count, to within one heartbeat. Changing the symbol set does not restart the 180 s, as it does in OpenAlgo, unless nothing was subscribed before.
 - On disconnect, reconnect with backoff (1, 2, 4 … 30 s, starting over once a quote arrives, not an error) and resubscribe; the app shows "Feed reconnecting" while down.
@@ -378,9 +378,11 @@ The order limits are checked on every new order and every modify, before anythin
 Prism shows gross P&L and calculates no charges: the broker works out its own brokerage and taxes and bills them on the contract note (25 Dec 2026). Paper results are therefore before costs, and the app labels P&L as before charges.
 
 - Position P&L uses weighted average price, as brokers show it.
-- Realised P&L books on each closing fill; unrealised uses the last price.
+- Realised P&L books on each closing fill and is today's only. Unrealised P&L counts from the average price at the last price, also for a position held overnight.
+- The last price is the feed's, however old: only orders need a fresh one. When the feed has none, paper's saved last price counts. A replay's positions are valued at the replayed price.
 - P&L is shown per position and as a day total, per broker.
-- Every fill is stored in SQLite, with its broker, so the Phase 2 tax ledger can rebuild FIFO lots; this is a ledger of fills, not an order book, and it is needed because a broker's trade book only covers today.
+- A position with no price yet shows no P&L, never 0. The day total then counts only what it realised, and says it is not complete.
+- **Phase 2, before live orders:** every fill is stored in SQLite, with its broker, so the tax ledger can rebuild FIFO lots. A broker's trade book only covers today. Paper and sandbox trades are not taxed, so the MVP stores none (moved on 25 Dec 2026).
 
 **Acceptance:** unit tests check realised and unrealised P&L and the day total for 10 sample trades against a hand calculation.
 
@@ -412,7 +414,7 @@ The app has one fixed layout in the MVP: watchlists on the left, the chart in th
 All engine state lives in one SQLite file in the OS data directory (for example `~/.local/share/prism/prism.db`), reached through the `prism-store` crate (ADR-0002).
 
 - **Library:** rusqlite with SQLite bundled, migrations by rusqlite_migration; the engine calls it through `spawn_blocking`.
-- **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, `history_coverage` in P-09, the paper broker's `paper_orders` and `paper_positions` in P-13, `fills` in P-18, `watchlists` in P-24. Each is a new migration. There is no table of orders sent to other brokers (ADR-0004).
+- **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, `history_coverage` in P-09, the paper broker's `paper_orders` and `paper_positions` in P-13, `watchlists` in P-24. Each is a new migration. There is no table of orders sent to other brokers (ADR-0004).
 - **Encoding:** money and prices are `TEXT` holding the `Decimal` string; timestamps are `INTEGER` Unix milliseconds in UTC.
 - **Settings:** `settings(key TEXT PRIMARY KEY, value TEXT)`, one JSON row per section (`risk`, `broker`, `trading`) read into a typed struct with defaults; a missing row means defaults, and new fields need no migration.
 - **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`, plus the hidden development flags `--watch` and `--record-dir`.
@@ -464,7 +466,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | POST | `/api/v1/cancelorder` | Cancel one order |
 | GET | `/api/v1/orderbook` | Today's orders at the active broker (or paper) |
 | GET | `/api/v1/tradebook` | Today's fills at the active broker (or paper) |
-| GET | `/api/v1/positionbook` | Positions with realised and unrealised P&L at the active broker (or paper) |
+| GET | `/api/v1/positionbook` | Positions with realised and unrealised P&L, and the day total, at the active broker (or paper) |
 | GET | `/api/v1/history` | Candles for instrument, timeframe and range (from P-09) |
 | GET | `/api/v1/search` | Symbol search (from P-06) |
 | GET, PUT | `/api/v1/watchlists` | Read and save watchlists |

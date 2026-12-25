@@ -10,7 +10,7 @@ Prism keeps no order book of its own: orders, positions and trades are read from
 - If a place request fails and the tag lookup cannot say whether the order exists, `placeorder` answers `"status": "unknown"` with the tag and does not retry; the order shows in the next poll if it was placed.
 - Orders placed outside Prism appear in the order book like any other and can be modified and cancelled from Prism.
 - To turn polls into `order` events, the engine keeps the last poll of each broker's book in memory only. It is never saved and is fetched again after a restart or reconnect.
-- Fills are saved to SQLite for the tax ledger, because a broker's trade book only covers today.
+- From Phase 2, fills are saved to SQLite for the tax ledger, because a broker's trade book only covers today.
 - The paper broker is a broker: it keeps its own book, saved to SQLite from P-13.
 - Risk limits on order value and quantity are checked on each order and modify; the daily loss limit (Phase 2) uses the broker's own positions.
 - Prism shows one broker's book at a time (ADR-0005); a merged book across brokers is Phase 2.

@@ -64,7 +64,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-15 | Risk limits: order value (futures have their own limit), quantity in shares or lots, whole lots only. The daily loss limit moved to Phase 2 | Risk limits and kill switch | P-13 | Done |
 | P-16 | Moved to Phase 2, with the daily loss limit from P-15 (25 Dec 2026); the manual switch stays as it is. Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset; exits also pass the order limits, so a large position can always be closed; the 09:00 reset reads the positions again first, so yesterday's loss cannot turn the switch back on | Risk limits and kill switch | P-15 | Phase 2 |
 | P-17 | Dropped on 25 Dec 2026: Prism calculates no charges, the broker handles them. Was: dated Dhan rate file, per-fill breakdown for four segments | P&L | P-13 | Dropped |
-| P-18 | P&L per broker, before charges: realised, unrealised, day total; fills stored for the tax ledger | P&L | P-13 | To do |
+| P-18 | P&L per broker, before charges: realised, unrealised, day total; storing fills for the tax ledger moved to Phase 2 | P&L | P-13 | To do |
 | P-40 | Exact prices from JSON numbers: broker prices sent as numbers become `Decimal` without passing through `f64` (for example `serde_json`'s `arbitrary_precision`, which changes numbers in every crate, so check them all) | P&L | P-08 | To do |
 | P-41 | Best bid and ask on ticks where Nuvama sends them: `bPr` and `aPr` in the `quote` type, zero for an index | Nuvama data | P-08 | To do |
 
