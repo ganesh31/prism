@@ -273,8 +273,8 @@ impl Book {
             }
         }
         for (held, position) in &mut self.positions {
-            if held.0 == *key && position.last_price != Some(tick.ltp) {
-                position.last_price = Some(tick.ltp);
+            if held.0 == *key && position.position.last_price != Some(tick.ltp) {
+                position.position.last_price = Some(tick.ltp);
                 if position.position.net_quantity != 0 {
                     self.priced.insert(held.clone());
                 }
@@ -360,7 +360,7 @@ impl Book {
                 None => entry.row.placed,
             };
             if let Some(p) = held {
-                let price = p.last_price.unwrap_or(p.position.average_price);
+                let price = p.position.last_price.unwrap_or(p.position.average_price);
                 self.fill_late(at, price, close, now, changed);
             } else {
                 let entry = &mut self.orders[at];
@@ -380,7 +380,7 @@ impl Book {
             .filter_map(|p| {
                 let expired = self.hours.expires(&p.position.instrument)?;
                 (expired + GRACE <= now).then(|| {
-                    let price = p.last_price.unwrap_or_else(|| unseen(&p.position));
+                    let price = p.position.last_price.unwrap_or_else(|| unseen(&p.position));
                     (closing(&p.position, SETTLEMENT), price, expired)
                 })
             })
@@ -438,9 +438,9 @@ impl Book {
                     product: req.product,
                     net_quantity: 0,
                     average_price: Decimal::ZERO,
+                    last_price: None,
                     realized_pnl: Decimal::ZERO,
                 },
-                last_price: None,
                 traded: day,
             });
         if held.traded != day {
@@ -823,6 +823,15 @@ mod tests {
     }
 
     #[test]
+    fn the_position_book_carries_the_last_price() {
+        let mis = holding(infy(), Product::Mis, 10, None, day(24));
+        let mut d = Desk::with(hours(), vec![mis]);
+        assert_eq!(d.book.positions(day(24))[0].last_price, None);
+        d.tick(dec!(101), t(10, 0, 0));
+        assert_eq!(d.book.positions(day(24))[0].last_price, Some(dec!(101)));
+    }
+
+    #[test]
     fn ticks_outside_the_session_fill_nothing() {
         let mut d = Desk::new();
         let id = d.place(&market(Side::Buy, 10, Product::Mis), t(9, 5, 0));
@@ -831,7 +840,13 @@ mod tests {
         assert_eq!(d.filled(&id), None);
         d.tick(dec!(100), t(9, 15, 0));
         assert_eq!(d.filled(&id), Some(dec!(100)));
-        let last = |d: &Desk| d.book.position(&(infy(), Product::Mis)).unwrap().last_price;
+        let last = |d: &Desk| {
+            d.book
+                .position(&(infy(), Product::Mis))
+                .unwrap()
+                .position
+                .last_price
+        };
         d.tick(dec!(110), t(15, 30, 0));
         assert_eq!(last(&d), Some(dec!(100)));
         d.tick(dec!(108), t(15, 29, 59));
@@ -1009,9 +1024,9 @@ mod tests {
                 product: Product::Nrml,
                 net_quantity: net,
                 average_price: average,
+                last_price: None,
                 realized_pnl: realized,
             },
-            last_price: None,
             traded: day(23),
         }
     }
@@ -1063,6 +1078,69 @@ mod tests {
         assert_eq!(p.average_price, dec!(190));
     }
 
+    /// The ten sample trades of the P-18 plan, worked out by hand there.
+    #[test]
+    fn ten_sample_trades_match_a_hand_calculation() {
+        use crate::pnl::{DayPnl, PositionRow};
+        use Product::{Cnc, Mis, Nrml};
+        use Side::{Buy, Sell};
+        let (fut, call) = (nfo(NEAR), nfo("NIFTY29DEC2624000CE"));
+        let mut d = Desk::new();
+        let mut minute = 0;
+        let mut trade =
+            |d: &mut Desk, order: Option<(Side, u32, Product)>, key: &InstrumentKey, price| {
+                minute += 1;
+                if let Some((side, quantity, product)) = order {
+                    let mut order = market(side, quantity, product);
+                    order.instrument = key.clone();
+                    d.place(&order, t(10, minute, 0));
+                }
+                d.number += 1;
+                let mut at = tick(price, t(10, minute, 1));
+                at.instrument = key.clone();
+                d.book.on_tick(d.number, &at);
+            };
+        trade(&mut d, Some((Buy, 100, Cnc)), &infy(), dec!(1500));
+        trade(&mut d, Some((Buy, 50, Cnc)), &infy(), dec!(1530));
+        trade(&mut d, Some((Sell, 60, Cnc)), &infy(), dec!(1525));
+        trade(&mut d, Some((Sell, 40, Mis)), &infy(), dec!(1520));
+        trade(&mut d, Some((Buy, 100, Mis)), &infy(), dec!(1515));
+        trade(&mut d, Some((Buy, 65, Nrml)), &fut, dec!(24000));
+        trade(&mut d, Some((Sell, 130, Nrml)), &fut, dec!(24060));
+        trade(&mut d, Some((Buy, 130, Nrml)), &call, dec!(100));
+        trade(&mut d, Some((Sell, 65, Nrml)), &call, dec!(92.50));
+        trade(&mut d, Some((Sell, 65, Nrml)), &call, dec!(110.25));
+        trade(&mut d, None, &infy(), dec!(1520));
+        trade(&mut d, None, &fut, dec!(24100));
+
+        let rows = d.book.positions(day(24)).into_iter();
+        let rows: Vec<_> = rows.map(|p| PositionRow::new("paper", p, None)).collect();
+        let of = |key: &InstrumentKey, product| {
+            let mut found = rows
+                .iter()
+                .filter(|r| r.position.instrument == *key && r.position.product == product);
+            let r = found.next().unwrap();
+            (
+                r.position.net_quantity,
+                r.position.average_price,
+                r.position.realized_pnl,
+                r.unrealized_pnl.unwrap(),
+            )
+        };
+        assert_eq!(rows.len(), 4);
+        assert_eq!(of(&infy(), Cnc), (90, dec!(1510), dec!(900), dec!(900)));
+        assert_eq!(of(&infy(), Mis), (60, dec!(1515), dec!(200), dec!(300)));
+        assert_eq!(of(&fut, Nrml), (-65, dec!(24060), dec!(3900), dec!(-2600)));
+        assert_eq!(of(&call, Nrml), (0, dec!(0), dec!(178.75), dec!(0)));
+        let expected = DayPnl {
+            realized_pnl: dec!(5178.75),
+            unrealized_pnl: dec!(-1400),
+            pnl: dec!(3778.75),
+            complete: true,
+        };
+        assert_eq!(DayPnl::of(&rows), expected);
+    }
+
     const NEAR: &str = "NIFTY29DEC26FUT";
     const FAR: &str = "NIFTY26JAN27FUT";
 
@@ -1080,9 +1158,9 @@ mod tests {
                 product,
                 net_quantity: net,
                 average_price: dec!(100),
+                last_price: last,
                 realized_pnl: dec!(0),
             },
-            last_price: last,
             traded,
         }
     }

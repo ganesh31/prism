@@ -173,10 +173,15 @@ impl Subscriber {
     }
 }
 
-/// What the OMS asks to value MARKET and SL-M orders.
+/// What the OMS asks to value MARKET and SL-M orders, and positions.
 pub trait LastPrice: Send + Sync {
     /// A price fit to value an order now, or `None`.
     fn last_price(&self, key: &InstrumentKey) -> Option<Decimal>;
+
+    /// The last price of any age, to value a position.
+    fn latest(&self, key: &InstrumentKey) -> Option<Decimal> {
+        self.last_price(key)
+    }
 }
 
 /// No prices: every MARKET and SL-M order is refused.
@@ -222,6 +227,10 @@ impl LastPrice for OrderPrices {
     fn last_price(&self, key: &InstrumentKey) -> Option<Decimal> {
         let now = Utc::now();
         self.bus.price_at(key, now, (self.in_session)(key, now))
+    }
+
+    fn latest(&self, key: &InstrumentKey) -> Option<Decimal> {
+        self.bus.latest(key).map(|l| l.price)
     }
 }
 
@@ -476,5 +485,14 @@ mod tests {
         assert!(fno("2035-01-01T10:14:59Z"));
         assert!(!cash("2035-01-06T04:30:00Z"));
         assert!(hours.warned.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_old_price_values_a_position_but_not_an_order() {
+        let bus = Arc::new(FeedBus::new(16));
+        bus.publish(tick(dec!(1500), "2020-12-24T04:30:00Z"));
+        let prices = OrderPrices::new(bus, |_, _| true);
+        assert_eq!(prices.last_price(&infy()), None);
+        assert_eq!(prices.latest(&infy()), Some(dec!(1500)));
     }
 }

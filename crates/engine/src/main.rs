@@ -498,7 +498,12 @@ async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl Int
     match st.oms.positions().await {
         Ok(book) => (
             StatusCode::OK,
-            Json(json!({ "status": "success", "broker": book.broker, "data": book.rows })),
+            Json(json!({
+                "status": "success",
+                "broker": book.broker,
+                "data": book.rows,
+                "total": book.total,
+            })),
         ),
         Err(e) => oms_error(e),
     }

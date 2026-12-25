@@ -10,14 +10,14 @@ Prism MVP is a desktop app for NSE equity and index F&O where you trade from the
 
 - Trade from a GPU-drawn chart: click a price to order, drag the order line to modify, cancel from the line.
 - Use real market data with no real money at risk.
-- Show net P&L after charges, so paper results look like real ones.
+- Show realised and unrealised P&L, before the broker's charges.
 - Ship installers for all three operating systems.
 
 **Done when**
 
 - [ ] On a trading day, logging in to Nuvama and the Dhan sandbox takes under 2 minutes and live ticks move the chart.
 - [ ] Limit, SL, SL-M and market orders placed from the chart work on paper and in the Dhan sandbox: each open order shows as a line, moves when dragged, and clears when filled or cancelled.
-- [ ] Net P&L after Dhan charges matches a hand calculation for 10 sample trades.
+- [ ] Realised and unrealised P&L match a hand calculation for 10 sample trades.
 - [ ] After market hours, a past session replays and paper chart trading works on it.
 - [ ] Tagging a release builds installers for Windows, macOS and Linux.
 
@@ -43,7 +43,7 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Paper fills | A limit fills only when price trades through it |
 | Paper MIS | Squared off at 15:15 as in OpenAlgo's sandbox (25 Dec 2026); this replaced "closing nothing automatically" |
 | Paper expiry | Settled when the contract stops trading, at its last price, as in OpenAlgo's sandbox (25 Dec 2026) |
-| P&L | Gross and net after charges; paper uses Dhan’s charges |
+| P&L | Gross only; Prism calculates no charges, the broker handles them (25 Dec 2026). This replaced net P&L after Dhan's charges |
 | Risk limits | Max order value (a separate one for futures), max quantity. The daily loss limit moved to Phase 2 (25 Dec 2026) |
 | Kill switch | By hand only; blocks new orders and modifies; open orders and positions stay. Its automatic trigger, exits while it is on and the 09:00 reset moved to Phase 2 (25 Dec 2026) |
 | Login | Guided manual login each morning; no stored TOTP secrets |
@@ -157,7 +157,7 @@ A `prism-broker-nuvama` crate implements `MarketData` for live ticks and a `Hist
 
 - Nuvama's feed is a plain TCP socket (`ncst.nuvamawealth.com:9443`) carrying one JSON message per line, not a WebSocket.
 - A subscribe replaces the whole symbol set, and requests sent back to back can be dropped, so the engine sends the full set in one batched request whenever it changes, as OpenAlgo does.
-- The set is the union of the open chart's symbol, the visible watchlist tab, and every symbol with an open order or position (so paper fills and the loss limit keep working). One subscription per symbol, however many views use it. If two wanted instruments share a Nuvama streaming symbol, neither gets live prices, and the log says so. Open orders and positions are read every 15 s from the active broker and paper; if a broker can't be read within 5 s, its last symbols stay subscribed. Until the app sends the chart and watchlist symbols (P-19, P-20), the engine's hidden `--watch EXCHANGE:SYMBOL` flag stands in for them.
+- The set is the union of the open chart's symbol, the visible watchlist tab, and every symbol with an open order or position (so paper fills and P&L keep working). One subscription per symbol, however many views use it. If two wanted instruments share a Nuvama streaming symbol, neither gets live prices, and the log says so. Open orders and positions are read every 15 s from the active broker and paper; if a broker can't be read within 5 s, its last symbols stay subscribed. Until the app sends the chart and watchlist symbols (P-19, P-20), the engine's hidden `--watch EXCHANGE:SYMBOL` flag stands in for them.
 - Each tick carries last price, volume, timestamp, and best bid and ask where Nuvama sends them. A quote without a readable time is skipped, since its price could be hours old. Ticks are kept in memory only; nothing stores raw ticks (the hidden `--record-dir` flag, for test data, is the one exception). The engine subscribes to Nuvama's `quote` type, from which OpenAlgo maps no best bid and ask (it takes those from the `quote2` depth type), so ticks have no bid and ask for now. Real quotes do carry them for a stock (`bPr`, `aPr`, seen 24 Dec 2026; zero for an index), so P-41 can add them without `quote2`.
 - A heartbeat goes out every 30 s. With nothing at all received for 180 s while a subscribed symbol's market is open, the engine reconnects (OpenAlgo's rule plus the market calendar; 30 s of quiet is normal on illiquid symbols). Quiet before the open does not count, to within one heartbeat. Changing the symbol set does not restart the 180 s, as it does in OpenAlgo, unless nothing was subscribed before.
 - On disconnect, reconnect with backoff (1, 2, 4 … 30 s, starting over once a quote arrives, not an error) and resubscribe; the app shows "Feed reconnecting" while down.
@@ -269,7 +269,7 @@ Every order can be placed, changed and cancelled on the chart, and every order a
 **What is drawn**
 
 - Open orders: a line per order, labelled side, type, quantity and price; buy in one colour, sell in another; pending changes shown dashed until the broker confirms.
-- Position: a line at the average price with quantity and live net P&L.
+- Position: a line at the average price with quantity and live P&L.
 - Fills: an arrow on the candle where each fill happened.
 
 **Rules**
@@ -373,27 +373,18 @@ The order limits are checked on every new order and every modify, before anythin
 
 **Acceptance:** unit tests cover each limit at, below and above its cap; a part lot is refused; cancels pass while the switch is on.
 
-## Charges and P&L
+## P&L
 
-Every fill is charged with Dhan’s rates for its segment, so each position shows gross P&L, total charges and net P&L.
-
-**Charge components per fill:** brokerage, STT or CTT, exchange transaction charges, SEBI turnover fee, stamp duty (buy side only), and GST at 18% on brokerage, exchange charges and the SEBI fee.
-
-**Rates**
-
-- Kept in a dated file, `charges/dhan.toml`, with one block per segment: equity delivery, equity intraday, index futures, index options.
-- The first version is filled in from Dhan’s published pricing and the current STT schedule; each block records its source link and effective date.
-- A fill uses the block in force on its trade date, so a rate change never rewrites past P&L.
-- Options STT and transaction charges apply to premium; futures to contract value.
-
-**P&L**
+Prism shows gross P&L and calculates no charges: the broker works out its own brokerage and taxes and bills them on the contract note (25 Dec 2026). Paper results are therefore before costs, and the app labels P&L as before charges.
 
 - Position P&L uses weighted average price, as brokers show it.
-- Realised P&L books on each closing fill; unrealised uses the last price.
-- Net P&L = gross − charges, shown per position and as a day total.
-- Every fill and its charge breakdown is stored in SQLite, with its broker, so the Phase 2 tax ledger can rebuild FIFO lots; this is a ledger of fills, not an order book, and it is needed because a broker's trade book only covers today.
+- Realised P&L books on each closing fill and is today's only. Unrealised P&L counts from the average price at the last price, also for a position held overnight.
+- The last price is the feed's, however old: only orders need a fresh one. When the feed has none, paper's saved last price counts. A replay's positions are valued at the replayed price.
+- P&L is shown per position and as a day total, per broker, rounded to the paisa.
+- A position with no price yet shows no P&L, never 0. The day total then counts only what it realised, and says it is not complete.
+- **Phase 2, before live orders:** every fill is stored in SQLite, with its broker, so the tax ledger can rebuild FIFO lots. A broker's trade book only covers today. Paper and sandbox trades are not taxed, so the MVP stores none (moved on 25 Dec 2026).
 
-**Acceptance:** unit tests check the charge breakdown for one fill in each segment against a hand calculation, and net P&L for 10 sample trades.
+**Acceptance:** unit tests check realised and unrealised P&L and the day total for 10 sample trades against a hand calculation.
 
 ## Desktop app and watchlists
 
@@ -404,7 +395,7 @@ The app has one fixed layout in the MVP: watchlists on the left, the chart in th
 - **Toolbar:** broker login status (Nuvama, Dhan), mode (Paper, Dhan sandbox, Replay), kill switch, one-click toggle, settings.
 - **Watchlists:** tabs of named lists, up to 50 symbols each; rows show symbol, last price, change and % change, updating live.
 - **Chart:** the symbol selected in the watchlist (Chart and Chart trading sections).
-- **Bottom panel:** tabs for open orders, positions with net P&L, and today’s trades.
+- **Bottom panel:** tabs for open orders, positions with P&L, and today’s trades.
 
 **Watchlists**
 
@@ -423,7 +414,7 @@ The app has one fixed layout in the MVP: watchlists on the left, the chart in th
 All engine state lives in one SQLite file in the OS data directory (for example `~/.local/share/prism/prism.db`), reached through the `prism-store` crate (ADR-0002).
 
 - **Library:** rusqlite with SQLite bundled, migrations by rusqlite_migration; the engine calls it through `spawn_blocking`.
-- **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, `history_coverage` in P-09, the paper broker's `paper_orders` and `paper_positions` in P-13, `fills` in P-18, `watchlists` in P-24. Each is a new migration. There is no table of orders sent to other brokers (ADR-0004).
+- **Tables arrive with their ticket:** `candles` (behind the `CandleStore` trait) and `settings` in P-03, `instruments` in P-06, `history_coverage` in P-09, the paper broker's `paper_orders` and `paper_positions` in P-13, `watchlists` in P-24. Each is a new migration. There is no table of orders sent to other brokers (ADR-0004).
 - **Encoding:** money and prices are `TEXT` holding the `Decimal` string; timestamps are `INTEGER` Unix milliseconds in UTC.
 - **Settings:** `settings(key TEXT PRIMARY KEY, value TEXT)`, one JSON row per section (`risk`, `broker`, `trading`) read into a typed struct with defaults; a missing row means defaults, and new fields need no migration.
 - **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`, plus the hidden development flags `--watch` and `--record-dir`.
@@ -474,8 +465,8 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | POST | `/api/v1/modifyorder` | Change price, trigger or quantity |
 | POST | `/api/v1/cancelorder` | Cancel one order |
 | GET | `/api/v1/orderbook` | Today's orders at the active broker (or paper) |
-| GET | `/api/v1/tradebook` | Today's fills with charges at the active broker (or paper) |
-| GET | `/api/v1/positionbook` | Positions with gross, charges and net P&L at the active broker (or paper) |
+| GET | `/api/v1/tradebook` | Today's fills at the active broker (or paper) |
+| GET | `/api/v1/positionbook` | Positions with realised and unrealised P&L, and the day total, at the active broker (or paper) |
 | GET | `/api/v1/history` | Candles for instrument, timeframe and range (from P-09) |
 | GET | `/api/v1/search` | Symbol search (from P-06) |
 | GET, PUT | `/api/v1/watchlists` | Read and save watchlists |
@@ -514,7 +505,7 @@ Every crate ships with unit tests that run in CI on each push, and each version 
 
 ## Out of scope and risks
 
-**Not in the MVP:** live orders, the daily loss limit and the automatic kill switch, the VPS and static IP, Kite, Nuvama orders, Dhan data, market depth, option chain, multiple charts, drawing tools, strategies, backtesting, webhooks, alerts, the tax ledger, partial fills, a merged order book across brokers, several accounts or one window per broker, signed installers, and the DuckDB candle store (added with backtesting in Phase 2, or once candles pass about 50 million rows).
+**Not in the MVP:** live orders, charges and net P&L, the daily loss limit and the automatic kill switch, the VPS and static IP, Kite, Nuvama orders, Dhan data, market depth, option chain, multiple charts, drawing tools, strategies, backtesting, webhooks, alerts, the tax ledger, partial fills, a merged order book across brokers, several accounts or one window per broker, signed installers, and the DuckDB candle store (added with backtesting in Phase 2, or once candles pass about 50 million rows).
 
 **Risks**
 
@@ -524,7 +515,7 @@ Every crate ships with unit tests that run in CI on each push, and each version 
 | Nuvama API Connect is free only for a first year | Data cost appears later | Same Phase 2 change; check the plan’s end date in the API Connect dashboard |
 | GPUI is still 0.x | Breaking upgrades | Pin GPUI Kit to 1.x and commit `Cargo.lock` |
 | Unit tests alone miss UI and timing bugs in chart trading | Wrong order on the chart | The manual pre-release checklist; paper and sandbox only in the MVP |
-| Charge rates change (STT, exchange fees) | Net P&L drifts | Dated rate blocks with source links, reviewed each release |
+| P&L leaves out charges | Paper results look better than real ones | The app labels P&L as before charges; the broker's contract note has the real costs |
 | Unsigned installers | OS warnings scare users | README steps; signing in Phase 2 |
 
 The work is broken into tickets: Tickets

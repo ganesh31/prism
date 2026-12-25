@@ -1,6 +1,6 @@
 # Prism MVP tickets
 
-41 tickets in six milestones, in build order, one of them since moved to Phase 2 (P-16); each names the spec section it implements and the tickets it waits on.
+41 tickets in six milestones, in build order, P-16 since moved to Phase 2 and P-17 dropped; each names the spec section it implements and the tickets it waits on.
 
 ## M1 · Foundations
 
@@ -63,9 +63,9 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-14 | Dhan sandbox adapter: modify, order-book polling for updates (in-memory last poll only), lookup by order tag, orders placed outside Prism shown, security id from the symbol master; order and position rows named through Dhan's `securityId`, as OpenAlgo does, since its F&O names differ from ours and those contracts get no live prices; an order that fills between the separate reads of orders and positions keeps its live prices | Orders | P-06, P-37 | To do |
 | P-15 | Risk limits: order value (futures have their own limit), quantity in shares or lots, whole lots only. The daily loss limit moved to Phase 2 | Risk limits and kill switch | P-13 | Done |
 | P-16 | Moved to Phase 2, with the daily loss limit from P-15 (25 Dec 2026); the manual switch stays as it is. Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset; exits also pass the order limits, so a large position can always be closed; the 09:00 reset reads the positions again first, so yesterday's loss cannot turn the switch back on | Risk limits and kill switch | P-15 | Phase 2 |
-| P-17 | Charges: dated Dhan rate file, per-fill breakdown for four segments | Charges and P&L | P-13 | To do |
-| P-18 | P&L per broker: realised, unrealised, gross, charges, net, day total; fills stored for the tax ledger | Charges and P&L | P-17 | To do |
-| P-40 | Exact prices from JSON numbers: broker prices sent as numbers become `Decimal` without passing through `f64` (for example `serde_json`'s `arbitrary_precision`, which changes numbers in every crate, so check them all) | Charges and P&L | P-08 | To do |
+| P-17 | Dropped on 25 Dec 2026: Prism calculates no charges, the broker handles them. Was: dated Dhan rate file, per-fill breakdown for four segments | P&L | P-13 | Dropped |
+| P-18 | P&L per broker, before charges: realised, unrealised, day total; storing fills for the tax ledger moved to Phase 2 | P&L | P-13 | Done |
+| P-40 | Exact prices from JSON numbers: broker prices sent as numbers become `Decimal` without passing through `f64` (for example `serde_json`'s `arbitrary_precision`, which changes numbers in every crate, so check them all) | P&L | P-08 | To do |
 | P-41 | Best bid and ask on ticks where Nuvama sends them: `bPr` and `aPr` in the `quote` type, zero for an index | Nuvama data | P-08 | To do |
 
 **Build order:** P-37 first: it replaces the M1 OMS order book and slot picker (ADR-0004, ADR-0005) before the paper broker and Dhan adapter build on them.
@@ -94,7 +94,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-28 | Order lines, position line, fill markers | Chart trading | P-25, P-20 | To do |
 | P-29 | Click to order: side rules, modifiers, mini ticket, one-click mode, market buttons | Chart trading | P-28 | To do |
 | P-30 | Drag to modify, × to cancel, exit position | Chart trading | P-28 | To do |
-| P-31 | Bottom panel: open orders, positions with net P&L, trades | Desktop app and watchlists | P-22, P-18 | To do |
+| P-31 | Bottom panel: open orders, positions with P&L, trades | Desktop app and watchlists | P-22, P-18 | To do |
 | P-32 | Settings: default quantity, SL offset, risk limits, active broker and paper mode | Desktop app; Broker plugins | P-22, P-37 | To do |
 | P-33 | Replay controls and REPLAY banner; warns about open orders before a replay starts | Feed bus, candles and replay | P-12, P-25 | To do |
 

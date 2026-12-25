@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(positions[0].net_quantity, 75);
         let key = (infy(), Product::Cnc);
         let last = again.state.lock().await.book.position(&key).cloned();
-        assert_eq!(last.unwrap().last_price, Some(dec!(104)));
+        assert_eq!(last.unwrap().position.last_price, Some(dec!(104)));
         // Already triggered: the limit alone decides now.
         trade(&again, dec!(101), t(10, 5, 1)).await;
         let orders = again.orders().await.unwrap();
@@ -646,7 +646,7 @@ mod tests {
         trade(&paper, dec!(97), t(10, 0, 2)).await;
         let last = async || {
             let (_, positions) = store.load_paper(t(9, 0, 0)).await.unwrap();
-            positions[0].last_price
+            positions[0].position.last_price
         };
         // A price alone is not worth a write per tick.
         assert_eq!(last().await, Some(dec!(99)));
@@ -669,7 +669,7 @@ mod tests {
         assert!(paper.shut_down().await);
         let (orders, positions) = store.load_paper(t(9, 0, 0)).await.unwrap();
         assert_eq!(orders[0].order.status, OrderStatus::Complete);
-        assert_eq!(positions[0].last_price, Some(dec!(99)));
+        assert_eq!(positions[0].position.last_price, Some(dec!(99)));
     }
 
     #[tokio::test(start_paused = true)]

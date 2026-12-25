@@ -1,7 +1,7 @@
 info:
   name: An unknown speed is refused
   type: http
-  seq: 9
+  seq: 10
 
 http:
   method: POST

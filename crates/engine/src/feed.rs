@@ -242,6 +242,7 @@ mod tests {
             product: Product::Mis,
             net_quantity,
             average_price: dec!(100),
+            last_price: None,
             realized_pnl: dec!(0),
         }
     }
