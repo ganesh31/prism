@@ -23,12 +23,16 @@ pub struct Message {
     /// Only for connections subscribed to it; `None` is for all.
     pub key: Option<InstrumentKey>,
     pub text: Utf8Bytes,
+    /// Its place among the ticks and candles, which come by two channels.
+    pub order: u64,
 }
 
 /// What one connection receives.
 pub struct Feeds {
     pub ticks: broadcast::Receiver<Arc<Message>>,
     pub account: broadcast::Receiver<Arc<Message>>,
+    /// Raised when a message was lost before it got here.
+    pub lost: watch::Receiver<()>,
 }
 
 /// The hub. Clones share it.
@@ -40,6 +44,7 @@ struct Inner {
     bus: Arc<FeedBus>,
     ticks: broadcast::Sender<Arc<Message>>,
     account: broadcast::Sender<Arc<Message>>,
+    lost: watch::Sender<()>,
     status: watch::Sender<Option<Utf8Bytes>>,
     /// How many connections want each symbol.
     wanted: Mutex<HashMap<InstrumentKey, usize>>,
@@ -49,6 +54,8 @@ struct Inner {
     /// live one slips in after a replay starts.
     replay: Mutex<Option<Playing>>,
     replays: AtomicU64,
+    /// Ticks and candles sent. Counted while `replay` is held.
+    sent: AtomicU64,
 }
 
 struct Playing {
@@ -70,11 +77,13 @@ impl Live {
             bus,
             ticks: broadcast::channel(TICKS_HELD).0,
             account: broadcast::channel(ACCOUNT_HELD).0,
+            lost: watch::channel(()).0,
             status: watch::channel(None).0,
             wanted: Mutex::default(),
             changed: watch::channel(()).0,
             replay: Mutex::default(),
             replays: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
         }))
     }
 
@@ -82,7 +91,18 @@ impl Live {
         Feeds {
             ticks: self.0.ticks.subscribe(),
             account: self.0.account.subscribe(),
+            lost: self.0.lost.subscribe(),
         }
+    }
+
+    /// Ends every connection, as if each had missed a message: the app then
+    /// reads everything again.
+    pub fn lost(&self) {
+        self.0.lost.send_replace(());
+    }
+
+    fn next_order(&self) -> u64 {
+        self.0.sent.fetch_add(1, Ordering::Relaxed)
     }
 
     /// How many connections there are.
@@ -104,8 +124,9 @@ impl Live {
         }
         let key = Some(tick.instrument.clone());
         let text = tick_text(tick, replay);
+        let order = self.next_order();
         // No receiver left is not an error.
-        let _ = self.0.ticks.send(Arc::new(Message { key, text }));
+        let _ = self.0.ticks.send(Arc::new(Message { key, text, order }));
     }
 
     fn send_candle(&self, key: &InstrumentKey, candle: &Candle, replay: bool) {
@@ -119,7 +140,8 @@ impl Live {
             "candle": crate::history::row(candle),
         });
         let (key, text) = (Some(key.clone()), body.to_string().into());
-        let _ = self.0.account.send(Arc::new(Message { key, text }));
+        let order = self.next_order();
+        let _ = self.0.account.send(Arc::new(Message { key, text, order }));
     }
 
     /// A message for every connection.
@@ -127,8 +149,12 @@ impl Live {
         if self.clients() == 0 {
             return;
         }
-        let text = message.to_string().into();
-        let _ = self.0.account.send(Arc::new(Message { key: None, text }));
+        let message = Message {
+            key: None,
+            text: message.to_string().into(),
+            order: 0,
+        };
+        let _ = self.0.account.send(Arc::new(message));
     }
 
     /// The engine's status, for every connection and those still to come.

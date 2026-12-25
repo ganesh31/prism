@@ -13,10 +13,9 @@ use prism_core::OrderUpdate;
 use prism_oms::{OrderRow, Positions, RiskEvent};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError, error::TryRecvError};
-use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 
 /// How often positions are read while nothing trades.
@@ -42,9 +41,12 @@ type Followed = (&'static str, u64);
 /// Runs for the life of the engine. The parts wait for each other only
 /// where they say so: a broker slow to answer does not hold up the rest.
 pub async fn run(st: Shared) {
-    let (followed, now_followed) = watch::channel(None);
-    let (events, status) = (st.oms.risk_events(), send_status(&st, now_followed));
-    tokio::join!(follow_route(&st, followed), send_risks(&st, events), status);
+    let (events, statuses) = (st.oms.risk_events(), Statuses::default());
+    tokio::join!(
+        follow_route(&st, &statuses),
+        send_risks(&st, events),
+        statuses.watch(&st)
+    );
 }
 
 async fn send_risks(st: &AppState, mut events: broadcast::Receiver<RiskEvent>) {
@@ -69,7 +71,11 @@ async fn send_risks(st: &AppState, mut events: broadcast::Receiver<RiskEvent>) {
                 "message": message,
             }),
             Err(RecvError::Lagged(missed)) => {
-                tracing::warn!(missed, "risk events came faster than they could be sent");
+                tracing::warn!(
+                    missed,
+                    "risk events came faster than they could be sent; closing the app's connections"
+                );
+                st.live.lost();
                 continue;
             }
             Err(RecvError::Closed) => return,
@@ -107,26 +113,40 @@ fn status(st: &AppState, (broker, books): Followed) -> Value {
     })
 }
 
-/// Looks at everything each second, and at once after a switch.
-async fn send_status(st: &AppState, mut followed: watch::Receiver<Option<Followed>>) {
-    let mut second = interval(Duration::from_secs(1));
-    second.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut last = None;
-    loop {
-        tokio::select! {
-            _ = second.tick() => {}
-            changed = followed.changed() => if changed.is_err() { return },
+/// The status last sent, and the broker it is about.
+#[derive(Default)]
+struct Statuses(Mutex<(Option<Followed>, Option<Value>)>);
+
+impl Statuses {
+    /// Sends the status if it changed; `followed` is a new broker.
+    fn send(&self, st: &AppState, followed: Option<Followed>) {
+        // Held while it is sent, so an older one never comes last.
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (broker, last) = &mut *guard;
+        *broker = followed.or(*broker);
+        // Between a switch and its own status, one would be half old.
+        let current = *st.oms.route_changes().borrow();
+        let now = broker.filter(|&(_, books)| books == current);
+        let now = now.map(|broker| status(st, broker));
+        if let Some(now) = now.filter(|now| last.as_ref() != Some(now)) {
+            st.live.status(&now);
+            *last = Some(now);
         }
-        let now = followed.borrow_and_update().map(|f| status(st, f));
-        if now.is_some() && now != last {
-            now.iter().for_each(|now| st.live.status(now));
-            last = now;
+    }
+
+    /// Looks at everything each second.
+    async fn watch(&self, st: &AppState) {
+        let mut second = interval(Duration::from_secs(1));
+        second.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            second.tick().await;
+            self.send(st, None);
         }
     }
 }
 
 /// Follows the broker orders go to.
-async fn follow_route(st: &AppState, followed: watch::Sender<Option<Followed>>) {
+async fn follow_route(st: &AppState, statuses: &Statuses) {
     let mut routes = st.oms.route_changes();
     loop {
         let books = *routes.borrow_and_update();
@@ -136,24 +156,31 @@ async fn follow_route(st: &AppState, followed: watch::Sender<Option<Followed>>) 
             biased;
             // Ends a read the old broker has not answered, too.
             _ = routes.changed() => {}
-            () = follow(st, (broker, books), updates, &followed) => {}
+            () = follow(st, (broker, books), updates, statuses) => {}
         }
     }
 }
 
-/// Follows one broker, or one replay, until dropped.
+/// Follows one broker, or one replay, until dropped or no longer in use.
 async fn follow(
     st: &AppState,
     (broker, books): Followed,
     mut updates: broadcast::Receiver<OrderUpdate>,
-    followed: &watch::Sender<Option<Followed>>,
+    statuses: &Statuses,
 ) {
+    let routes = st.oms.route_changes();
+    // A switch can fall between a read and the news of it. What was read may
+    // then be the new broker's, whose status goes first.
+    let switched = || *routes.borrow() != books;
     // Without it the next change sends the whole book.
     let first = timeout(FIRST_READ, st.oms.orders()).await;
     let mut last = first.ok().and_then(Result::ok).map(|book| book.rows);
-    // The app reads the books after the status this sends, so it has all of
-    // `last`.
-    followed.send_replace(Some((broker, books)));
+    if switched() {
+        return;
+    }
+    // Before anything else about this broker. The app then reads the books,
+    // so it has all of `last`.
+    statuses.send(st, Some((broker, books)));
 
     let mut open = true;
     // When to read the order book, if something changed.
@@ -169,6 +196,7 @@ async fn follow(
             biased;
             () = sleep_until(orders_due.unwrap_or_else(Instant::now)), if orders_due.is_some() => {
                 match st.oms.orders().await {
+                    _ if switched() => return,
                     Ok(book) => {
                         for order in changed(last.as_deref(), &book.rows) {
                             st.live.account(&json!({ "type": "order", "data": order }));
@@ -211,6 +239,9 @@ async fn follow(
                     positions_due = Instant::now() + wait;
                 }
                 held = read.or_else(|| st.oms.revalue(held.as_ref()?));
+                if switched() {
+                    return;
+                }
                 if let Some(book) = &held
                     && held != sent
                 {
@@ -243,7 +274,6 @@ mod tests {
     use rust_decimal_macros::dec;
     use serde_json::{Value, json};
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::time::sleep;
 
@@ -437,6 +467,47 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_switch_is_told_before_the_new_brokers_positions() {
+        let first = Fake::new("first", vec![], vec![position("INFY", 5)]);
+        let mut desk = follow(first).await;
+        sleep(Duration::from_secs(1)).await;
+        account(&mut desk.feeds);
+        let other = Fake::new("other", vec![], vec![position("TCS", 1)]);
+        desk.replay(other).await;
+        sleep(Duration::from_secs(1)).await;
+        let sent = account(&mut desk.feeds);
+        let at = |kind: &str, broker: &str| {
+            let is = |m: &Value| m["type"] == kind && m[broker] == "other";
+            sent.iter().position(is).unwrap()
+        };
+        assert!(
+            at("status", "orders_to") < at("position", "broker"),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_risk_events_close_every_connection() {
+        let st = Arc::new(state("key"));
+        let mut app = crate::ws::tests::App::connect(&st, 200);
+        tokio::spawn(run(st.clone()));
+        soon().await;
+        // More than the OMS holds, before they can be sent on.
+        for _ in 0..40 {
+            st.oms.halt();
+            st.oms.resume();
+        }
+        let closed = loop {
+            if let axum::extract::ws::Message::Close(frame) = app.message().await.unwrap() {
+                break frame.unwrap();
+            }
+        };
+        assert_eq!(closed.code, axum::extract::ws::close_code::AGAIN);
+        app.served.await.unwrap();
+        assert_eq!(st.live.clients(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_order_changed_during_a_switch_is_not_lost() {
         let mut desk = follow(Fake::new("first", vec![], vec![])).await;
         let other = Fake::new("other", vec![open("SBIN")], vec![]);
@@ -475,9 +546,13 @@ mod tests {
         let mut desk = follow(Fake::new("first", vec![], vec![])).await;
         let other = Fake::new("other", vec![], vec![]);
         other.stalled.store(true, Ordering::Relaxed);
+        desk.heard("status");
         desk.replay(other).await;
+        desk.st.oms.halt();
         sleep(Duration::from_millis(1100)).await;
         let status = desk.heard("status");
+        let old = status.iter().any(|m| m["orders_to"] == "first");
+        assert!(!old, "none is half old: {status:?}");
         assert_eq!(status.last().unwrap()["orders_to"], "other");
     }
 

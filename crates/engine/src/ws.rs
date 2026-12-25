@@ -13,8 +13,10 @@ use prism_core::InstrumentKey;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::Receiver;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 /// Most symbols on one connection.
@@ -72,6 +74,8 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
         .collect();
     let mut ping = interval(PING);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // A tick read too early, while looking for those before a candle.
+    let mut next_tick: Option<Arc<live::Message>> = None;
     loop {
         for message in out {
             match timeout(SEND_LIMIT, socket.send(message)).await {
@@ -86,17 +90,24 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
         out = tokio::select! {
             // Ticks last: a flood of them must not hold up the rest.
             biased;
+            Ok(()) = feeds.lost.changed() => {
+                return close(&mut socket, "messages were lost: connect again and read everything").await;
+            }
             message = feeds.account.recv() => match message {
-                Ok(m) if hears(&hold, &m) => vec![Message::Text(m.text.clone())],
+                Ok(m) if hears(&hold, &m) => {
+                    let mut out = vec![];
+                    if m.key.is_some() {
+                        // A candle comes after the ticks it is made of.
+                        let ticks = ticks_before(m.order, &mut next_tick, &mut feeds.ticks);
+                        out.extend(ticks.filter(|t| hears(&hold, t)).map(|t| Message::Text(t.text.clone())));
+                    }
+                    out.push(Message::Text(m.text.clone()));
+                    out
+                }
                 Ok(_) => vec![],
                 Err(RecvError::Lagged(missed)) => {
                     tracing::warn!(missed, "an app connection fell behind; closing it");
-                    let close = Message::Close(Some(CloseFrame {
-                        code: close_code::AGAIN,
-                        reason: "fell behind: connect again and read everything".into(),
-                    }));
-                    let _ = timeout(SEND_LIMIT, socket.send(close)).await;
-                    return;
+                    return close(&mut socket, "fell behind: connect again and read everything").await;
                 }
                 Err(RecvError::Closed) => return,
             },
@@ -107,7 +118,12 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
                 Some(Message::Ping(_) | Message::Pong(_)) => vec![],
                 Some(Message::Close(_)) | None => return,
             },
-            tick = feeds.ticks.recv() => match tick {
+            tick = async {
+                match next_tick.take() {
+                    Some(tick) => Ok(tick),
+                    None => feeds.ticks.recv().await,
+                }
+            } => match tick {
                 Ok(m) if hears(&hold, &m) => vec![Message::Text(m.text.clone())],
                 Ok(_) => vec![],
                 Err(RecvError::Lagged(missed)) => {
@@ -118,6 +134,34 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
             },
         };
     }
+}
+
+async fn close(socket: &mut impl Socket, reason: &'static str) {
+    let close = Message::Close(Some(CloseFrame {
+        code: close_code::AGAIN,
+        reason: reason.into(),
+    }));
+    let _ = timeout(SEND_LIMIT, socket.send(close)).await;
+}
+
+/// The waiting ticks sent before `order`. The first one after it is left in
+/// `next`.
+fn ticks_before(
+    order: u64,
+    next: &mut Option<Arc<live::Message>>,
+    ticks: &mut Receiver<Arc<live::Message>>,
+) -> impl Iterator<Item = Arc<live::Message>> {
+    std::iter::from_fn(move || {
+        while next.is_none() {
+            match ticks.try_recv() {
+                Ok(tick) => *next = Some(tick),
+                // Old ticks may be missed.
+                Err(TryRecvError::Lagged(_)) => {}
+                Err(_) => return None,
+            }
+        }
+        next.take_if(|tick| tick.order < order)
+    })
 }
 
 fn hears(hold: &Hold, message: &live::Message) -> bool {
@@ -145,6 +189,7 @@ fn text(body: Value) -> Message {
 fn unreadable(message: impl ToString) -> Message {
     text(json!({
         "type": "error",
+        "status": "error",
         "code": "invalid_request",
         "message": message.to_string(),
     }))
@@ -168,17 +213,18 @@ fn answer(request: &str, st: &AppState, hold: &mut Hold) -> Vec<Message> {
         }
         Action::Subscribe => {
             let master = st.symbols.current();
-            for key in keys.filter(|key| !hold.has(key)).collect::<Vec<_>>() {
+            for key in keys {
+                if hold.has(&key) {
+                    continue;
+                }
                 let known = master.get(&key).is_some() || st.live.replays(&key);
                 let code = if !known {
                     "unknown_symbol"
                 } else if hold.keys().len() >= MAX_SYMBOLS {
                     "too_many_symbols"
                 } else {
-                    // One named twice in a request is taken once.
-                    if hold.add(key.clone()) {
-                        last.extend(st.live.last(&key).map(Message::Text));
-                    }
+                    hold.add(key.clone());
+                    last.extend(st.live.last(&key).map(Message::Text));
                     continue;
                 };
                 refused.push(json!({
@@ -211,7 +257,6 @@ pub(crate) mod tests {
     use prism_core::{Instrument, InstrumentKind};
     use prism_symbols::{SymbolMaster, Symbols};
     use rust_decimal_macros::dec;
-    use std::sync::Arc;
     use tokio::sync::mpsc;
 
     pub fn listed(symbols: impl IntoIterator<Item = String>) -> Symbols {
@@ -452,6 +497,46 @@ pub(crate) mod tests {
         assert_eq!(answer["refused"][0]["code"], "too_many_symbols");
         let again = app.subscribe(&["S000"]).await;
         assert_eq!(again["refused"], json!([]), "one it holds is no more");
+
+        app.say(request("unsubscribe", &["S000"]));
+        app.hear().await;
+        let twice = app.subscribe(&["S500", "S500"]).await;
+        assert_eq!(twice["symbols"].as_array().unwrap().len(), 500);
+        assert_eq!(
+            twice["refused"],
+            json!([]),
+            "named twice, it takes one place"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_candle_comes_after_its_ticks_and_before_later_ones() {
+        let st = engine();
+        let mut app = App::connect(&st, 16);
+        app.subscribe(&["INFY"]).await;
+        let replay = st.live.replayed(nse("INFY"));
+        replay.start();
+        let candle = prism_core::Candle {
+            time: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            open: dec!(1),
+            high: dec!(2),
+            low: dec!(1),
+            close: dec!(2),
+            volume: 7,
+        };
+        // All before the connection gets to run.
+        replay.tick(&tick("INFY", dec!(1)));
+        replay.tick(&tick("INFY", dec!(2)));
+        replay.candle(&candle);
+        replay.tick(&tick("INFY", dec!(3)));
+        replay.tick(&tick("INFY", dec!(4)));
+        replay.candle(&candle);
+        let mut heard = vec![];
+        for _ in 0..6 {
+            let m = app.hear().await;
+            heard.push(m["ltp"].as_str().unwrap_or("candle").to_owned());
+        }
+        assert_eq!(heard, ["1", "2", "candle", "3", "4", "candle"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -467,6 +552,7 @@ pub(crate) mod tests {
             app.say(bad);
             let answer = app.hear().await;
             assert_eq!(answer["type"], "error", "{bad}");
+            assert_eq!(answer["status"], "error");
             assert_eq!(answer["code"], "invalid_request");
             assert!(answer["message"].is_string());
         }

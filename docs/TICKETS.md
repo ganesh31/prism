@@ -86,7 +86,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | --- | --- | --- | --- | --- |
 | P-22 | App shell: fixed layout, engine connection, start the bundled engine | Desktop app and watchlists | P-19 | To do |
 | P-23 | Toolbar: broker status, mode, kill switch, one-click toggle | Desktop app and watchlists | P-22 | To do |
-| P-39 | Feed status shown: Nuvama's feed state (idle, connected, reconnecting), which nothing reads yet, reaches `/health` and the `/ws` `status` message, and the app shows "Feed reconnecting" while the feed is down | Nuvama data; Engine API | P-08, P-20, P-23 | To do |
+| P-39 | Feed status shown: Nuvama's feed state (idle, connected, reconnecting), which the `/ws` `status` message already has, reaches `/health`, and the app shows "Feed reconnecting" while the feed is down | Nuvama data; Engine API | P-08, P-20, P-23 | To do |
 | P-24 | Watchlists: named tabs, 50-symbol cap, search to add, reorder | Desktop app and watchlists | P-22, P-06 | To do |
 | P-25 | Chart core: candles, axes, crosshair, pan and zoom, live updates, load more history | Chart | P-22, P-20 | To do |
 | P-26 | Timeframe picker with custom minutes | Chart | P-25, P-11 | To do |
