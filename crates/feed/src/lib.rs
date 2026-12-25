@@ -41,8 +41,16 @@ pub struct LatestPrice {
 }
 
 pub struct FeedBus {
-    tx: broadcast::Sender<Tick>,
-    latest: RwLock<HashMap<InstrumentKey, LatestPrice>>,
+    /// Each tick with its number.
+    tx: broadcast::Sender<(u64, Tick)>,
+    latest: RwLock<Latest>,
+}
+
+#[derive(Default)]
+struct Latest {
+    prices: HashMap<InstrumentKey, LatestPrice>,
+    /// The number of the last tick published; the first is 1.
+    published: u64,
 }
 
 impl Default for FeedBus {
@@ -70,7 +78,8 @@ impl FeedBus {
         // Held through the send, so with several publishers the last tick
         // consumers see is also the latest price.
         let mut latest = self.latest.write().unwrap_or_else(PoisonError::into_inner);
-        latest.insert(
+        latest.published += 1;
+        latest.prices.insert(
             tick.instrument.clone(),
             LatestPrice {
                 price: tick.ltp,
@@ -78,7 +87,14 @@ impl FeedBus {
             },
         );
         // No consumers is not an error: the latest price is still kept.
-        self.tx.send(tick).unwrap_or(0)
+        self.tx.send((latest.published, tick)).unwrap_or(0)
+    }
+
+    /// The number of the last tick published, 0 before the first. A tick
+    /// with a higher number came later.
+    pub fn published(&self) -> u64 {
+        let latest = self.latest.read().unwrap_or_else(PoisonError::into_inner);
+        latest.published
     }
 
     /// A new consumer, named in the log when it falls behind. It sees ticks
@@ -96,6 +112,7 @@ impl FeedBus {
         self.latest
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .prices
             .get(key)
             .copied()
     }
@@ -120,7 +137,7 @@ impl FeedBus {
 /// One consumer of the bus.
 pub struct Subscriber {
     name: &'static str,
-    rx: broadcast::Receiver<Tick>,
+    rx: broadcast::Receiver<(u64, Tick)>,
     dropped: u64,
 }
 
@@ -128,9 +145,14 @@ impl Subscriber {
     /// The next tick, or `None` once the bus is gone. If this consumer fell
     /// behind, the ticks it missed are logged and skipped.
     pub async fn recv(&mut self) -> Option<Tick> {
+        self.recv_numbered().await.map(|(_, tick)| tick)
+    }
+
+    /// As [`Self::recv`], with the tick's number (see [`FeedBus::published`]).
+    pub async fn recv_numbered(&mut self) -> Option<(u64, Tick)> {
         loop {
             match self.rx.recv().await {
-                Ok(tick) => return Some(tick),
+                Ok(numbered) => return Some(numbered),
                 Err(RecvError::Lagged(n)) => {
                     self.dropped += n;
                     tracing::warn!(
@@ -319,6 +341,22 @@ mod tests {
             }
             assert_eq!(seen, [dec!(1500), dec!(1501), dec!(1499.5)]);
             assert_eq!(sub.dropped(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn ticks_are_numbered_in_the_order_sent() {
+        let bus = FeedBus::new(2);
+        assert_eq!(bus.published(), 0);
+        let mut late = bus.subscribe("late");
+        for ltp in [dec!(100), dec!(101), dec!(102)] {
+            bus.publish(tick(ltp, "2026-12-21T10:00:00+05:30"));
+        }
+        assert_eq!(bus.published(), 3);
+        // The first was dropped; the numbers of the rest do not move.
+        for (number, ltp) in [(2, dec!(101)), (3, dec!(102))] {
+            let (n, t) = late.recv_numbered().await.unwrap();
+            assert_eq!((n, t.ltp), (number, ltp));
         }
     }
 

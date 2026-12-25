@@ -12,7 +12,7 @@ mod paper;
 mod risk;
 
 pub use active::{ActiveBroker, ActiveError, BrokerSettings, Switch};
-pub use paper::{PAPER_ID, PaperBroker, PaperPlugin, REPLAY_ID};
+pub use paper::{DayTimes, PAPER_ID, PaperBroker, PaperHours, PaperPlugin, REPLAY_ID, paper_day};
 pub use risk::{RiskError, RiskLimits};
 
 use prism_broker::{BrokerError, ExecutionBroker, Tradability};

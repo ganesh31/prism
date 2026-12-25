@@ -8,6 +8,10 @@
 //! orders (docs/adr/0004), and the tag of each order so a retry fills once.
 //! Both are in memory until P-13 saves them.
 
+mod hours;
+
+pub use hours::{DayTimes, PaperHours, paper_day};
+
 use async_trait::async_trait;
 use prism_broker::{
     BrokerError, BrokerPlugin, BrokerResult, Capabilities, ExecutionBroker, SessionStatus,

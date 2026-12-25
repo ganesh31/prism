@@ -55,7 +55,7 @@ pub(crate) fn derivative_symbol(
 /// A refresh drops expired contracts, so this is how an order for one is
 /// still told it expired rather than that the symbol is unknown, across
 /// refreshes and restarts, without keeping old rows.
-pub(crate) fn expiry_in_symbol(symbol: &str) -> Option<NaiveDate> {
+pub fn expiry_in_symbol(symbol: &str) -> Option<NaiveDate> {
     let (underlying, rest) = UNDERLYINGS
         .iter()
         .find_map(|u| symbol.strip_prefix(u).map(|r| (*u, r)))?;
