@@ -27,7 +27,7 @@ use prism_broker_nuvama::NuvamaPlugin;
 use prism_core::*;
 use prism_oms::{
     ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperHours, PaperPlugin, Placed,
-    RiskLimits,
+    RiskError, RiskLimits,
 };
 use prism_secrets::{ExposeSecret, KeychainStore, SecretName, SecretStore, SecretString, names};
 use prism_symbols::Symbols;
@@ -369,6 +369,7 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
     use prism_broker::BrokerError as B;
     let (status, code) = match &e {
         OmsError::Halted => (StatusCode::SERVICE_UNAVAILABLE, "kill_switch"),
+        OmsError::Risk(RiskError::PartLot { .. }) => (StatusCode::BAD_REQUEST, "invalid_request"),
         OmsError::Risk(_) => (StatusCode::UNPROCESSABLE_ENTITY, "risk_limit"),
         OmsError::NotActive { .. } => (StatusCode::CONFLICT, "broker_not_active"),
         OmsError::NotFound(_) => (StatusCode::NOT_FOUND, "order_not_found"),
@@ -387,7 +388,17 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
             (StatusCode::BAD_GATEWAY, "broker_unavailable")
         }
     };
-    error(status, code, e)
+    let exceeded = match &e {
+        OmsError::Risk(risk) => risk.exceeded(),
+        _ => None,
+    };
+    let (status, Json(mut body)) = error(status, code, e);
+    if let Some(over) = exceeded {
+        body["limit"] = json!(over.limit);
+        body["value"] = json!(over.value.normalize().to_string());
+        body["cap"] = json!(over.cap.normalize().to_string());
+    }
+    (status, Json(body))
 }
 
 /// Request body in OpenAlgo's `/api/v1/placeorder` shape, so existing
@@ -726,6 +737,27 @@ mod tests {
         assert_eq!(code(OmsError::NotReplayed(replaying)).1, "not_tradable");
         let expired = NotTradable::Expired(chrono::NaiveDate::from_ymd_opt(2026, 12, 29).unwrap());
         assert_eq!(code(refused(expired)).1, "not_tradable");
+
+        use rust_decimal_macros::dec;
+        let (value, max) = (dec!(300000), dec!(200000));
+        let (status, Json(body)) = oms_error(RiskError::OrderValue { value, max }.into());
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["code"], "risk_limit");
+        assert_eq!(body["limit"], "max_order_value");
+        assert_eq!(body["value"], "300000");
+        assert_eq!(body["cap"], "200000");
+        let part = RiskError::PartLot {
+            qty: 66,
+            lot_size: 65,
+        };
+        let (status, Json(body)) = oms_error(part.into());
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_request");
+        assert!(body.get("limit").is_none());
+        let (_, Json(body)) = oms_error(RiskError::NoPrice.into());
+        assert_eq!(body["code"], "risk_limit");
+        assert!(body.get("limit").is_none());
+
         let (status, Json(body)) = unauthorized();
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body["code"], "invalid_api_key");

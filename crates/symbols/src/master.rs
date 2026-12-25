@@ -197,6 +197,10 @@ impl Tradability for Symbols {
     fn tradable(&self, key: &InstrumentKey) -> Result<(), NotTradable> {
         self.check(key, ist_date(Utc::now()))
     }
+
+    fn lot_size(&self, key: &InstrumentKey) -> Option<u32> {
+        Some(self.current().get(key)?.lot_size)
+    }
 }
 
 /// Dhan's security id for each tradable instrument.
@@ -325,6 +329,15 @@ mod tests {
         assert_eq!(s.check(&idx, day(20)), Err(NotTradable::DataOnly));
         let none = InstrumentKey::new(Exchange::Nse, "NOSUCH");
         assert_eq!(s.check(&none, day(20)), Err(NotTradable::Unknown));
+    }
+
+    #[test]
+    fn a_contract_keeps_its_lot_size_past_expiry() {
+        let s = Symbols::new(master());
+        let fut = InstrumentKey::new(Exchange::Nfo, "NIFTY29DEC26FUT");
+        assert_eq!(s.lot_size(&fut), Some(65));
+        let none = InstrumentKey::new(Exchange::Nfo, "NIFTY27NOV25FUT");
+        assert_eq!(s.lot_size(&none), None);
     }
 
     #[test]

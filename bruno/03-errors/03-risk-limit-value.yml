@@ -26,6 +26,13 @@ http:
     placement: header
 
 runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("the refusal says how far over the limit it is", () => {
+          expect(res.body.value).to.equal("300000");
+          expect(res.body.cap).to.equal("200000");
+        });
   assertions:
     - expression: res.status
       operator: eq
@@ -33,6 +40,9 @@ runtime:
     - expression: res.body.code
       operator: eq
       value: risk_limit
+    - expression: res.body.limit
+      operator: eq
+      value: max_order_value
 
 settings:
   encodeUrl: true

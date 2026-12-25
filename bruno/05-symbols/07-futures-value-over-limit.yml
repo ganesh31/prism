@@ -1,0 +1,50 @@
+info:
+  name: Futures value over the risk limit is refused
+  type: http
+  seq: 7
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/placeorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "symbol": "{{futureSymbol}}",
+        "exchange": "NFO",
+        "action": "BUY",
+        "pricetype": "LIMIT",
+        "product": "NRML",
+        "quantity": "{{futureTwoLots}}",
+        "price": "24000"
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("the refusal says how far over the limit it is", () => {
+          expect(res.body.cap).to.equal("2000000");
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "422"
+    - expression: res.body.code
+      operator: eq
+      value: risk_limit
+    - expression: res.body.limit
+      operator: eq
+      value: max_futures_value
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

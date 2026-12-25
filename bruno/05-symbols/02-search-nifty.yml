@@ -14,6 +14,12 @@ http:
 
 runtime:
   scripts:
+    - type: after-response
+      code: |-
+        const future = res.body.data.find((r) => r.instrumenttype === "FUT");
+        bru.setVar("futureSymbol", future.symbol);
+        bru.setVar("futurePartLot", String(future.lotsize + 1));
+        bru.setVar("futureTwoLots", String(2 * future.lotsize));
     - type: tests
       code: |-
         test("the index is data only, the future carries its lot size", () => {
