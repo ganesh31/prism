@@ -29,7 +29,7 @@ runtime:
     - type: before-request
       code: |-
         // Without a replay this order would go to the usual broker.
-        if (!bru.getVar("canReplay")) bru.runner.skipRequest();
+        if (!bru.getVar("replayStarted")) bru.runner.skipRequest();
     - type: tests
       code: |-
         test("taken by the replay's paper broker, unless its session is over", () => {

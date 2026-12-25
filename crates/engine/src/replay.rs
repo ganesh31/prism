@@ -599,20 +599,20 @@ pub(crate) mod tests {
         oms.submit(&order("INFY", OrderType::Limit), None)
             .await
             .unwrap();
-        let today = oms.orders().await.unwrap();
+        let today = oms.orders().await.unwrap().rows;
         r.start(&oms, infy(), Some(day(23)), Speed(1))
             .await
             .unwrap();
         r.step().await.unwrap();
         // Flat, and filled at the next price played.
-        assert_eq!(oms.orders().await.unwrap(), []);
+        assert_eq!(oms.orders().await.unwrap().rows, []);
         oms.submit(&order("INFY", OrderType::Market), None)
             .await
             .unwrap();
-        let waiting = oms.orders().await.unwrap();
+        let waiting = oms.orders().await.unwrap().rows;
         assert_eq!(waiting[0].order.status, OrderStatus::Open);
         r.step().await.unwrap();
-        let rows = oms.orders().await.unwrap();
+        let rows = oms.orders().await.unwrap().rows;
         assert_eq!((rows.len(), rows[0].broker), (1, REPLAY_ID));
         assert_eq!(rows[0].order.status, OrderStatus::Complete);
         assert_eq!(rows[0].order.average_price, Some(dec!(110)));
@@ -626,10 +626,10 @@ pub(crate) mod tests {
         r.start(&oms, infy(), Some(day(22)), Speed(1))
             .await
             .unwrap();
-        assert_eq!(oms.orders().await.unwrap(), []);
+        assert_eq!(oms.orders().await.unwrap().rows, []);
 
         r.stop(&oms).unwrap();
-        assert_eq!(oms.orders().await.unwrap(), today);
+        assert_eq!(oms.orders().await.unwrap().rows, today);
         // A replayed price values nothing once it is over.
         let after = oms.submit(&order("INFY", OrderType::Market), None).await;
         assert!(matches!(after, Err(OmsError::Risk(RiskError::NoPrice))));
@@ -650,10 +650,10 @@ pub(crate) mod tests {
         oms.submit(&sell, None).await.unwrap();
         // The second candle's high is 114, the third's 124.
         r.step().await.unwrap();
-        let rows = oms.orders().await.unwrap();
+        let rows = oms.orders().await.unwrap().rows;
         assert_eq!(rows[0].order.status, OrderStatus::Open);
         r.step().await.unwrap();
-        let rows = oms.orders().await.unwrap();
+        let rows = oms.orders().await.unwrap().rows;
         assert_eq!(rows[0].order.status, OrderStatus::Complete);
         assert_eq!(rows[0].order.average_price, Some(dec!(122)));
     }
@@ -672,7 +672,7 @@ pub(crate) mod tests {
         oms.submit(&low, None).await.unwrap();
         r.step().await.unwrap();
         assert_eq!(r.status()["state"], "finished");
-        let ended = &oms.orders().await.unwrap()[0].order;
+        let ended = &oms.orders().await.unwrap().rows[0].order;
         assert_eq!(ended.status, OrderStatus::Cancelled);
         assert_eq!(ended.reason.as_deref(), Some("session closed"));
         let late = oms.submit(&low, None).await;
@@ -699,9 +699,9 @@ pub(crate) mod tests {
             r.step().await.unwrap();
         }
         assert_eq!(r.status()["state"], "finished");
-        let held = oms.positions().await.unwrap();
+        let held = oms.positions().await.unwrap().rows;
         assert_eq!(held[0].position.net_quantity, 0);
-        let rows = oms.orders().await.unwrap();
+        let rows = oms.orders().await.unwrap().rows;
         assert_eq!(rows.len(), 2);
         let own = &rows[1].order;
         assert_eq!(own.request.strategy.as_deref(), Some("AUTO_SQUARE_OFF"));

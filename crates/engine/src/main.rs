@@ -470,9 +470,9 @@ async fn order_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoRe
         return unauthorized();
     }
     match st.oms.orders().await {
-        Ok(rows) => (
+        Ok(book) => (
             StatusCode::OK,
-            Json(json!({ "status": "success", "broker": st.oms.broker().id(), "data": rows })),
+            Json(json!({ "status": "success", "broker": book.broker, "data": book.rows })),
         ),
         Err(e) => oms_error(e),
     }
@@ -483,9 +483,9 @@ async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl Int
         return unauthorized();
     }
     match st.oms.positions().await {
-        Ok(rows) => (
+        Ok(book) => (
             StatusCode::OK,
-            Json(json!({ "status": "success", "broker": st.oms.broker().id(), "data": rows })),
+            Json(json!({ "status": "success", "broker": book.broker, "data": book.rows })),
         ),
         Err(e) => oms_error(e),
     }

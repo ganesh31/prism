@@ -19,8 +19,8 @@ pub use risk::{RiskError, RiskLimits};
 
 use prism_broker::{BrokerError, ExecutionBroker, Tradability};
 use prism_core::{
-    BrokerOrder, BrokerOrderId, InstrumentKey, NotTradable, OrderModify, OrderRequest, OrderStatus,
-    OrderTag, OrderType, OrderUpdate, Position,
+    BrokerOrder, BrokerOrderId, Exchange, InstrumentKey, NotTradable, OrderModify, OrderRequest,
+    OrderStatus, OrderTag, OrderType, OrderUpdate, Position,
 };
 use prism_feed::{LastPrice, NoPrices};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,6 +86,14 @@ pub struct PositionRow {
     pub broker: &'static str,
     #[serde(flatten)]
     pub position: Position,
+}
+
+/// An order or position book, with the broker it was read from: a switch or
+/// a replay may have changed the route since.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Book<T> {
+    pub broker: &'static str,
+    pub rows: Vec<T>,
 }
 
 /// How long a broker gets to answer an order-book or positions read.
@@ -293,8 +301,10 @@ impl Oms {
         }
         if let Some(check) = &self.tradability {
             match check.tradable(&req.instrument) {
-                // It has candles for the day played, so it traded then.
-                Err(NotTradable::Unknown | NotTradable::Expired(_)) if replay.is_some() => {}
+                // It has candles for the day played, so it traded then. An
+                // index never does, listed or not.
+                Err(NotTradable::Unknown | NotTradable::Expired(_))
+                    if replay.is_some() && req.instrument.exchange != Exchange::NseIndex => {}
                 other => other.map_err(|reason| OmsError::NotTradable {
                     instrument: req.instrument.clone(),
                     reason,
@@ -364,31 +374,27 @@ impl Oms {
     }
 
     /// The route's order book, including orders placed outside Prism.
-    pub async fn orders(&self) -> Result<Vec<OrderRow>, OmsError> {
+    pub async fn orders(&self) -> Result<Book<OrderRow>, OmsError> {
         let route = self.broker();
-        Ok(self
-            .read(route.orders())
-            .await?
-            .into_iter()
-            .map(|order| OrderRow {
-                broker: route.id(),
-                order,
-            })
-            .collect())
+        let broker = route.id();
+        let orders = self.read(route.orders()).await?.into_iter();
+        Ok(Book {
+            broker,
+            rows: orders.map(|order| OrderRow { broker, order }).collect(),
+        })
     }
 
     /// The route's positions.
-    pub async fn positions(&self) -> Result<Vec<PositionRow>, OmsError> {
+    pub async fn positions(&self) -> Result<Book<PositionRow>, OmsError> {
         let route = self.broker();
-        Ok(self
-            .read(route.positions())
-            .await?
-            .into_iter()
-            .map(|position| PositionRow {
-                broker: route.id(),
-                position,
-            })
-            .collect())
+        let broker = route.id();
+        let positions = self.read(route.positions()).await?.into_iter();
+        Ok(Book {
+            broker,
+            rows: positions
+                .map(|position| PositionRow { broker, position })
+                .collect(),
+        })
     }
 
     /// Orders at the usual broker that may still change. The app warns before a
@@ -470,6 +476,7 @@ pub(crate) mod testing {
     pub enum Reads {
         Answer,
         Fail,
+        Slow(Duration),
         /// Accept the request and never answer.
         Stall,
     }
@@ -534,6 +541,10 @@ pub(crate) mod testing {
             match mode {
                 Reads::Answer => Ok(()),
                 Reads::Fail => Err(BrokerError::RateLimited),
+                Reads::Slow(wait) => {
+                    tokio::time::sleep(wait).await;
+                    Ok(())
+                }
                 Reads::Stall => std::future::pending().await,
             }
         }
@@ -630,7 +641,7 @@ mod tests {
         let placed = oms.submit(&limit_buy(10, dec!(100)), None).await;
         let (broker, id) = accepted(placed.unwrap());
         assert_eq!(broker, "paper");
-        let rows = oms.orders().await.unwrap();
+        let rows = oms.orders().await.unwrap().rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].broker, "paper");
         assert_eq!(rows[0].order.broker_order_id, id);
@@ -690,7 +701,7 @@ mod tests {
             }
         }
         // Refused before paper saw them.
-        assert_eq!(oms.orders().await.unwrap().len(), 1);
+        assert_eq!(oms.orders().await.unwrap().rows.len(), 1);
     }
 
     struct At(Decimal);
@@ -724,7 +735,7 @@ mod tests {
         };
         let (broker, _) = accepted(oms.submit(&market, None).await.unwrap());
         assert_eq!(broker, REPLAY_ID);
-        assert_eq!(oms.orders().await.unwrap()[0].order.request, market);
+        assert_eq!(oms.orders().await.unwrap().rows[0].order.request, market);
         assert!(matches!(
             oms.cancel("sandbox", &resting).await,
             Err(OmsError::NotActive {
@@ -758,6 +769,28 @@ mod tests {
             oms.submit(&market, None).await,
             Err(OmsError::Risk(RiskError::NoPrice))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_book_names_the_broker_it_was_read_from() {
+        let sandbox = Resting::new("sandbox");
+        let oms = Oms::new(sandbox.clone(), RiskLimits::default());
+        let start = async || {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let quiet = oms.quiesce().await.unwrap();
+            let infy = limit_buy(1, dec!(1)).instrument;
+            oms.start_replay(&quiet, replay_of(infy, dec!(50)));
+        };
+        // The replay starts while the sandbox is being read.
+        *sandbox.reads.lock().unwrap() = Reads::Slow(Duration::from_secs(1));
+        let (book, ()) = tokio::join!(oms.orders(), start());
+        assert_eq!(book.unwrap().broker, "sandbox");
+        assert_eq!(oms.orders().await.unwrap().broker, REPLAY_ID);
+
+        oms.end_replay();
+        let (book, ()) = tokio::join!(oms.positions(), start());
+        assert_eq!(book.unwrap().broker, "sandbox");
+        assert_eq!(oms.positions().await.unwrap().broker, REPLAY_ID);
     }
 
     #[tokio::test(start_paused = true)]
@@ -815,9 +848,14 @@ mod tests {
     #[tokio::test]
     async fn a_contract_since_expired_trades_in_its_replay_but_an_index_does_not() {
         let oms = paper_oms().with_tradability(Arc::new(Master));
-        for (symbol, ok) in [("TCS", true), ("NIFTY", false)] {
+        for (exchange, symbol, ok) in [
+            (Exchange::Nse, "TCS", true),
+            (Exchange::Nse, "NIFTY", false),
+            // Not in the master.
+            (Exchange::NseIndex, "BANKNIFTY", false),
+        ] {
             let mut req = limit_buy(1, dec!(100));
-            req.instrument.symbol = symbol.into();
+            req.instrument = InstrumentKey::new(exchange, symbol);
             oms.set_replay(Some(replay_of(req.instrument.clone(), dec!(100))));
             assert_eq!(oms.submit(&req, None).await.is_ok(), ok, "{symbol}");
         }
@@ -830,7 +868,7 @@ mod tests {
         let theirs = broker.add_outside_order(limit_buy(3, dec!(50)));
         let placed = oms.submit(&limit_buy(1, dec!(10)), None).await;
         let (_, ours) = accepted(placed.unwrap());
-        let rows = oms.orders().await.unwrap();
+        let rows = oms.orders().await.unwrap().rows;
         let ids: Vec<_> = rows.iter().map(|r| &r.order.broker_order_id).collect();
         assert_eq!(ids, [&theirs, &ours]);
         assert_eq!(rows[0].order.tag, None, "placed outside Prism");
@@ -849,7 +887,7 @@ mod tests {
         let a = oms.submit(&req, Some(tag)).await.unwrap();
         let b = oms.submit(&req, Some(tag)).await.unwrap();
         assert_eq!(a, b);
-        assert_eq!(oms.orders().await.unwrap().len(), 1);
+        assert_eq!(oms.orders().await.unwrap().rows.len(), 1);
     }
 
     #[tokio::test]
@@ -884,7 +922,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OmsError::Risk(RiskError::OrderValue { .. })));
-        assert!(oms.orders().await.unwrap().is_empty());
+        assert!(oms.orders().await.unwrap().rows.is_empty());
     }
 
     fn market_buy(qty: u32) -> OrderRequest {
@@ -1073,7 +1111,7 @@ mod tests {
         assert!(old.modified.lock().unwrap().is_empty());
         assert!(old.cancelled.lock().unwrap().is_empty());
         // Only the new broker's book is shown.
-        assert!(oms.orders().await.unwrap().is_empty());
+        assert!(oms.orders().await.unwrap().rows.is_empty());
     }
 
     #[tokio::test]

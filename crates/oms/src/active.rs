@@ -395,7 +395,7 @@ mod tests {
 
         active.set_active("other", &w.oms).unwrap();
         assert!(
-            w.oms.orders().await.unwrap().is_empty(),
+            w.oms.orders().await.unwrap().rows.is_empty(),
             "sandbox orders leave the view"
         );
         assert_eq!(
@@ -425,7 +425,7 @@ mod tests {
         );
         w.oms.submit(&limit_buy(1, dec!(10)), None).await.unwrap();
         assert!(w.sandbox.orders.lock().unwrap().is_empty());
-        assert_eq!(w.oms.orders().await.unwrap()[0].broker, "paper");
+        assert_eq!(w.oms.orders().await.unwrap().rows[0].broker, "paper");
 
         // Picking another broker in paper mode saves it but keeps paper.
         active.set_active("other", &w.oms).unwrap();
