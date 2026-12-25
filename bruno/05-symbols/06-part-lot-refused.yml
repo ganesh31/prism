@@ -1,0 +1,41 @@
+info:
+  name: A quantity that is not whole lots is refused
+  type: http
+  seq: 6
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/placeorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "symbol": "{{futureSymbol}}",
+        "exchange": "NFO",
+        "action": "BUY",
+        "pricetype": "LIMIT",
+        "product": "NRML",
+        "quantity": "{{futurePartLot}}",
+        "price": "24000"
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "400"
+    - expression: res.body.code
+      operator: eq
+      value: invalid_request
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

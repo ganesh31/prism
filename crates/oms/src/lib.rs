@@ -15,7 +15,7 @@ pub use active::{ActiveBroker, ActiveError, BrokerSettings, Switch};
 pub use paper::{
     DayTimes, PAPER_ID, PaperBroker, PaperHours, PaperPlugin, REPLAY_ID, ReplayDay, paper_day,
 };
-pub use risk::{RiskError, RiskLimits};
+pub use risk::{Exceeded, RiskError, RiskLimits};
 
 use prism_broker::{BrokerError, ExecutionBroker, Tradability};
 use prism_core::{
@@ -158,14 +158,17 @@ impl Oms {
         self
     }
 
-    /// The risk limits, with the last price for orders that need one.
+    /// The risk limits, with the lot size, and the last price for orders
+    /// that need one.
     fn check(&self, req: &OrderRequest, replay: Option<&ReplayRoute>) -> Result<(), RiskError> {
         let prices = replay.map_or(&self.prices, |r| &r.prices);
         let last_price = match req.order_type {
             OrderType::Market | OrderType::StopLossMarket => prices.last_price(&req.instrument),
             OrderType::Limit | OrderType::StopLoss => None,
         };
-        self.limits.check(req, last_price)
+        let listed = self.tradability.as_ref();
+        let lot_size = listed.and_then(|t| t.lot_size(&req.instrument));
+        self.limits.check(req, last_price, lot_size)
     }
 
     /// Refuses new orders for instruments the symbol master does not list,
@@ -673,16 +676,39 @@ mod tests {
         assert!(matches!(new, Err(OmsError::Halted)));
     }
 
-    /// Knows INFY only, and treats NIFTY's index as data only.
+    /// Knows INFY and one option, and treats NIFTY's index as data only.
     struct Master;
     impl Tradability for Master {
         fn tradable(&self, key: &InstrumentKey) -> Result<(), NotTradable> {
             match key.symbol.as_str() {
-                "INFY" => Ok(()),
+                "INFY" | "NIFTY29DEC2624000CE" => Ok(()),
                 "NIFTY" => Err(NotTradable::DataOnly),
                 _ => Err(NotTradable::Unknown),
             }
         }
+        fn lot_size(&self, key: &InstrumentKey) -> Option<u32> {
+            Some(if key.exchange == Exchange::Nfo { 65 } else { 1 })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_modify_past_a_limit_leaves_the_order_as_it_was() {
+        let broker = Resting::new("dhan_sandbox");
+        let oms =
+            Oms::new(broker.clone(), RiskLimits::default()).with_tradability(Arc::new(Master));
+        let mut lot = limit_buy(65, dec!(10));
+        lot.instrument = InstrumentKey::new(Exchange::Nfo, "NIFTY29DEC2624000CE");
+        let (_, id) = accepted(oms.submit(&lot, None).await.unwrap());
+        for quantity in [66, 21 * 65] {
+            let change = OrderModify {
+                quantity: Some(quantity),
+                ..OrderModify::default()
+            };
+            let refused = oms.modify("dhan_sandbox", &id, &change).await;
+            assert!(matches!(refused, Err(OmsError::Risk(_))), "{quantity}");
+        }
+        assert_eq!(broker.orders.lock().unwrap()[0].request.quantity, 65);
+        assert!(broker.modified.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

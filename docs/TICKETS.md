@@ -1,6 +1,6 @@
 # Prism MVP tickets
 
-41 tickets in six milestones, in build order; each names the spec section it implements and the tickets it waits on.
+41 tickets in six milestones, in build order, one of them since moved to Phase 2 (P-16); each names the spec section it implements and the tickets it waits on.
 
 ## M1 · Foundations
 
@@ -61,8 +61,8 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-37 | Broker's order book is the record (ADR-0004, ADR-0005): remove the OMS order book; orders named `(broker, orderid)`; order tag sent as `correlationId` and looked up before a retry; `unknown` answer; the slot picker becomes the active broker plus paper mode, saved as the `broker` row; an update applies only to its own broker's orders | Orders; Broker plugins and active broker | P-05 | Done |
 | P-13 | Paper broker v2: resting orders, trade-through fills, SL and SL-M triggers, market fills, restart recovery of paper's own book with each order's tag, so dedupe survives a restart; day reset; MARKET and SL-M fill at the next tick's last price, as the spec says, instead of at once at the latest price; MIS square-off and expiry settlement, ported from OpenAlgo's sandbox; a replayed limit order fills on the right candle (moved from P-12); a retry with the tag of an order paper already holds returns that order before the price and risk checks, which could refuse it once the price is stale or over the limit | Orders | P-10, P-03, P-37 | Done |
 | P-14 | Dhan sandbox adapter: modify, order-book polling for updates (in-memory last poll only), lookup by order tag, orders placed outside Prism shown, security id from the symbol master; order and position rows named through Dhan's `securityId`, as OpenAlgo does, since its F&O names differ from ours and those contracts get no live prices; an order that fills between the separate reads of orders and positions keeps its live prices | Orders | P-06, P-37 | To do |
-| P-15 | Risk limits: order value, quantity in shares or lots, daily loss per broker from its own positions | Risk limits and kill switch | P-13 | To do |
-| P-16 | Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset | Risk limits and kill switch | P-15 | To do |
+| P-15 | Risk limits: order value (futures have their own limit), quantity in shares or lots, whole lots only. The daily loss limit moved to Phase 2 | Risk limits and kill switch | P-13 | Done |
+| P-16 | Moved to Phase 2, with the daily loss limit from P-15 (25 Dec 2026); the manual switch stays as it is. Kill switch: manual and automatic, covers the active broker and paper, cancels and exits allowed, 09:00 reset; exits also pass the order limits, so a large position can always be closed; the 09:00 reset reads the positions again first, so yesterday's loss cannot turn the switch back on | Risk limits and kill switch | P-15 | Phase 2 |
 | P-17 | Charges: dated Dhan rate file, per-fill breakdown for four segments | Charges and P&L | P-13 | To do |
 | P-18 | P&L per broker: realised, unrealised, gross, charges, net, day total; fills stored for the tax ledger | Charges and P&L | P-17 | To do |
 | P-40 | Exact prices from JSON numbers: broker prices sent as numbers become `Decimal` without passing through `f64` (for example `serde_json`'s `arbitrary_precision`, which changes numbers in every crate, so check them all) | Charges and P&L | P-08 | To do |
@@ -76,7 +76,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-19 | REST endpoints and error codes (search and history come from P-06 and P-09), including `broker_not_active` and switching the active broker with the open-orders warning | Engine API | P-37, P-13, P-15 | To do |
+| P-19 | REST endpoints and error codes (search and history come from P-06 and P-09), including `broker_not_active` and switching the active broker with the open-orders warning; a changed risk limit applies without a restart; before modify gets an endpoint, it checks the kill switch again after reading the order book, and a Dhan F&O row passes the lot checks (its name comes from P-14) | Engine API | P-37, P-13, P-15 | To do |
 | P-20 | WebSocket `/ws`: tick, candle, order, position, risk, status | Engine API | P-10, P-13 | To do |
 | P-21 | Login API for the app: read each broker's login status (starting a login, following it and confirming its account, `/api/v1/login/{broker}`, and the Nuvama callback are built in P-07) | Broker login and secrets | P-07 | To do |
 

@@ -14,6 +14,15 @@ http:
 
 runtime:
   scripts:
+    - type: after-response
+      code: |-
+        const future = res.body.data.find((r) => r.instrumenttype === "FUT");
+        bru.setVar("futureSymbol", future.symbol);
+        bru.setVar("futurePartLot", String(future.lotsize + 1));
+        const twoLots = 2 * future.lotsize;
+        bru.setVar("futureTwoLots", String(twoLots));
+        // Two lots at this price are worth just over the 20,00,000 limit.
+        bru.setVar("futureOverPrice", String(Math.floor(2000000 / twoLots) + 1));
     - type: tests
       code: |-
         test("the index is data only, the future carries its lot size", () => {

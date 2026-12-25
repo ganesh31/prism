@@ -13,7 +13,7 @@ Nothing from one broker session is read, written or counted by another; a sessio
 - Adapters never read the keychain: the engine hands each one only its own entries. Live Dhan (Phase 2) gets `dhan.*` names, separate from `dhan_sandbox.*`, so a sandbox token never reaches a live URL.
 - Each adapter owns its HTTP client, cookie jar and rate-limit state.
 - A login callback is accepted only against a one-time pending login, created when that broker's login starts, valid for 10 minutes and used up by the first login that succeeds; a failed callback leaves it in place. (Amended in M2: this replaced a `state` parameter, because Nuvama does not echo one back. The pending login cannot tell whose login a callback carries, so a session for any account but the one last used is held in memory until you confirm it with the engine's API key, #34.)
-- The daily loss limit and day P&L are counted per broker; the kill switch covers the active broker and paper.
+- Day P&L and the daily loss limit (Phase 2) are counted per broker; the kill switch covers the active broker and paper.
 
 ## Consequences
 
