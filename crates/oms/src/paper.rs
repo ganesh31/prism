@@ -20,6 +20,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast};
 
 pub struct PaperBroker {
+    id: &'static str,
     state: Mutex<State>,
     updates: broadcast::Sender<OrderUpdate>,
     /// Fills MARKET and SL-M orders.
@@ -37,9 +38,19 @@ impl PaperBroker {
     /// Fills MARKET and SL-M orders at `prices` (the feed bus).
     pub fn new(prices: Arc<dyn LastPrice>) -> Self {
         Self {
+            id: PAPER_ID,
             state: Mutex::default(),
             updates: broadcast::channel(1024).0,
             prices,
+        }
+    }
+
+    /// A replay's own paper broker. It has another id, so a modify or cancel
+    /// meant for one of the two never reaches the other.
+    pub fn for_replay(prices: Arc<dyn LastPrice>) -> Self {
+        Self {
+            id: REPLAY_ID,
+            ..Self::new(prices)
         }
     }
 }
@@ -55,7 +66,7 @@ struct State {
 #[async_trait]
 impl ExecutionBroker for PaperBroker {
     fn id(&self) -> &'static str {
-        PAPER_ID
+        self.id
     }
 
     async fn place_order(&self, tag: &OrderTag, req: &OrderRequest) -> BrokerResult<BrokerOrderId> {
@@ -143,6 +154,8 @@ impl ExecutionBroker for PaperBroker {
 }
 
 pub const PAPER_ID: &str = "paper";
+/// The paper broker of a running replay.
+pub const REPLAY_ID: &str = "replay";
 
 /// The paper broker as a plugin, for paper mode. Always logged in.
 pub struct PaperPlugin {

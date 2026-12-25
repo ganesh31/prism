@@ -1,0 +1,44 @@
+info:
+  name: Another symbol is refused
+  type: http
+  seq: 6
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/placeorder"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "bruno",
+        "symbol": "TCS",
+        "exchange": "NSE",
+        "action": "BUY",
+        "pricetype": "MARKET",
+        "product": "MIS",
+        "quantity": "1"
+      }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: before-request
+      code: |-
+        // Without a replay this order would go to the usual broker.
+        if (!bru.getVar("replayStarted")) bru.runner.skipRequest();
+    - type: tests
+      code: |-
+        test("only the replayed symbol can be traded", () => {
+          expect(res.status).to.equal(422);
+          expect(res.body.code).to.equal("not_tradable");
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

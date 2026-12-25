@@ -10,6 +10,7 @@
 mod feed;
 mod history;
 mod login;
+mod replay;
 mod secrets_cmd;
 mod symbol_master;
 
@@ -50,6 +51,7 @@ struct AppState {
     /// Set by `--record-dir`: login answers are written there, redacted.
     record_dir: Option<std::path::PathBuf>,
     history: history::History,
+    replay: replay::Replay,
 }
 
 type Shared = Arc<AppState>;
@@ -248,8 +250,8 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(store.clone()),
         hours.clone(),
     );
-    // One feed bus for every tick, live or replayed: Nuvama's live ticks,
-    // and replay from P-12.
+    let replay = replay::Replay::new(Arc::new(store.clone()), hours.clone());
+    // The live ticks' feed bus; a replay has one of its own.
     let bus = Arc::new(prism_feed::FeedBus::default());
     let live = nuvama.market_data().expect("Nuvama was given a feed");
     tokio::spawn(feed::publish(live.ticks(), bus.clone()));
@@ -292,12 +294,14 @@ async fn main() -> anyhow::Result<()> {
         pending: PendingLogins::default(),
         record_dir: args.record_dir,
         history,
+        replay,
     });
     let st = state.clone();
     tokio::spawn(feed::keep_subscribed(live, args.watch, move || {
         (
             st.nuvama.session_status(),
-            feed::order_brokers(st.oms.broker(), paper.clone()),
+            // Live prices go on for these while a replay runs.
+            feed::order_brokers(st.oms.usual_broker(), paper.clone()),
         )
     }));
 
@@ -308,6 +312,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/positionbook", get(position_book))
         .route("/api/v1/search", get(search))
         .route("/api/v1/history", get(history::get_history))
+        .route(
+            "/api/v1/replay",
+            post(replay::control).get(replay::progress),
+        )
         .route("/api/v1/killswitch", post(kill_switch))
         .route(
             "/api/v1/login/{broker}",
@@ -367,6 +375,7 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
             ..
         } => (StatusCode::BAD_REQUEST, "unknown_symbol"),
         OmsError::NotTradable { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "not_tradable"),
+        OmsError::NotReplayed(_) => (StatusCode::UNPROCESSABLE_ENTITY, "not_tradable"),
         OmsError::Broker(B::Unauthorized) => (StatusCode::BAD_GATEWAY, "broker_expired"),
         OmsError::Broker(B::UnknownInstrument(_)) => (StatusCode::BAD_REQUEST, "unknown_symbol"),
         OmsError::Broker(B::Rejected(_)) => (StatusCode::BAD_GATEWAY, "broker_rejected"),
@@ -457,9 +466,9 @@ async fn order_book(State(st): State<Shared>, headers: HeaderMap) -> impl IntoRe
         return unauthorized();
     }
     match st.oms.orders().await {
-        Ok(rows) => (
+        Ok(book) => (
             StatusCode::OK,
-            Json(json!({ "status": "success", "broker": st.oms.broker().id(), "data": rows })),
+            Json(json!({ "status": "success", "broker": book.broker, "data": book.rows })),
         ),
         Err(e) => oms_error(e),
     }
@@ -470,9 +479,9 @@ async fn position_book(State(st): State<Shared>, headers: HeaderMap) -> impl Int
         return unauthorized();
     }
     match st.oms.positions().await {
-        Ok(rows) => (
+        Ok(book) => (
             StatusCode::OK,
-            Json(json!({ "status": "success", "broker": st.oms.broker().id(), "data": rows })),
+            Json(json!({ "status": "success", "broker": book.broker, "data": book.rows })),
         ),
         Err(e) => oms_error(e),
     }
@@ -643,6 +652,7 @@ mod tests {
             pending: PendingLogins::default(),
             record_dir: None,
             history: history::tests::nothing(),
+            replay: replay::tests::nothing(),
         }
     }
 
@@ -703,6 +713,8 @@ mod tests {
             code(refused(NotTradable::DataOnly)),
             (StatusCode::UNPROCESSABLE_ENTITY, "not_tradable".into())
         );
+        let replaying = InstrumentKey::new(Exchange::Nse, "INFY");
+        assert_eq!(code(OmsError::NotReplayed(replaying)).1, "not_tradable");
         let expired = NotTradable::Expired(chrono::NaiveDate::from_ymd_opt(2026, 12, 29).unwrap());
         assert_eq!(code(refused(expired)).1, "not_tradable");
         let (status, Json(body)) = unauthorized();

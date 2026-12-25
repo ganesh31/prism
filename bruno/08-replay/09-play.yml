@@ -1,0 +1,39 @@
+info:
+  name: Play on
+  type: http
+  seq: 9
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/replay"
+  body:
+    type: json
+    data: |-
+      { "action": "play" }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("the replay is playing", () => {
+          if (!bru.getVar("canReplay")) {
+            expect(res.status).to.equal(409);
+            expect(res.body.code).to.equal("no_replay");
+            return;
+          }
+          expect(res.status).to.equal(200);
+          const { state, candles, candles_played } = res.body.data;
+          // After its last candle a replay stays finished.
+          expect(state).to.equal(candles_played === candles ? "finished" : "playing");
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

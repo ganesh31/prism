@@ -1,0 +1,44 @@
+info:
+  name: Step one candle
+  type: http
+  seq: 3
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/replay"
+  body:
+    type: json
+    data: |-
+      { "action": "step" }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("one candle played, then paused", () => {
+          if (!bru.getVar("canReplay")) {
+            expect(res.status).to.equal(409);
+            expect(res.body.code).to.equal("no_replay");
+            return;
+          }
+          expect(res.status).to.equal(200);
+          const { state, candles, candles_played, ltp, timestamp } = res.body.data;
+          // A one-candle session is over after this step.
+          expect(state).to.equal(candles_played === candles ? "finished" : "paused");
+          expect(candles_played).to.equal(1);
+          // The close tick, 45 s into the minute.
+          expect(timestamp % 60).to.equal(45);
+          bru.setVar("replayLtp", ltp);
+          bru.setVar("replayMinute", timestamp - 45);
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

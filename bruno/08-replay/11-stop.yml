@@ -1,0 +1,38 @@
+info:
+  name: Stop the replay
+  type: http
+  seq: 11
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/replay"
+  body:
+    type: json
+    data: |-
+      { "action": "stop" }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: before-request
+      code: bru.setVar("replayStarted", false);
+    - type: tests
+      code: |-
+        test("the replay is over", () => {
+          if (!bru.getVar("canReplay")) {
+            expect(res.status).to.equal(409);
+            return;
+          }
+          expect(res.status).to.equal(200);
+          expect(res.body.data.state).to.equal("off");
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

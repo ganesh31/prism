@@ -15,6 +15,7 @@
 //! Paging, pacing and back-off after a 429 are here, once, for whichever
 //! broker is the data source.
 
+use crate::replay::Shown;
 use crate::{Shared, authorized, error, unauthorized};
 use axum::Json;
 use axum::extract::{Query, State, rejection::QueryRejection};
@@ -424,6 +425,35 @@ impl History {
         }
     }
 
+    /// The candles of a chart whose instrument is being replayed: stored
+    /// ones up to the day played, then what has been played of it.
+    async fn replayed(
+        &self,
+        key: &InstrumentKey,
+        interval: Interval,
+        (from, to): (DateTime<Utc>, DateTime<Utc>),
+        shown: Shown,
+    ) -> StoreResult<Vec<Candle>> {
+        let day = day_start(interval.source(), shown.date);
+        let mut stored = self
+            .stored(key, interval.source(), from, to.min(day))
+            .await?;
+        let in_range = from <= day && day < to;
+        match interval {
+            Interval::Minutes(n) => {
+                stored.extend(shown.minutes.into_iter().filter(|_| in_range));
+                let hours = &self.inner.hours;
+                Ok(aggregate(&stored, n, |date| {
+                    hours.session_on(key, date).map(|(open, _)| open)
+                }))
+            }
+            Interval::Day => {
+                stored.extend(whole_day(shown.date, &shown.minutes).filter(|_| in_range));
+                Ok(stored)
+            }
+        }
+    }
+
     /// Stored candles with bar starts in `[from, to)`, oldest first.
     async fn stored(
         &self,
@@ -469,7 +499,7 @@ impl Inner {
         progress: &watch::Sender<Progress>,
     ) -> Result<(), FillError> {
         let (key, tf) = id;
-        let start = window_start(*tf, now);
+        let start = window_start(*tf, ist_date(now));
         let end = fetch_end(*tf, now);
         let Known {
             checked, exhausted, ..
@@ -681,11 +711,11 @@ fn day_start(tf: Timeframe, date: NaiveDate) -> DateTime<Utc> {
 }
 
 /// How far back an open fills in.
-fn window_start(tf: Timeframe, now: DateTime<Utc>) -> DateTime<Utc> {
-    let today = ist_date(now);
+/// Where a chart ending on `last` starts if no start is asked for.
+fn window_start(tf: Timeframe, last: NaiveDate) -> DateTime<Utc> {
     let date = match tf {
-        Timeframe::Minute1 => today - Days::new(MINUTE_DAYS),
-        Timeframe::Day1 => today - Months::new(12 * DAILY_YEARS),
+        Timeframe::Minute1 => last - Days::new(MINUTE_DAYS),
+        Timeframe::Day1 => last - Months::new(12 * DAILY_YEARS),
     };
     day_start(tf, date)
 }
@@ -802,9 +832,12 @@ pub async fn get_history(
     {
         return invalid(format!("an interval is at most one session, {full}m"));
     }
+    let shown = st.replay.shown(&key);
+    // A replayed chart's last day is the one played, however long ago.
+    let last = shown.as_ref().map_or(ist_date(now), |s| s.date);
     let from = q
         .start_date
-        .map_or_else(|| window_start(tf, now), |d| day_start(tf, d));
+        .map_or_else(|| window_start(tf, last), |d| day_start(tf, d));
     let Some(after) = q.end_date.unwrap_or(ist_date(now)).succ_opt() else {
         return invalid("end_date is out of range".into());
     };
@@ -821,6 +854,29 @@ pub async fn get_history(
             "stored candles could not be read",
         )
     };
+    let answer = |candles: &[Candle], opened: Opened| {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "success",
+                "data": candles.iter().map(row).collect::<Vec<_>>(),
+                "filling": opened.filling,
+                "warning": opened.unavailable.then_some(UNAVAILABLE),
+            })),
+        )
+    };
+    // A replayed chart must not show what is still to come.
+    if let Some(shown) = shown {
+        let candles = st.history.replayed(&key, q.interval, (from, to), shown);
+        let opened = Opened {
+            unavailable: false,
+            filling: false,
+        };
+        return match candles.await {
+            Ok(candles) => answer(&candles, opened),
+            Err(e) => failed(e),
+        };
+    }
     // A contract that has expired is no longer listed, but its stored
     // candles can still be read.
     let listed = st.symbols.current().get(&key).is_some();
@@ -849,15 +905,7 @@ pub async fn get_history(
         .history
         .candles(&key, q.interval, (from, to), now, opened.unavailable);
     match candles.await {
-        Ok(candles) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "success",
-                "data": candles.iter().map(row).collect::<Vec<_>>(),
-                "filling": opened.filling,
-                "warning": opened.unavailable.then_some(UNAVAILABLE),
-            })),
-        ),
+        Ok(candles) => answer(&candles, opened),
         Err(e) => failed(e),
     }
 }
@@ -997,6 +1045,42 @@ pub(crate) mod tests {
         (0..n)
             .map(|i| bar(open + Duration::minutes(i), Decimal::from(day)))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_replayed_chart_ends_at_the_minute_played() {
+        let store = Store::open_in_memory().unwrap();
+        let h = service(Fake::new(vec![], 1), &store);
+        for (day, n) in [(21, 2), (22, 5), (23, 5)] {
+            store
+                .upsert_candles(&infy(), M1, &minutes(day, n))
+                .await
+                .unwrap();
+        }
+        let daily = |d: &str| bar(utc(d), dec!(99));
+        let days = [daily("2026-12-21T00:00:00Z"), daily("2026-12-22T00:00:00Z")];
+        store
+            .upsert_candles(&infy(), Timeframe::Day1, &days)
+            .await
+            .unwrap();
+        let shown = || Shown {
+            date: "2026-12-22".parse().unwrap(),
+            minutes: minutes(22, 3),
+        };
+        let all = (utc("2026-12-01T00:00:00Z"), utc("2026-12-31T00:00:00Z"));
+        let get =
+            async |interval, range| h.replayed(&infy(), interval, range, shown()).await.unwrap();
+        let mut want = minutes(21, 2);
+        want.extend(minutes(22, 3));
+        assert_eq!(get(Interval::Minutes(1), all).await, want);
+        assert_eq!(get(Interval::Minutes(2), all).await.len(), 3);
+        // The day played is made of what was played, not the stored one.
+        let day = get(Interval::Day, all).await;
+        assert_eq!(day.len(), 2);
+        assert_eq!((day[1].close, day[1].volume), (dec!(22), 30));
+        // Asked for days before it, it is not there.
+        let before = (all.0, day_start(M1, "2026-12-22".parse().unwrap()));
+        assert_eq!(get(Interval::Minutes(1), before).await, minutes(21, 2));
     }
 
     #[tokio::test]
@@ -1551,9 +1635,9 @@ pub(crate) mod tests {
     fn a_first_open_covers_60_days_or_5_years() {
         // 01:00 IST on the 24th is still the 23rd in UTC.
         let now = utc("2026-12-23T19:30:00Z");
-        assert_eq!(window_start(M1, now), utc("2026-10-24T18:30:00Z"));
+        assert_eq!(window_start(M1, ist_date(now)), utc("2026-10-24T18:30:00Z"));
         assert_eq!(
-            window_start(Timeframe::Day1, now),
+            window_start(Timeframe::Day1, ist_date(now)),
             utc("2021-12-24T00:00:00Z")
         );
         assert_eq!(fetch_end(Timeframe::Day1, now), utc("2026-12-25T00:00:00Z"));
@@ -1571,6 +1655,38 @@ pub(crate) mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_replay_older_than_the_default_range_is_still_shown() {
+        // Tuesday 4 Mar 2025, long before the 60 days up to now.
+        let open = utc("2025-03-04T03:45:00Z");
+        let bars = [
+            bar(open, dec!(100)),
+            bar(open + Duration::minutes(1), dec!(101)),
+        ];
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_candles(&infy(), M1, &bars).await.unwrap();
+        let mut st = crate::tests::state("k");
+        st.history = service(Fake::new(vec![], 1), &store);
+        st.replay = crate::replay::tests::on(&store);
+        let speed = crate::replay::Speed::default();
+        st.replay.start(&st.oms, infy(), None, speed).await.unwrap();
+        st.replay.step().unwrap();
+        let st = Arc::new(st);
+
+        let times = async |query: &str| {
+            let query = format!("symbol=INFY&exchange=NSE&interval=1m{query}");
+            let (status, body) = get(st.clone(), "k", &query).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let rows = body["data"].as_array().unwrap().clone();
+            rows.iter()
+                .map(|r| r["timestamp"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times("").await, [open.timestamp()]);
+        // Dates that are asked for still hold.
+        assert_eq!(times("&start_date=2025-03-05").await, Vec::<i64>::new());
     }
 
     #[tokio::test]

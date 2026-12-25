@@ -108,7 +108,7 @@ impl ActiveBroker {
             }
             None => {
                 tracing::warn!("the registry has no paper broker; keeping the current route");
-                let id = oms.broker().id();
+                let id = oms.usual_broker().id();
                 Switch {
                     previous: id,
                     current: id,
@@ -164,7 +164,7 @@ impl ActiveBroker {
     }
 
     async fn left_behind(&self, next: &BrokerSettings, oms: &Oms) -> Result<usize, ActiveError> {
-        let current = oms.broker().id();
+        let current = oms.usual_broker().id();
         let next = self.target(next).map_or(current, |b| b.id());
         if next == current {
             return Ok(0);
@@ -394,7 +394,7 @@ mod tests {
 
         active.set_active("other", &w.oms).unwrap();
         assert!(
-            w.oms.orders().await.unwrap().is_empty(),
+            w.oms.orders().await.unwrap().rows.is_empty(),
             "sandbox orders leave the view"
         );
         assert_eq!(
@@ -424,7 +424,7 @@ mod tests {
         );
         w.oms.submit(&limit_buy(1, dec!(10)), None).await.unwrap();
         assert!(w.sandbox.orders.lock().unwrap().is_empty());
-        assert_eq!(w.oms.orders().await.unwrap()[0].broker, "paper");
+        assert_eq!(w.oms.orders().await.unwrap().rows[0].broker, "paper");
 
         // Picking another broker in paper mode saves it but keeps paper.
         active.set_active("other", &w.oms).unwrap();

@@ -71,7 +71,7 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 
 ## Architecture
 
-The engine and the app both run on your laptop: the data broker feeds prices through one feed bus, and every order passes the OMS risk checks before it reaches the active broker or, in paper mode, the paper broker.
+The engine and the app both run on your laptop: the data broker feeds prices through one feed bus, and every order passes the OMS risk checks before it reaches the active broker or, in paper mode, the paper broker. A replay plays into a feed bus of its own and its orders go to a paper broker of its own, so neither mixes with the live ones.
 
 ```
                     ┌──────────────── Engine (laptop, 127.0.0.1) ────────────────┐
@@ -178,7 +178,7 @@ A `prism-broker-nuvama` crate implements `MarketData` for live ticks and a `Hist
 
 ## Feed bus, candles and replay
 
-Every tick, live or replayed, flows through one feed bus, so the chart, the paper broker and the risk checks see the same prices.
+Every tick flows through a feed bus, so the chart, the paper broker and the risk checks see the same prices. Live ticks have one bus; a replay has another of its own, so the two never mix.
 
 **Feed bus**
 
@@ -208,11 +208,16 @@ Every tick, live or replayed, flows through one feed bus, so the chart, the pape
 
 - Available any time; the default when the market is closed.
 - Replays the chart's symbol only (one chart in the MVP), on any IST day with stored 1m candles for it.
-- Play at 1×, 5×, 20× or 60×, pause, or step one candle.
+- Play at 1×, 5×, 20× or 60×, pause, or step one candle. A step pauses, and plays to the next close: the rest of a candle already begun, else a whole one. After the last candle the replay stays, finished, until it is stopped or another starts.
 - Each 1m candle becomes four ticks: open, low, high, close for a rising candle (close ≥ open), open, high, low, close for a falling one, with the volume on the close tick. At 1× they come 15 s apart.
-- Replay uses its own fresh paper broker, flat at the start of each session and discarded at the end, so replayed fills never touch today's paper positions or P&L. It forces paper mode, so the active broker can't be reached, and the app shows a REPLAY banner. While replay runs, the chart and that paper broker see replayed ticks; the live feed keeps recording candles in the background.
+- Replay uses its own fresh paper broker, flat at the start of each session and discarded at the end, so replayed fills never touch today's paper positions or P&L. It forces paper mode, so the active broker can't be reached, and the app shows a REPLAY banner. A replay starts once every order, modify and cancel under way has its broker's answer; if one takes longer than 5 seconds the start is refused with `broker_unavailable`. While replay runs, the chart and that paper broker see replayed ticks; the live feed keeps recording candles in the background.
+- The replay's paper broker is named `replay` in order rows, so a modify or cancel meant for it or for paper never reaches the other. Only the replayed instrument can be ordered. The kill switch and the risk limits hold, with MARKET and SL-M orders valued at the replayed price, which is gone when the replay stops. A contract that has expired since can be traded in its replay; an index still can't.
+- Open orders at the active broker, or in paper, keep running out of view while a replay runs, so the app warns before starting one, as before a switch (P-33). A broker switch made meanwhile takes effect when it stops.
+- While an instrument is replayed, `GET /api/v1/history` for it ends at the minute being played, so the chart can't show what is still to come. Its default range counts back from the day played.
+- Until paper broker v2 (P-13), a limit order in a replay fills at once, as in paper.
+- Served at `/api/v1/replay`: `POST` with an `action` of `start` (`symbol`, `exchange`, and optional `date` and `speed`; the newest stored session and 1× if left out), `play`, `pause`, `step`, `speed` or `stop`; `GET` for how it stands, and with `symbol` and `exchange` also the days that can be replayed and whether the market is open. A day can be replayed if the calendar has a session on it and it has stored 1m candles.
 
-**Acceptance:** unit tests build 1m, 3m and 75m candles from a recorded tick file; a 60m day ends with a short bar; replay of a known session reproduces its stored candles; a replayed limit order fills on the right candle; a replayed fill leaves the live paper broker untouched; the calendar knows a 2026 holiday and a special session.
+**Acceptance:** unit tests build 1m, 3m and 75m candles from a recorded tick file; a 60m day ends with a short bar; replay of a known session reproduces its stored candles; a replayed limit order fills on the right candle (from P-13, when paper orders can wait for a price); a replayed fill leaves the live paper broker untouched; the calendar knows a 2026 holiday and a special session.
 
 ## Chart
 
@@ -442,7 +447,8 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | GET, PUT | `/api/v1/watchlists` | Read and save watchlists |
 | GET, PUT | `/api/v1/settings` | Risk limits, trading settings, paper mode |
 | POST | `/api/v1/killswitch` | Turn the kill switch on or off |
-| POST | `/api/v1/replay` | Start, pause, set speed, stop |
+| POST | `/api/v1/replay` | Start, play, pause, step, set speed, stop (from P-12) |
+| GET | `/api/v1/replay` | How the replay stands, and the days an instrument can be replayed on |
 | POST | `/api/v1/login/{broker}` | Start a broker's login: record the pending login, answer with the login page (Nuvama from P-07) |
 | GET | `/api/v1/login/{broker}?login_id=…` | How far a started login has come: `waiting`, `confirm` (with the account to confirm and the one stored) or `done` |
 | POST | `/api/v1/login/{broker}/confirm` | Use the account you were shown, or decline it |
@@ -450,7 +456,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 
 **WebSocket** at `/ws`: the client subscribes to instruments and receives `tick`, `candle` (each finished 1m), `order` (every order update), `position`, `risk` (limit breach or kill switch change) and `status` (feed and broker health) messages, all JSON with a `type` field.
 
-**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`, `not_tradable`, `login_ended`, `login_changed`.
+**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `unknown_symbol`, `not_tradable`, `no_candles`, `no_replay`, `login_ended`, `login_changed`.
 
 **Acceptance:** unit tests cover request parsing, the API key check and the error codes for each endpoint.
 

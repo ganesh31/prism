@@ -16,6 +16,10 @@ _Avoid_: Feature, flag
 The one broker you are logged in to for orders; Prism shows its orders, positions and trades. Changing broker means logging in to another one.
 _Avoid_: Order slot, current broker, selected broker
 
+**Usual broker**:
+Where orders go when no replay is running: the active broker or, in paper mode, the paper broker.
+_Avoid_: Default broker, real broker
+
 **Paper mode**:
 The setting that sends orders to the paper broker instead of the active broker.
 _Avoid_: Analyze mode, simulation mode

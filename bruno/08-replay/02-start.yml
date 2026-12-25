@@ -1,0 +1,43 @@
+info:
+  name: Start a replay of INFY
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{baseUrl}}/api/v1/replay"
+  body:
+    type: json
+    data: |-
+      { "action": "start", "symbol": "INFY", "exchange": "NSE" }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: before-request
+      code: bru.setVar("replayStarted", false);
+    - type: after-response
+      code: |-
+        // The orders that follow are sent only if this started a replay.
+        bru.setVar("replayStarted", res.status === 200);
+    - type: tests
+      code: |-
+        test("the newest stored session plays from its open", () => {
+          if (!bru.getVar("canReplay")) {
+            expect(res.status).to.equal(404);
+            expect(res.body.code).to.equal("no_candles");
+            return;
+          }
+          expect(res.status).to.equal(200);
+          expect(res.body.data).to.include({ state: "playing", symbol: "INFY", speed: 1, candles_played: 0 });
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

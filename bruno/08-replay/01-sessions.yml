@@ -1,0 +1,33 @@
+info:
+  name: Days INFY can be replayed on
+  type: http
+  seq: 1
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/replay?symbol=INFY&exchange=NSE"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("no replay, and the days with stored candles", () => {
+          expect(res.status).to.equal(200);
+          const { state, sessions, market_open } = res.body.data;
+          expect(state).to.equal("off");
+          expect(market_open).to.be.a("boolean");
+          expect(sessions).to.deep.equal([...sessions].sort());
+          // Without stored candles (no Nuvama session yet) the rest checks refusals.
+          bru.setVar("canReplay", sessions.length > 0);
+        });
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
