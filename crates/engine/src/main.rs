@@ -10,6 +10,7 @@
 mod feed;
 mod history;
 mod login;
+mod loss;
 mod replay;
 mod secrets_cmd;
 mod symbol_master;
@@ -26,8 +27,8 @@ use prism_broker_dhan::{DhanConfig, DhanPlugin};
 use prism_broker_nuvama::NuvamaPlugin;
 use prism_core::*;
 use prism_oms::{
-    ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperHours, PaperPlugin, Placed,
-    RiskError, RiskLimits,
+    ActiveBroker, BrokerSettings, Oms, OmsError, PAPER_ID, PaperBroker, PaperHours, PaperPlugin,
+    Placed, RiskError, RiskLimits,
 };
 use prism_secrets::{ExposeSecret, KeychainStore, SecretName, SecretStore, SecretString, names};
 use prism_symbols::Symbols;
@@ -261,14 +262,20 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(feed::publish(live.ticks(), bus.clone()));
     tokio::spawn(history.clone().build(bus.subscribe("candle builder")));
     let paper = PaperBroker::open(bus.clone(), paper_hours, Arc::new(store.clone())).await?;
-    let prices = Arc::new(prism_feed::OrderPrices::new(bus, move |key, now| {
-        hours.in_session(key, now)
-    }));
+    let prices = Arc::new(prism_feed::OrderPrices::new(
+        bus.clone(),
+        move |key, now| hours.in_session(key, now),
+    ));
     let registry = Registry::new(vec![
         Arc::new(PaperPlugin::new(paper.clone())),
         Arc::new(dhan),
         nuvama.clone(),
     ]);
+    let order_brokers: Vec<_> = registry
+        .all()
+        .iter()
+        .filter_map(|p| p.execution())
+        .collect();
     let oms = Oms::new(paper.clone(), limits)
         .with_prices(prices)
         .with_tradability(Arc::new(symbols.clone()));
@@ -306,6 +313,20 @@ async fn main() -> anyhow::Result<()> {
             feed::order_brokers(st.oms.usual_broker(), paper_book.clone()),
         )
     }));
+
+    // Each broker's loss is its own (docs/adr/0005). Paper always counts;
+    // a replay's paper broker is not among these.
+    for broker in order_brokers {
+        let (id, using, checking) = (broker.id(), state.clone(), state.clone());
+        tokio::spawn(loss::watch(
+            broker,
+            bus.clone(),
+            move || id == PAPER_ID || using.oms.usual_broker().id() == id,
+            move |id, pnl| {
+                checking.oms.check_loss(id, pnl);
+            },
+        ));
+    }
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
