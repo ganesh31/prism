@@ -26,6 +26,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::engine::{self, Engine, EngineEvent};
+use crate::kill_switch;
 use crate::kind::WidgetKind;
 use crate::link::{AskError, Status};
 use crate::login::{Login, LoginEvent, LoginState};
@@ -398,6 +399,7 @@ impl Render for Bar {
         let brokers = self.brokers(broker_text, the.read(cx), cx);
         let engine = the.read(cx);
         let mode = self.mode(engine, cx);
+        let kill_switch = kill_switch_button(engine);
         h_flex()
             .w_full()
             // The last resort: a second row, before anything is hidden.
@@ -412,8 +414,38 @@ impl Render for Bar {
             .children(brokers)
             .child(div().flex_1())
             .child(mode)
+            .child(kill_switch)
             .child(self.add_widget(broker_text))
     }
+}
+
+/// One click turns it on. Turning it off lets orders through again, so that
+/// is asked about first.
+fn kill_switch_button(engine: &Engine) -> impl IntoElement + use<> {
+    let halted = engine.state().map(|state| state.halted);
+    let button = Button::new("kill-switch").small().flex_none();
+    if halted == Some(true) {
+        return button
+            .label("Kill switch on")
+            .danger()
+            .on_click(|_, window, cx| {
+                let off = |window: &mut Window, cx: &mut App| {
+                    kill_switch::turn(false, window.window_handle(), cx);
+                };
+                ask(
+                    "Turn the kill switch off? New orders and changes will go through again.",
+                    Answer::new("Keep on", |_, _| {}),
+                    Answer::new("Turn off", off),
+                    window,
+                    cx,
+                );
+            });
+    }
+    button
+        .label("Kill switch")
+        .tooltip("Block new orders and changes")
+        .disabled(halted.is_none())
+        .on_click(|_, window, cx| kill_switch::turn(true, window.window_handle(), cx))
 }
 
 /// How much of a status the bar has room for. The tooltip has all of it.

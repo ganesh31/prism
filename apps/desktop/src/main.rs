@@ -4,6 +4,7 @@
 mod bar;
 mod engine;
 mod keys;
+mod kill_switch;
 mod kind;
 mod layout;
 mod link;

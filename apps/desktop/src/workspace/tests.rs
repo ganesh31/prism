@@ -20,6 +20,7 @@ use crate::layout::WindowState;
 use crate::link::{self, Answered, Ask, Command, Reply, Report, Status, Wanted};
 use crate::state::{BrokerRow, EngineState, Session};
 
+mod kill_switch;
 mod login;
 
 const DEFAULT: &str = "h[(watchlist*) v[(chart*) (orders* positions trades)]]";
@@ -1392,6 +1393,7 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
     let mut app = open_app(dir.path(), cx).await;
     let mut long = with_session(at_dhan(), "dhan_sandbox", Session::NotSetUp);
     long.orders_to = "paper".into();
+    long.halted = true;
     app.connect(with_session(long, "nuvama", Session::Expired), cx);
     for width in [480., 700., 900., 1200., 1600.] {
         app.resize(width, cx);
@@ -1402,7 +1404,10 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
     for shown in [&["log-in"][..], &["open-login", "cancel-login"]] {
         for width in [480., 700., 900., 1200., 1600.] {
             app.resize(width, cx);
-            app.all_fit(&[&["mode", "add-widget"], shown].concat(), cx);
+            app.all_fit(
+                &[&["mode", "kill-switch", "add-widget"], shown].concat(),
+                cx,
+            );
         }
         if shown == ["log-in"] {
             app.logs_in(cx);
@@ -1412,7 +1417,7 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
         .tell(Status::NotRunning("the disk is full ".repeat(9)));
     for width in [480., 700., 900., 1200., 1600.] {
         app.resize(width, cx);
-        app.all_fit(&["mode", "start-engine", "add-widget"], cx);
+        app.all_fit(&["mode", "kill-switch", "start-engine", "add-widget"], cx);
     }
 }
 

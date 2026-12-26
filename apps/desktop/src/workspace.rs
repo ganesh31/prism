@@ -20,7 +20,7 @@ use crate::bar::Bar;
 use crate::kind::WidgetKind;
 use crate::layout::{self, Frame, Layout, WindowState};
 use crate::widget::{self, Widget, WidgetEvent};
-use crate::{place, popout};
+use crate::{engine, kill_switch, place, popout};
 
 #[cfg(test)]
 mod tests;
@@ -81,6 +81,8 @@ impl Workspace {
         skin.set_close_button_visible(true, cx);
 
         let subscriptions = vec![
+            // For the strip.
+            cx.observe(&engine::the(cx), |_, _, cx| cx.notify()),
             cx.subscribe(&dock, |this, _, event, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     this.follow(cx);
@@ -360,6 +362,7 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.bar.clone())
+            .children(kill_switch::strip(cx))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
     }
 }
