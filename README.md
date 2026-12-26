@@ -53,8 +53,8 @@ cargo run -p prism-engine
 The engine needs the OS keychain (macOS Keychain, Windows Credential
 Manager, or a Secret Service keyring such as GNOME Keyring on Linux) and
 refuses to start without one. On first run it creates a random local API key
-there, under service `prism`, account `engine.api_key`; the desktop app will
-read the same entry. To call the API by hand on Linux:
+there, under service `prism`, account `engine.api_key`; the desktop app
+reads the same entry. To call the API by hand on Linux:
 
 ```sh
 KEY=$(secret-tool lookup service prism username engine.api_key)
@@ -66,7 +66,7 @@ curl localhost:5005/api/v1/positionbook -H "x-api-key: $KEY"
 ```
 
 On macOS, the keychain asks for your password again after every rebuild,
-because each build looks like a new program. To stop that, sign the engine with
+because each build looks like a new program. To stop that, sign the programs with
 an Apple Development certificate. A free Apple Account is enough: in Xcode, open
 Settings > Accounts > Manage Certificates and add one. Then use the script in
 place of `cargo run -p prism-engine --`:
@@ -74,14 +74,15 @@ place of `cargo run -p prism-engine --`:
 ```sh
 security find-identity -v -p codesigning     # lists the certificate's hash
 export PRISM_SIGN_IDENTITY=<hash>
-scripts/engine-macos.sh --port 5005
+scripts/engine-macos.sh --port 5005          # the engine alone
+scripts/prism-macos.sh                       # the app, which starts the engine
 ```
 
 Click **Always Allow** for each entry the first time. macOS may ask again when
 the certificate is renewed, after a year. If no valid identity is listed, install
 the "Worldwide Developer Relations" certificate that yours was issued by, from
 [Apple](https://www.apple.com/certificateauthority/). Without
-`PRISM_SIGN_IDENTITY` the script runs the engine unsigned.
+`PRISM_SIGN_IDENTITY` the scripts run them unsigned.
 
 Broker credentials go into the keychain with the `secrets` subcommand, which
 reads the value from stdin with echo off and never takes it as an argument:
@@ -107,14 +108,20 @@ collection in `bruno/` has a request and checks for each; see
 Run the desktop app:
 
 ```sh
+cargo build -p prism-engine
 cd apps/desktop
-cargo run
+cargo run -- --engine ../../target/debug/prism-engine
 ```
+
+It uses the engine that is running on port 5005, or starts the one given (without
+`--engine`, the one next to the app) and stops it again when it closes. The bar
+shows how the engine stands; the output of an engine the app started is in
+`engine.log`, next to `prism.db`. `--port <n>` looks on another port.
 
 It is a workspace of widgets: drag them by their titles, pop them out into their
 own windows, add more from the menu at the top right. The arrangement is saved
 in `layout.json`, next to `prism.db`; `--data-dir <dir>` puts it elsewhere. The
-widgets are still placeholders and the app does not talk to the engine yet.
+widgets are still placeholders.
 
 Installers arrive with the first release.
 

@@ -85,7 +85,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
 | P-22 | Workspace of widgets (ADR-0006): move, split, tab, resize, close, add, pop out and back, link colours, saved layout; placeholder widgets; app tests in CI | Desktop app and watchlists | P-01 | Done |
-| P-43 | Engine connection: use a running engine or start the bundled one, stop it on close, status in the bar with a Start button, one `/ws` connection for all widgets; `scripts/` signs the app `prism` on macOS as it does the engine | Desktop app and watchlists | P-22, P-20 | To do |
+| P-43 | Engine connection: use a running engine or start the bundled one, stop it on close, status in the bar with a Start button, one `/ws` connection for all widgets; `scripts/` signs the app `prism` on macOS as it does the engine | Desktop app and watchlists | P-22, P-20 | Done |
 | P-23 | The bar: broker status, mode, kill switch, one-click toggle | Desktop app and watchlists | P-43 | To do |
 | P-39 | Feed status shown: Nuvama's feed state (idle, connected, reconnecting), which the `/ws` `status` message already has, reaches `/health`, and the app shows "Feed reconnecting" while the feed is down | Nuvama data; Engine API | P-08, P-20, P-23 | To do |
 | P-24 | Watchlist widget: named lists, 50-symbol cap, search to add, reorder; several at once, each with its list and link colour | Desktop app and watchlists | P-43, P-06 | To do |
