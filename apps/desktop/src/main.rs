@@ -8,6 +8,7 @@ mod kind;
 mod layout;
 mod link;
 mod links;
+mod login;
 mod place;
 mod placeholder;
 mod popout;

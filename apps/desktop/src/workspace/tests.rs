@@ -20,6 +20,8 @@ use crate::layout::WindowState;
 use crate::link::{self, Answered, Ask, Command, Reply, Report, Status, Wanted};
 use crate::state::{BrokerRow, EngineState, Session};
 
+mod login;
+
 const DEFAULT: &str = "h[(watchlist*) v[(chart*) (orders* positions trades)]]";
 
 /// An open app: its main window and the workspace in it.
@@ -1139,8 +1141,8 @@ fn notes(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<String> {
             said
         })
         .unwrap();
-    // They take a moment to leave.
-    cx.executor().advance_clock(Duration::from_secs(1));
+    // They take a moment to leave, shorter than between two polls.
+    cx.executor().advance_clock(Duration::from_millis(400));
     cx.run_until_parked();
     said
 }
@@ -1396,6 +1398,15 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
         let brokers = ["mode", "broker-nuvama", "broker-dhan_sandbox", "add-widget"];
         app.all_fit(&brokers, cx);
         assert_eq!(app.label("broker-nuvama", cx).unwrap(), "Nuvama: expired");
+    }
+    for shown in [&["log-in"][..], &["open-login", "cancel-login"]] {
+        for width in [480., 700., 900., 1200., 1600.] {
+            app.resize(width, cx);
+            app.all_fit(&[&["mode", "add-widget"], shown].concat(), cx);
+        }
+        if shown == ["log-in"] {
+            app.logs_in(cx);
+        }
     }
     app.engine
         .tell(Status::NotRunning("the disk is full ".repeat(9)));
