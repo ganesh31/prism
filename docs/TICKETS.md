@@ -1,6 +1,6 @@
 # Prism MVP tickets
 
-41 tickets in six milestones, in build order, P-16 since moved to Phase 2 and P-17 dropped; each names the spec section it implements and the tickets it waits on.
+42 tickets in six milestones, in build order, P-16 since moved to Phase 2 and P-17 dropped; each names the spec section it implements and the tickets it waits on.
 
 ## M1 · Foundations
 
