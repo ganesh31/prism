@@ -72,7 +72,8 @@ pub struct Times {
     pub silent: Duration,
     /// Without any message, until the link asks if the engine is there.
     pub quiet: Duration,
-    /// For the engine to save its work.
+    /// For the engine to end its open requests (3 s), handle the last ticks
+    /// (2 s) and save its work.
     pub stop: Duration,
 }
 
@@ -84,7 +85,7 @@ impl Default for Times {
             gone: Duration::from_secs(10),
             silent: Duration::from_secs(30),
             quiet: Duration::from_secs(10),
-            stop: Duration::from_secs(5),
+            stop: Duration::from_secs(10),
         }
     }
 }

@@ -370,13 +370,15 @@ fn stand_in_process() {
     let done = PathBuf::from(std::env::var("PRISM_TEST_DONE").unwrap());
     fs::write(done.with_file_name("pid"), std::process::id().to_string()).ok();
     let hangs = mode == "hang";
+    let long_save = mode == "long save";
     std::thread::spawn(move || {
         if hangs {
             return;
         }
         std::io::stdin().read_to_end(&mut vec![]).unwrap();
-        // Saving takes a moment.
-        std::thread::sleep(Duration::from_millis(150));
+        // Saving takes a moment, or as long as the engine allows itself.
+        let saving = if long_save { 6_000 } else { 150 };
+        std::thread::sleep(Duration::from_millis(saving));
         fs::write(done, "saved").ok();
         std::process::exit(0);
     });
@@ -410,6 +412,20 @@ async fn no_engine_starts_one_and_stop_waits_for_it() {
     assert_eq!(link.next().await, Status::Connected);
     assert_eq!(link.did(), (1, 1));
     assert_eq!(link.file("done"), None);
+    link.stop().await;
+    assert_eq!(link.file("done").as_deref(), Some("saved"));
+}
+
+#[tokio::test]
+async fn an_engine_that_saves_for_long_is_not_killed() {
+    // Open requests get 3 s and the last ticks 2 s. The save comes after.
+    let read = || Ok("right".to_owned().into());
+    let times = Times {
+        stop: Times::default().stop,
+        ..quick()
+    };
+    let mut link = link_with(free_port(), read, Some("long save"), times);
+    while link.next().await != Status::Connected {}
     link.stop().await;
     assert_eq!(link.file("done").as_deref(), Some("saved"));
 }
