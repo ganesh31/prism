@@ -17,6 +17,7 @@ mod orders;
 mod replay;
 mod secrets_cmd;
 mod settings;
+mod stop;
 mod symbol_master;
 mod ws;
 
@@ -81,6 +82,9 @@ struct Args {
     /// Where prism.db lives. Defaults to the OS data directory.
     #[arg(long)]
     data_dir: Option<std::path::PathBuf>,
+    /// Stop when stdin closes. The app starts its engine with this.
+    #[arg(long, hide = true)]
+    with_app: bool,
     /// Write each Nuvama login answer, redacted, every live quote and every
     /// page of history to this directory (to record `testdata/nuvama/`).
     #[arg(long, hide = true)]
@@ -190,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .await;
     }
+    let stop = stop::Stop::new(args.with_app);
     // Bind before touching the API key: only one engine can hold the port,
     // so a second engine started alongside exits here instead of writing a
     // different key to the shared keychain entry.
@@ -214,7 +219,13 @@ async fn main() -> anyhow::Result<()> {
     let symbol_health = symbol_master::Health::default();
     let mut startup_failed = false;
     if downloaded_at.is_none() {
-        match symbol_master::download(&store, &symbols, &http, &symbol_health).await {
+        let download = symbol_master::download(&store, &symbols, &http, &symbol_health);
+        let done = tokio::select! {
+            done = download => done,
+            // Nothing is open yet, so nothing needs saving.
+            () = stop.clone().wait() => return Ok(()),
+        };
+        match done {
             Ok(at) => downloaded_at = Some(at),
             Err(e) => {
                 startup_failed = true;
@@ -336,7 +347,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/ws", get(ws::upgrade))
-        .route("/health", get(|| async { "ok" }))
+        .route("/health", get(health))
         .route("/api/v1/placeorder", post(place_order))
         .route("/api/v1/modifyorder", post(orders::modify))
         .route("/api/v1/cancelorder", post(orders::cancel))
@@ -368,14 +379,21 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("listening on {bind}");
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            tokio::signal::ctrl_c().await.ok();
-        })
+        .with_graceful_shutdown(stop.wait())
         .await?;
     if !paper.shut_down().await {
         anyhow::bail!("the paper book may be missing its last fills and prices: see the log");
     }
     Ok(())
+}
+
+/// Says who is on the port, so the app sends its key to nothing else.
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "success",
+        "name": env!("CARGO_PKG_NAME"),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 fn authorized(state: &AppState, headers: &HeaderMap, body_key: Option<&str>) -> bool {
@@ -729,6 +747,23 @@ mod tests {
             brokers: registry,
             symbol_health: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn health_names_the_program() {
+        let Json(body) = health().await;
+        assert_eq!(body["status"], "success");
+        assert_eq!(body["name"], "prism-engine");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn the_apps_flag_is_hidden() {
+        use clap::{CommandFactory, Parser};
+        assert!(Args::parse_from(["prism-engine", "--with-app"]).with_app);
+        assert!(!Args::parse_from(["prism-engine"]).with_app);
+        let help = Args::command().render_long_help().to_string();
+        assert!(help.contains("--port") && !help.contains("--with-app"));
     }
 
     #[test]
