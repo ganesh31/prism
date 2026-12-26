@@ -13,6 +13,7 @@ mod login;
 mod place;
 mod placeholder;
 mod popout;
+mod prices;
 mod state;
 mod widget;
 mod workspace;

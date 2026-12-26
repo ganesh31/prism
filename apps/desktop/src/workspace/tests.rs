@@ -21,7 +21,7 @@ use crate::link::{self, Answered, Ask, Command, Reply, Report, Status, Wanted};
 use crate::state::{BrokerRow, EngineState, Session};
 
 mod kill_switch;
-mod login;
+mod prices;
 
 const DEFAULT: &str = "h[(watchlist*) v[(chart*) (orders* positions trades)]]";
 
@@ -1329,24 +1329,14 @@ async fn a_refused_switch_says_why(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn brokers_show_their_login(cx: &mut TestAppContext) {
+async fn only_a_session_you_use_is_reported(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path(), cx).await;
-    assert!(app.sees("Brokers unknown", cx));
-    app.connect(with_session(calm(), "dhan_sandbox", Session::NotSetUp), cx);
-    assert!(app.sees("Nuvama: logged in", cx));
-    assert!(app.sees("Dhan sandbox: not set up", cx));
-    assert!(!app.sees("Paper: logged in", cx));
-    app.engine.tell(Status::Reconnecting);
-    assert!(app.sees("Brokers unknown", cx));
-    assert!(!app.sees("Nuvama: logged in", cx));
-}
-
-#[gpui_kit::test]
-async fn a_session_that_ends_brings_one_notification(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = open_app(dir.path(), cx).await;
-    app.connect(at_dhan(), cx);
+    app.connect(calm(), cx);
+    // At paper, Dhan's token is no business of yours.
+    app.say(with_session(calm(), "dhan_sandbox", Session::Expired), cx);
+    assert_eq!(app.notes(cx), [""; 0]);
+    app.say(at_dhan(), cx);
     let nuvama = with_session(at_dhan(), "nuvama", Session::Expired);
     app.say(nuvama.clone(), cx);
     let said = "Nuvama has logged you out: log in again from the bar";
@@ -1397,9 +1387,8 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
     app.connect(with_session(long, "nuvama", Session::Expired), cx);
     for width in [480., 700., 900., 1200., 1600.] {
         app.resize(width, cx);
-        let brokers = ["mode", "broker-nuvama", "broker-dhan_sandbox", "add-widget"];
-        app.all_fit(&brokers, cx);
-        assert_eq!(app.label("broker-nuvama", cx).unwrap(), "Nuvama: expired");
+        app.all_fit(&["mode", "prices", "kill-switch", "add-widget"], cx);
+        assert_eq!(app.label("prices", cx).unwrap(), "No live prices");
     }
     for shown in [&["log-in"][..], &["open-login", "cancel-login"]] {
         for width in [480., 700., 900., 1200., 1600.] {

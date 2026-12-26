@@ -1,4 +1,4 @@
-//! Logging in to Nuvama from the bar.
+//! Whether there are live prices, and logging in to Nuvama for them.
 
 use super::*;
 
@@ -248,7 +248,7 @@ async fn a_lost_connection_keeps_the_login(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn only_nuvama_has_a_login(cx: &mut TestAppContext) {
+async fn log_in_is_offered_only_where_it_helps(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path(), cx).await;
     let out = with_session(calm(), "dhan_sandbox", Session::Expired);
@@ -258,8 +258,31 @@ async fn only_nuvama_has_a_login(cx: &mut TestAppContext) {
     // Logged in: again, for another account.
     app.say(calm(), cx);
     assert!(!app.sees("Log in to Nuvama", cx));
-    app.click("Nuvama: logged in", cx);
-    app.click("Log in again", cx);
+    app.click("Live prices", cx);
+    app.click("Log in to Nuvama again", cx);
     app.answers(("POST", LOGIN, None), login_page(), cx);
     assert!(app.sees("Waiting for login", cx));
+}
+
+#[gpui_kit::test]
+async fn live_prices_follow_the_login(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    let unknown = "Live prices unknown";
+    assert_eq!(app.label("prices", cx).unwrap(), unknown);
+    app.connect(calm(), cx);
+    for (session, said, offered) in [
+        (Session::LoggedIn, "Live prices", false),
+        (Session::Expired, "No live prices", true),
+        (Session::NotSetUp, "No live prices", false),
+    ] {
+        app.say(with_session(calm(), "nuvama", session), cx);
+        assert_eq!(app.label("prices", cx).unwrap(), said);
+        assert_eq!(app.label("log-in", cx).is_some(), offered, "{session:?}");
+        // It is not a broker you use, and Dhan's login is not shown either.
+        assert!(!app.sees(&format!("Nuvama: {}", session.said()), cx));
+        assert!(!app.sees("Dhan sandbox: logged in", cx));
+    }
+    app.engine.tell(Status::Reconnecting);
+    assert_eq!(app.label("prices", cx).unwrap(), unknown);
 }

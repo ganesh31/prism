@@ -19,6 +19,7 @@ use gpui_kit::{
 use crate::bar::Bar;
 use crate::kind::WidgetKind;
 use crate::layout::{self, Frame, Layout, WindowState};
+use crate::prices::Prices;
 use crate::widget::{self, Widget, WidgetEvent};
 use crate::{engine, kill_switch, place, popout};
 
@@ -112,10 +113,11 @@ impl Workspace {
         });
 
         let before = saved.as_ref().and_then(|layout| layout.window.as_ref());
+        let prices = cx.new(|cx| Prices::new(window, cx));
         let mut this = Self {
             dir,
             dock,
-            bar: cx.new(|cx| Bar::new(weak, window, cx)),
+            bar: cx.new(|cx| Bar::new(weak, prices, window, cx)),
             frame: place::of(window, before, cx),
             popouts: HashMap::new(),
             followed: HashMap::new(),

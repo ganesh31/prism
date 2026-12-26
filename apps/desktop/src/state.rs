@@ -45,6 +45,14 @@ impl EngineState {
         })
     }
 
+    /// What you chose last: paper, or a broker that may be logged out by now.
+    pub fn choice(&self) -> Option<&str> {
+        match self.paper_mode {
+            true => Some(PAPER),
+            false => self.active.as_deref(),
+        }
+    }
+
     pub fn session(&self, broker: &str) -> Option<Session> {
         let of = |(id, session): &(String, Session)| (id == broker).then_some(*session);
         self.sessions.iter().find_map(of)
@@ -127,6 +135,11 @@ pub struct BrokerRow {
     pub orders: bool,
 }
 
+/// The broker that prices come from. It takes no orders yet.
+pub fn source(brokers: &[BrokerRow]) -> Option<&BrokerRow> {
+    brokers.iter().find(|row| row.browser_login && !row.orders)
+}
+
 impl BrokerRow {
     pub fn read_all(body: &Value) -> Option<Vec<Self>> {
         let rows = body["data"].as_array()?.iter().map(|row| {
@@ -186,6 +199,21 @@ mod tests {
         none["replay"] = json!({ "state": "off" });
         let none = EngineState::read(&none).unwrap();
         assert_eq!((none.active, none.replaying), (None, false));
+    }
+
+    #[test]
+    fn the_choice_is_what_was_saved() {
+        let state = |active: Option<&str>, paper_mode| EngineState {
+            active: active.map(str::to_owned),
+            paper_mode,
+            // Dhan is not set up here, so orders go to paper either way.
+            ..EngineState::read(&status()).unwrap()
+        };
+        let dhan = Some("dhan_sandbox");
+        assert_eq!(state(dhan, true).choice(), Some(PAPER));
+        assert_eq!(state(dhan, false).choice(), dhan);
+        assert_eq!(state(None, true).choice(), Some(PAPER));
+        assert_eq!(state(None, false).choice(), None);
     }
 
     #[test]

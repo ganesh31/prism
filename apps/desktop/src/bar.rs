@@ -1,5 +1,5 @@
 //! The bar at the top of the main window (docs/SPEC.md, Desktop app): the
-//! engine, the brokers, the mode and the menu that adds widgets.
+//! engine, live prices, the mode and the menu that adds widgets.
 //!
 //! It shows only what the engine said. A click sends a request, and the bar
 //! changes when the engine reports the change.
@@ -18,9 +18,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+    AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, WeakEntity, Window, div, px,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -29,7 +29,7 @@ use crate::engine::{self, Engine, EngineEvent};
 use crate::kill_switch;
 use crate::kind::WidgetKind;
 use crate::link::{AskError, Status};
-use crate::login::{Login, LoginEvent, LoginState};
+use crate::prices::Prices;
 use crate::state::{self, BrokerRow, Session, Tone};
 use crate::workspace::Workspace;
 
@@ -37,82 +37,38 @@ use crate::workspace::Workspace;
 const SWITCH_WAIT: Duration = Duration::from_secs(20);
 /// Below this width the engine's status is its dot,
 const ENGINE_TEXT: Pixels = px(1000.);
-/// and below this the brokers are a dot and a name, "Add widget" an icon.
-const BROKER_TEXT: Pixels = px(800.);
+/// and below this "Add widget" is its icon.
+pub const WIDGET_TEXT: Pixels = px(800.);
 
 pub struct Bar {
     workspace: WeakEntity<Workspace>,
     /// A change of mode the engine has not answered.
     switching: Option<Task<()>>,
-    login: Entity<Login>,
-    /// The question about an account, open or answered.
-    asking: Option<DialogId>,
+    prices: Entity<Prices>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Bar {
     pub fn new(
         workspace: WeakEntity<Workspace>,
+        prices: Entity<Prices>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let engine = engine::the(cx);
-        let login = cx.new(|_| Login::new());
         Self {
             workspace,
             switching: None,
-            asking: None,
+            prices,
             _subscriptions: vec![
                 cx.observe(&engine, |_, _, cx| cx.notify()),
                 cx.subscribe_in(&engine, window, |_, engine, event, window, cx| {
-                    let said = told(engine.read(cx), event);
-                    notify(window, cx, said);
-                }),
-                cx.observe_in(&login, window, |this, login, window, cx| {
-                    // The question goes with its login.
-                    if !matches!(login.read(cx).state(), LoginState::Confirm { .. }) {
-                        this.close_question(window, cx);
+                    if let Some(said) = told(engine.read(cx), event) {
+                        notify(window, cx, said);
                     }
-                    cx.notify();
-                }),
-                cx.subscribe_in(&login, window, |this, _, event, window, cx| match event {
-                    LoginEvent::Said(text) => notify(window, cx, text.clone()),
-                    LoginEvent::Asks => this.ask_account(window, cx),
                 }),
             ],
-            login,
         }
-    }
-
-    fn close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(open) = self.asking.take() {
-            window.close_dialog_by_id(open, cx);
-        }
-    }
-
-    /// Asks whether to use the account Nuvama logged in.
-    fn ask_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_question(window, cx);
-        let LoginState::Confirm {
-            account, stored, ..
-        } = self.login.read(cx).state().clone()
-        else {
-            return;
-        };
-        let last = match stored {
-            Some(stored) => format!("The last one was {stored}."),
-            None => "It is the first one.".into(),
-        };
-        let text = format!("Use Nuvama account {account}? {last}");
-        // Each answer is about the account in its question.
-        let answer = |label, accept| {
-            let (login, account) = (self.login.clone(), account.clone());
-            Answer::new(label, move |_, cx| {
-                login.update(cx, |login, cx| login.answer(&account, accept, cx));
-            })
-        };
-        let (no, yes) = (answer("Don't use", false), answer("Use", true));
-        self.asking = Some(ask(text, no, yes, window, cx));
     }
 
     /// Asks the engine to send orders elsewhere. It refuses while orders are
@@ -200,103 +156,6 @@ impl Bar {
                 )
             })
             .into_any_element()
-    }
-
-    /// How you stand with each broker but paper, and the login of one that
-    /// has it in the browser.
-    fn brokers(&self, wide: bool, engine: &Engine, cx: &Context<Self>) -> Vec<AnyElement> {
-        let theme = cx.theme();
-        let rows = engine.brokers();
-        let Some(state) = engine.state().filter(|_| !rows.is_empty()) else {
-            let text = "Brokers unknown".to_owned();
-            let muted = theme.muted_foreground;
-            return vec![said("brokers", muted, text, Shown::Whole, None)];
-        };
-        let rows = rows.iter().filter(|row| row.id != state::PAPER);
-        rows.filter_map(|row| {
-            let session = state.session(&row.id)?;
-            let colour = match session {
-                Session::LoggedIn => theme.success,
-                Session::Expired => theme.danger,
-                Session::NotSetUp => theme.muted_foreground,
-            };
-            let shown = match wide {
-                true => Shown::Whole,
-                false => Shown::Short(row.name.clone().into()),
-            };
-            let text = format!("{}: {}", row.name, session.said());
-            let id = SharedString::from(format!("broker-{}", row.id));
-            let part = said(id, colour, text, shown, set_up(row, session));
-            Some(match row.browser_login {
-                true => self.with_login(part, row, session, cx),
-                false => part,
-            })
-        })
-        .collect()
-    }
-
-    fn with_login(
-        &self,
-        part: AnyElement,
-        row: &BrokerRow,
-        session: Session,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let small = |id: &'static str, label: &'static str| {
-            Button::new(id).label(label).xsmall().flex_none()
-        };
-        let login = self.login.clone();
-        let start = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-            login.update(cx, |login, cx| login.start(cx));
-        };
-        let shown = h_flex().flex_none().gap_2();
-        let waiting = || said_plain("login-waiting", "Waiting for login");
-        match self.login.read(cx).state() {
-            LoginState::Idle => match session {
-                Session::NotSetUp => part,
-                Session::Expired => shown
-                    .child(part)
-                    .child(
-                        small("log-in", "Log in")
-                            .accessibility_label(format!("Log in to {}", row.name))
-                            .on_click(start),
-                    )
-                    .into_any_element(),
-                // Again, to change the account.
-                Session::LoggedIn => Button::new("login-menu")
-                    .ghost()
-                    .small()
-                    .flex_none()
-                    .child(part)
-                    .dropdown_menu(move |menu, _, _| {
-                        menu.item(PopupMenuItem::new("Log in again").on_click(start.clone()))
-                    })
-                    .into_any_element(),
-            },
-            LoginState::Starting => shown.child(part).child(waiting()).into_any_element(),
-            LoginState::Waiting { .. } => {
-                let (again, cancel) = (self.login.clone(), self.login.clone());
-                shown
-                    .child(part)
-                    .child(waiting())
-                    .child(
-                        small("open-login", "Open page again").on_click(move |_, _, cx| {
-                            again.update(cx, |login, cx| login.open_again(cx));
-                        }),
-                    )
-                    .child(small("cancel-login", "Cancel").on_click(move |_, _, cx| {
-                        cancel.update(cx, |login, cx| login.cancel(cx));
-                    }))
-                    .into_any_element()
-            }
-            LoginState::Confirm { .. } => shown
-                .child(part)
-                .child(
-                    small("confirm-account", "Confirm account")
-                        .on_click(cx.listener(|this, _, window, cx| this.ask_account(window, cx))),
-                )
-                .into_any_element(),
-        }
     }
 
     /// Where orders go, and the menu to change it.
@@ -393,10 +252,9 @@ impl Bar {
 impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = window.viewport_size().width;
-        let (engine_text, broker_text) = (width >= ENGINE_TEXT, width >= BROKER_TEXT);
+        let (engine_text, widget_text) = (width >= ENGINE_TEXT, width >= WIDGET_TEXT);
         let the = engine::the(cx);
         let engine_part = self.engine(engine_text, &the, cx);
-        let brokers = self.brokers(broker_text, the.read(cx), cx);
         let engine = the.read(cx);
         let mode = self.mode(engine, cx);
         let kill_switch = kill_switch_button(engine);
@@ -411,11 +269,11 @@ impl Render for Bar {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(engine_part)
-            .children(brokers)
+            .child(self.prices.clone())
             .child(div().flex_1())
             .child(mode)
             .child(kill_switch)
-            .child(self.add_widget(broker_text))
+            .child(self.add_widget(widget_text))
     }
 }
 
@@ -449,14 +307,13 @@ fn kill_switch_button(engine: &Engine) -> impl IntoElement + use<> {
 }
 
 /// How much of a status the bar has room for. The tooltip has all of it.
-enum Shown {
+pub enum Shown {
     Whole,
-    Short(SharedString),
     Dot,
 }
 
 /// A dot and a text. `hint` goes under the text in the tooltip.
-fn said(
+pub fn said(
     id: impl Into<gpui_kit::ElementId>,
     colour: Hsla,
     text: String,
@@ -475,7 +332,6 @@ fn said(
     part.child(dot)
         .map(|part| match shown {
             Shown::Whole => part.child(div().min_w_0().truncate().child(text)),
-            Shown::Short(short) => part.flex_none().child(short),
             Shown::Dot => part.flex_none(),
         })
         .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx))
@@ -483,7 +339,7 @@ fn said(
 }
 
 /// A text that tests can find.
-fn said_plain(id: &'static str, text: &'static str) -> AnyElement {
+pub fn said_plain(id: &'static str, text: &'static str) -> AnyElement {
     let part = div().id(id);
     #[cfg(test)]
     let part = gpui_kit::TestSupportExt::test_support(part);
@@ -494,7 +350,7 @@ fn said_plain(id: &'static str, text: &'static str) -> AnyElement {
 }
 
 /// How to set up a broker. The app can't take its keys yet (P-42).
-fn set_up(row: &BrokerRow, session: Session) -> Option<String> {
+pub fn set_up(row: &BrokerRow, session: Session) -> Option<String> {
     let (one, two) = match row.id.as_str() {
         "nuvama" => ("api_key", "api_secret"),
         "dhan_sandbox" => ("client_id", "access_token"),
@@ -508,22 +364,25 @@ fn set_up(row: &BrokerRow, session: Session) -> Option<String> {
     })
 }
 
-fn told(engine: &Engine, event: &EngineEvent) -> String {
-    match event {
+/// What to say about an event, if it is about something you use.
+fn told(engine: &Engine, event: &EngineEvent) -> Option<String> {
+    let said = match event {
         EngineEvent::KillSwitchLost => {
             "The kill switch is off now; it was on before the connection was lost".into()
         }
         EngineEvent::SessionEnded { id } => {
             let brokers = engine.brokers();
             let name = state::name(id, brokers);
-            let row = brokers.iter().find(|row| row.id == *id);
-            if row.is_some_and(|row| row.browser_login) {
+            if state::source(brokers).is_some_and(|row| row.id == *id) {
                 format!("{name} has logged you out: log in again from the bar")
-            } else {
+            } else if engine.state().and_then(|state| state.choice()) == Some(id) {
                 format!("{name}'s token has expired: orders to it are refused")
+            } else {
+                return None;
             }
         }
-    }
+    };
+    Some(said)
 }
 
 fn open_orders(open: Option<u64>, at: &str) -> String {

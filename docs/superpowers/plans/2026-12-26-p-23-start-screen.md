@@ -54,7 +54,7 @@
 | Nuvama's session | Text | Controls |
 | --- | --- | --- |
 | not known | `Live prices unknown`, grey | none |
-| logged in | `Live prices`, green | menu `Log in again` |
+| logged in | `Live prices`, green | menu `Log in to Nuvama again` |
 | expired | `No live prices`, red | `Log in`, accessibility label `Log in to Nuvama` |
 | not set up | `No live prices`, grey | none; the tooltip has the commands |
 | a login under way | as above | as today: `Waiting for login`, `Open page again`, `Cancel`, or `Confirm account` |
