@@ -69,7 +69,7 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Replay | The chart's symbol against its own fresh paper broker, in forced paper mode; live candles keep recording |
 | Parked for Phase 2 | A merged order book across brokers; several accounts or one window per broker |
 | Storage library | `prism-store` crate on rusqlite with bundled SQLite and rusqlite_migration (ADR-0002) |
-| Config | No config file: settings live in SQLite; the engine takes only `--port` (default 5005) and `--data-dir`, plus the hidden development flags `--watch` and `--record-dir` |
+| Config | No config file: settings live in SQLite; the engine takes only `--port` (default 5005) and `--data-dir`, plus the hidden flags `--with-app`, `--watch` and `--record-dir` |
 | Keychain scope | The keychain is the laptop's own; a headless VPS needs another secret store in Phase 2 (ADR-0003) |
 
 ## Architecture
@@ -424,9 +424,12 @@ The app is a workspace of widgets: every part of the screen except one thin bar 
 
 **Engine connection**
 
-- On launch the app uses the engine already running on `127.0.0.1`, or starts the bundled one. If something else holds the port it says so and starts nothing.
-- The bar shows the engine as starting, connected, reconnecting (tried every second) or not running. Not running gives the reason and a Start button; a crashed engine is not restarted by itself.
-- Closing the app stops the engine if the app started it, also when the app crashes. An engine started by hand keeps running. While it is off, paper orders don’t fill, and a square-off it missed is done at its next start.
+- **Finding it:** on launch the app asks `GET /health` on `127.0.0.1` who is there. A Prism engine is used; the API key is sent to nothing else. If another program holds the port the app says so and starts nothing. If nobody answers it starts the engine next to its own program (or the one given with `--engine`), with its own data directory and port.
+- **Status in the bar:** starting, connected, reconnecting (tried every second) or not running. Not running gives the reason and a Start button; a crashed engine is not restarted by itself. An engine started by hand meanwhile is found within a second. One started by hand that goes away counts as not running after 10 s, and any engine that no longer answers after 30 s. If the app started that one, Start ends it and starts another.
+- **Stopping it:** the app holds the other end of the stdin of the engine it started (hidden flag `--with-app`). When the app closes or crashes that pipe closes, and the engine saves its work and stops. Requests still open get 3 s. The last ticks then get 2 s, and the save the rest. On a normal close the app waits for all this, at most 10 s, and then ends an engine that hangs. An engine started by hand keeps running. While it is off, paper orders don’t fill, and a square-off it missed is done at its next start.
+- **The key** is read from the keychain once per start of the app, after the engine has answered.
+- **Symbols:** each widget says which symbols it needs; the app subscribes to all of them together and again after a reconnect.
+- **Log:** the output of an engine the app started goes to `engine.log` in the data directory, the one before it to `engine.old.log`.
 
 **Acceptance:** unit tests cover watchlist storage and the 50-symbol cap. App tests run without a screen on all three OSes in CI: the default layout is drawn, a widget pops out and returns with its state, a layout survives a restart, link colours change only their own widgets, and the app connects to a stand-in engine.
 
@@ -439,7 +442,7 @@ All engine state lives in one SQLite file in the OS data directory (for example 
 - **Encoding:** money and prices are `TEXT` holding the `Decimal` string; timestamps are `INTEGER` Unix milliseconds in UTC.
 - **Settings:** `settings(key TEXT PRIMARY KEY, value TEXT)`, one JSON row per section (`risk`, `broker`, `trading`) read into a typed struct with defaults; a missing row means defaults, and new fields need no migration.
 - **App layout:** `layout.json` beside the database, written by the app only; it holds no secret and no account id.
-- **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`, plus the hidden development flags `--watch` and `--record-dir`.
+- **No config file:** the engine takes only `--port` (default 5005, fixed so broker redirect URLs stay valid) and `--data-dir`, plus the hidden flags `--with-app` (the app started it), `--watch` and `--record-dir` (development).
 
 **Acceptance:** unit tests run migrations on a fresh database, round-trip `Decimal` and UTC values, and read defaults for a missing settings row.
 
@@ -482,7 +485,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 
 | Method | Path | Does |
 | --- | --- | --- |
-| GET | `/health` | Engine, feed and broker status |
+| GET | `/health` | Who is there, without the API key: `name` (`prism-engine`) and `version` (feed status from P-39) |
 | POST | `/api/v1/placeorder` | Place an order (OpenAlgo body) |
 | POST | `/api/v1/modifyorder` | Change price, trigger or quantity (OpenAlgo body plus `broker`) |
 | POST | `/api/v1/cancelorder` | Cancel one order (OpenAlgo body plus `broker`), also while the kill switch is on |

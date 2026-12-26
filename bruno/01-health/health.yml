@@ -12,9 +12,11 @@ runtime:
     - expression: res.status
       operator: eq
       value: "200"
-    - expression: res.body
+    - expression: res.body.name
       operator: eq
-      value: ok
+      value: prism-engine
+    - expression: res.body.version
+      operator: isString
 
 settings:
   encodeUrl: true
