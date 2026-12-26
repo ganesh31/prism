@@ -5,12 +5,14 @@ use std::io::Read as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use axum::extract::Request;
 use axum::extract::ws::{Message as Sent, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse as _;
 use axum::routing::get;
 use axum::{Json, Router};
 use prism_core::Exchange;
+use tokio::sync::broadcast;
 
 use super::*;
 
@@ -23,6 +25,10 @@ pub(crate) struct StandIn {
     keys: Arc<Mutex<Vec<String>>>,
     /// Every message the app sent.
     heard: mpsc::UnboundedReceiver<Value>,
+    /// Sends a message to every open connection.
+    say: broadcast::Sender<String>,
+    /// Every request but `/health` and `/ws`: method, path, key and body.
+    requests: mpsc::UnboundedReceiver<(String, String, String, Value)>,
     /// Changing it closes the open connections.
     drop_them: watch::Sender<()>,
     server: tokio::task::JoinHandle<()>,
@@ -32,7 +38,10 @@ pub(crate) async fn stand_in(port: u16, name: &'static str) -> StandIn {
     let keys = Arc::new(Mutex::new(vec![]));
     let (hear, heard) = mpsc::unbounded_channel();
     let (drop_them, dropped) = watch::channel(());
+    let (say, _) = broadcast::channel::<String>(16);
+    let (request, requests) = mpsc::unbounded_channel();
     let seen = keys.clone();
+    let saying = say.clone();
     let ws = move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
         let key = headers.get("x-api-key").map(|k| k.to_str().unwrap());
         let key = key.unwrap_or_default().to_owned();
@@ -40,12 +49,16 @@ pub(crate) async fn stand_in(port: u16, name: &'static str) -> StandIn {
         if key != "right" {
             return StatusCode::UNAUTHORIZED.into_response();
         }
+        let mut said = saying.subscribe();
         ws.on_upgrade(move |mut socket| async move {
             let mut dropped = dropped.clone();
             dropped.mark_unchanged();
             loop {
                 tokio::select! {
                     _ = dropped.changed() => return,
+                    Ok(text) = said.recv() => {
+                        socket.send(Sent::Text(text.into())).await.ok();
+                    }
                     message = socket.recv() => match message {
                         Some(Ok(Sent::Text(text))) => {
                             hear.send(serde_json::from_str(&text).unwrap()).ok();
@@ -57,12 +70,32 @@ pub(crate) async fn stand_in(port: u16, name: &'static str) -> StandIn {
             }
         })
     };
+    let rest = move |ask: Request| async move {
+        let key = ask.headers().get("x-api-key").map(|k| k.to_str().unwrap());
+        let key = key.unwrap_or_default().to_owned();
+        let (method, path) = (ask.method().to_string(), ask.uri().to_string());
+        let body = axum::body::to_bytes(ask.into_body(), usize::MAX);
+        let body = serde_json::from_slice(&body.await.unwrap()).unwrap_or_default();
+        request.send((method, path.clone(), key, body)).ok();
+        match path.as_str() {
+            "/slow" => {
+                sleep(LONG).await;
+                StatusCode::OK.into_response()
+            }
+            "/refused" => {
+                let body = json!({ "code": "open_orders", "open_orders": 3 });
+                (StatusCode::CONFLICT, Json(body)).into_response()
+            }
+            _ => Json(json!({ "status": "success" })).into_response(),
+        }
+    };
     let app = Router::new()
         .route(
             "/health",
             get(move || async move { Json(json!({ "name": name })) }),
         )
-        .route("/ws", get(ws));
+        .route("/ws", get(ws))
+        .fallback(rest);
     // A port that was in use a moment ago may need another try.
     let mut listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
     for _ in 0..50 {
@@ -79,6 +112,8 @@ pub(crate) async fn stand_in(port: u16, name: &'static str) -> StandIn {
         port,
         keys,
         heard,
+        say,
+        requests,
         drop_them,
         server,
     }
@@ -105,8 +140,9 @@ fn free_port() -> u16 {
 struct Linked {
     dir: tempfile::TempDir,
     commands: mpsc::UnboundedSender<Command>,
+    asks: mpsc::UnboundedSender<Ask>,
     wanted: watch::Sender<Wanted>,
-    status: mpsc::UnboundedReceiver<Status>,
+    reports: mpsc::UnboundedReceiver<Report>,
     keys_read: Arc<AtomicUsize>,
     launched: Arc<AtomicUsize>,
 }
@@ -126,7 +162,8 @@ fn link_with(
     let (keys_read, launched) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let (wanted, wanted_rx) = watch::channel(Wanted::new());
-    let (status_tx, status) = mpsc::unbounded_channel();
+    let (asks, asks_rx) = mpsc::unbounded_channel();
+    let (reports_tx, reports) = mpsc::unbounded_channel();
     let (reads, launches) = (keys_read.clone(), launched.clone());
     let done = dir.path().join("done");
     let config = Config {
@@ -157,23 +194,44 @@ fn link_with(
             stop: Duration::from_secs(3),
         },
     };
-    tokio::spawn(run(config, commands_rx, wanted_rx, status_tx));
+    tokio::spawn(run(config, commands_rx, asks_rx, wanted_rx, reports_tx));
     Linked {
         dir,
         commands,
+        asks,
         wanted,
-        status,
+        reports,
         keys_read,
         launched,
     }
 }
 
 impl Linked {
-    async fn next(&mut self) -> Status {
-        timeout(LONG, self.status.recv())
+    async fn report(&mut self) -> Report {
+        timeout(LONG, self.reports.recv())
             .await
-            .expect("a change of status")
+            .expect("a report")
             .expect("a running link")
+    }
+
+    async fn next(&mut self) -> Status {
+        match self.report().await {
+            Report::Status(status) => status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn ask(&self, path: &str, wait: Duration) -> oneshot::Receiver<Answered> {
+        let (answer, answered) = oneshot::channel();
+        let ask = Ask {
+            method: Method::PUT,
+            path: path.into(),
+            body: Some(json!({ "a": 1 })),
+            wait,
+            answer,
+        };
+        self.asks.send(ask).ok().unwrap();
+        answered
     }
 
     async fn reason(&mut self) -> String {
@@ -185,7 +243,7 @@ impl Linked {
 
     /// No change for a good while.
     async fn stays(&mut self) {
-        let next = timeout(Duration::from_millis(400), self.status.recv()).await;
+        let next = timeout(Duration::from_millis(400), self.reports.recv()).await;
         assert!(next.is_err(), "{next:?}");
     }
 
@@ -338,6 +396,116 @@ async fn a_refused_keychain_is_asked_once() {
     link.stays().await;
     assert_eq!(link.did(), (1, 0));
     assert!(engine.keys.lock().unwrap().is_empty());
+}
+
+fn a_status(halted: bool) -> Value {
+    json!({
+        "type": "status",
+        "orders_to": "paper",
+        "active": null,
+        "paper_mode": false,
+        "halted": halted,
+        "replay": { "state": "off" },
+        "brokers": [{ "broker": "paper", "session": "logged_in" }],
+    })
+}
+
+#[tokio::test]
+async fn the_status_reaches_the_app() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    engine.say.send(a_status(false).to_string()).unwrap();
+    let kill = json!({ "type": "risk", "event": "kill_switch", "halted": true });
+    engine.say.send(kill.to_string()).unwrap();
+    let state = EngineState::read(&a_status(false)).unwrap();
+    assert_eq!(link.report().await, Report::State(state));
+    assert_eq!(link.report().await, Report::KillSwitch(true));
+}
+
+#[tokio::test]
+async fn a_message_it_does_not_know_is_skipped() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    let limit = json!({ "type": "risk", "event": "limit", "message": "too much" });
+    let mut old = a_status(false);
+    old.as_object_mut().unwrap().remove("active");
+    let new = json!({ "type": "new" });
+    for text in [
+        new.to_string(),
+        "{".into(),
+        limit.to_string(),
+        old.to_string(),
+    ] {
+        engine.say.send(text).unwrap();
+    }
+    engine.say.send(a_status(true).to_string()).unwrap();
+    let state = EngineState::read(&a_status(true)).unwrap();
+    assert_eq!(link.report().await, Report::State(state));
+    link.stays().await;
+}
+
+#[tokio::test]
+async fn a_request_carries_the_key_and_gets_the_answer() {
+    let mut engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    let reply = link.ask("/some/path?a=b", LONG).await.unwrap().unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, json!({ "status": "success" }));
+    let heard = engine.requests.recv().await.unwrap();
+    let sent = ("PUT", "/some/path?a=b", "right", json!({ "a": 1 }));
+    assert_eq!((&*heard.0, &*heard.1, &*heard.2, heard.3), sent);
+    let refused = link.ask("/refused", LONG).await.unwrap().unwrap();
+    assert_eq!(
+        (refused.status, &refused.body["open_orders"]),
+        (409, &json!(3))
+    );
+}
+
+#[tokio::test]
+async fn a_slow_answer_holds_up_nothing() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    let mut slow = link.ask("/slow", Duration::from_millis(600));
+    engine.say.send(a_status(false).to_string()).unwrap();
+    assert!(matches!(link.report().await, Report::State(_)));
+    assert!(link.ask("/fast", LONG).await.unwrap().is_ok());
+    assert!(slow.try_recv().is_err(), "it is still waiting");
+    assert_eq!(slow.await.unwrap(), Err(AskError::NoAnswer));
+    // The connection is still the first one.
+    link.stays().await;
+}
+
+#[tokio::test]
+async fn a_request_is_never_sent_later() {
+    let engine = stand_in(0, "prism-engine").await;
+    let port = engine.port;
+    let mut link = link(port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    engine.end().await;
+    assert_eq!(link.next().await, Status::Reconnecting);
+    let refused = link.ask("/late", LONG).await.unwrap();
+    assert_eq!(refused, Err(AskError::NotConnected));
+
+    let mut engine = stand_in(port, "prism-engine").await;
+    while link.next().await != Status::Connected {}
+    link.stays().await;
+    assert!(engine.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_request_after_start_is_refused_until_it_is_connected_again() {
+    let mut engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    link.commands.send(Command::Start).ok().unwrap();
+    let refused = link.ask("/early", LONG).await.unwrap();
+    assert_eq!(refused, Err(AskError::NotConnected));
+    while link.next().await != Status::Connected {}
+    assert!(engine.requests.try_recv().is_err());
 }
 
 /// Not a test of its own: the engine that the tests below start.

@@ -2,7 +2,8 @@
 //! `/ws` open for every widget, and stops the engine it started.
 //!
 //! It knows nothing of windows. It runs on a thread of its own and reports
-//! each change on a channel.
+//! each change on a channel. As it alone holds the API key, it also sends the
+//! windows' requests.
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -16,14 +17,17 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use prism_core::InstrumentKey;
 use prism_secrets::{ExposeSecret as _, KeychainStore, SecretString};
+use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{WebSocketStream, client_async};
+
+use crate::state::EngineState;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -37,6 +41,43 @@ pub enum Status {
     /// With the reason.
     NotRunning(String),
 }
+
+/// What the link tells the app.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Report {
+    Status(Status),
+    /// The engine's own `status`.
+    State(EngineState),
+    /// The kill switch went on or off. Arrives before the `State` with it.
+    KillSwitch(bool),
+}
+
+/// A request to the engine's REST API.
+pub struct Ask {
+    pub method: Method,
+    pub path: String,
+    pub body: Option<Value>,
+    /// How long the engine may take.
+    pub wait: Duration,
+    pub answer: oneshot::Sender<Answered>,
+}
+
+/// The engine's answer, also when it refuses.
+#[derive(Debug, PartialEq)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AskError {
+    /// Nothing was sent.
+    NotConnected,
+    /// It was sent, and may have been done.
+    NoAnswer,
+}
+
+pub type Answered = Result<Reply, AskError>;
 
 pub enum Command {
     /// Look for the engine again, and start one if nobody answers.
@@ -128,12 +169,16 @@ pub fn launch(
 pub async fn run(
     config: Config,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    mut asks: mpsc::UnboundedReceiver<Ask>,
     mut wanted: watch::Receiver<Wanted>,
-    status: mpsc::UnboundedSender<Status>,
+    reports: mpsc::UnboundedSender<Report>,
 ) {
+    let port = config.port;
+    let open = watch::Sender::new(None);
     let mut link = Link {
         config,
-        status,
+        reports,
+        open: open.clone(),
         last: None,
         engine: None,
         answered: false,
@@ -141,10 +186,22 @@ pub async fn run(
         key: None,
     };
     loop {
-        let command = tokio::select! {
-            command = commands.recv() => command,
-            never = link.work(&mut wanted) => match never {},
+        let command = {
+            let mut work = std::pin::pin!(link.work(&mut wanted));
+            loop {
+                tokio::select! {
+                    biased;
+                    command = commands.recv() => break command,
+                    // At once, connected or not: one kept for later could
+                    // switch brokers when nobody expects it any more.
+                    Some(ask) = asks.recv() => {
+                        tokio::spawn(answer(port, open.borrow().clone(), ask));
+                    }
+                    never = &mut work => match never {},
+                }
+            }
         };
+        open.send_replace(None);
         match command {
             // Around again: `work` begins with a fresh look.
             Some(Command::Start) => {
@@ -166,7 +223,9 @@ pub async fn run(
 
 struct Link {
     config: Config,
-    status: mpsc::UnboundedSender<Status>,
+    reports: mpsc::UnboundedSender<Report>,
+    /// The key, while connected.
+    open: watch::Sender<Option<SecretString>>,
     /// The status last told.
     last: Option<Status>,
     /// The engine, if the app started it.
@@ -201,7 +260,7 @@ impl Link {
     fn tell(&mut self, status: Status) {
         if self.last.as_ref() != Some(&status) {
             self.last = Some(status.clone());
-            self.status.send(status).ok();
+            self.reports.send(Report::Status(status)).ok();
         }
     }
 
@@ -316,12 +375,7 @@ impl Link {
     }
 
     async fn health(&self) -> reqwest::Result<Value> {
-        // Straight to this computer, whatever proxy the system has.
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(self.config.times.answer)
-            .build()?;
+        let http = http(self.config.times.answer)?;
         let url = format!("http://127.0.0.1:{}/health", self.config.port);
         http.get(url).send().await?.json().await
     }
@@ -347,8 +401,10 @@ impl Link {
         };
         match timeout(self.config.times.answer, opening).await {
             Ok(Ok((socket, _))) => {
+                self.open.send_replace(Some(key));
                 self.tell(Status::Connected);
                 self.stay(socket, wanted).await;
+                self.open.send_replace(None);
                 Ended::Dropped
             }
             Ok(Err(tungstenite::Error::Http(answer))) => Ended::Refused(match answer.status() {
@@ -397,9 +453,13 @@ impl Link {
             loop {
                 tokio::select! {
                     Ok(()) = wanted.changed() => break,
-                    // Read to answer the engine's pings; no widget uses the
-                    // messages yet.
+                    // Read also to answer the engine's pings.
                     message = timeout(self.config.times.quiet, socket.next()) => match message {
+                        Ok(Some(Ok(Message::Text(text)))) => {
+                            if let Some(report) = heard(&text) {
+                                self.reports.send(report).ok();
+                            }
+                        }
                         Ok(Some(Ok(_))) => {}
                         _ => return,
                     },
@@ -456,6 +516,56 @@ impl Link {
             engine.wait().ok();
         }
     }
+}
+
+/// Straight to this computer, whatever proxy the system has.
+fn http(wait: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(wait)
+        .build()
+}
+
+/// What a message says, if the app uses it. No widget uses the others yet.
+fn heard(text: &str) -> Option<Report> {
+    let message: Value = serde_json::from_str(text).ok()?;
+    match (message["type"].as_str()?, message["event"].as_str()) {
+        ("status", _) => EngineState::read(&message).map(Report::State),
+        ("risk", Some("kill_switch")) => message["halted"].as_bool().map(Report::KillSwitch),
+        _ => None,
+    }
+}
+
+async fn answer(port: u16, key: Option<SecretString>, ask: Ask) {
+    let answered = match key {
+        Some(key) => send(port, &key, &ask).await.map_err(|e| {
+            if e.is_connect() {
+                AskError::NotConnected
+            } else {
+                AskError::NoAnswer
+            }
+        }),
+        None => Err(AskError::NotConnected),
+    };
+    ask.answer.send(answered).ok();
+}
+
+async fn send(port: u16, key: &SecretString, ask: &Ask) -> reqwest::Result<Reply> {
+    let url = format!("http://127.0.0.1:{port}{}", ask.path);
+    let mut header = HeaderValue::from_str(key.expose_secret()).expect("the key /ws took");
+    header.set_sensitive(true);
+    let mut request = http(ask.wait)?
+        .request(ask.method.clone(), url)
+        .header("x-api-key", header);
+    if let Some(body) = &ask.body {
+        request = request.json(body);
+    }
+    let answer = request.send().await?;
+    let status = answer.status().as_u16();
+    let body = answer.bytes().await?;
+    let body = serde_json::from_slice(&body).unwrap_or_default();
+    Ok(Reply { status, body })
 }
 
 /// An empty log. The one before it is kept, to look into a crash.

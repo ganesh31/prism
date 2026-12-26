@@ -1,29 +1,24 @@
-//! The main window: the bar, and the dock that holds every widget.
+//! The main window: the bar on top, and the dock that holds every widget.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::base::{Placement, h_flex};
-use gpui_kit::component::button::Button;
+use gpui_kit::base::Placement;
 use gpui_kit::component::dock::{
     BasePanelView as _, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, NodeId, PaneRef,
     PanelHandle, PanelId, PanelInfo, PanelStyle,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, Theme};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::{ActiveTheme as _, Theme};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Result, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, WindowOptions, div, px, size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, IntoElement,
+    ParentElement as _, Pixels, Render, Result, Styled as _, Subscription, Task, Window,
+    WindowOptions, div, px, size,
 };
 
-use crate::engine;
+use crate::bar::Bar;
 use crate::kind::WidgetKind;
 use crate::layout::{self, Frame, Layout, WindowState};
-use crate::link::Status;
 use crate::widget::{self, Widget, WidgetEvent};
 use crate::{place, popout};
 
@@ -38,6 +33,7 @@ pub struct Workspace {
     /// and can't be kept aside either: it is not written over.
     dir: Option<PathBuf>,
     dock: Entity<DockArea>,
+    bar: Entity<Bar>,
     /// The main window's place.
     frame: Frame,
     /// The windows of the widgets that are popped out, by widget; `None`
@@ -85,7 +81,6 @@ impl Workspace {
         skin.set_close_button_visible(true, cx);
 
         let subscriptions = vec![
-            cx.observe(&engine::the(cx), |_, _, cx| cx.notify()),
             cx.subscribe(&dock, |this, _, event, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     this.follow(cx);
@@ -104,7 +99,8 @@ impl Workspace {
                 async {}
             }),
         ];
-        let this = cx.weak_entity();
+        let weak = cx.weak_entity();
+        let this = weak.clone();
         window.on_window_should_close(cx, move |_, cx| {
             this.update(cx, |this, cx| this.save(cx)).ok();
             // Without its main window the app has nothing to come back to,
@@ -117,6 +113,7 @@ impl Workspace {
         let mut this = Self {
             dir,
             dock,
+            bar: cx.new(|cx| Bar::new(weak, window, cx)),
             frame: place::of(window, before, cx),
             popouts: HashMap::new(),
             followed: HashMap::new(),
@@ -352,81 +349,6 @@ impl Workspace {
         self.dock
             .update(cx, |dock, cx| dock.remove_panel(widget, window, cx));
     }
-
-    /// How the engine stands, and a button to start one that is not running.
-    fn engine(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let engine = engine::the(cx);
-        let status = engine.read(cx).status().clone();
-        let theme = cx.theme();
-        let (colour, said) = match &status {
-            Status::Starting => (theme.warning, "Engine starting".to_owned()),
-            Status::Connected => (theme.success, "Engine connected".into()),
-            Status::Reconnecting => (theme.warning, "Reconnecting".into()),
-            Status::NotRunning(why) => (theme.danger, format!("Engine not running: {why}")),
-        };
-        let shown = div().id("engine-status").min_w_0().truncate();
-        #[cfg(test)]
-        let shown = gpui_kit::TestSupportExt::test_support(shown);
-        let whole = said.clone();
-        h_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_2()
-            .child(div().flex_none().size_2().rounded_full().bg(colour))
-            .child(
-                shown
-                    .text_sm()
-                    .aria_label(said.clone())
-                    .child(said)
-                    .tooltip(move |window, cx| Tooltip::new(whole.clone()).build(window, cx)),
-            )
-            .when(matches!(status, Status::NotRunning(_)), |bar| {
-                bar.child(
-                    Button::new("start-engine")
-                        .label("Start")
-                        .accessibility_label("Start the engine")
-                        .xsmall()
-                        .flex_none()
-                        .on_click(move |_, _, cx| engine.read(cx).start()),
-                )
-            })
-    }
-
-    fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.weak_entity();
-        h_flex()
-            .px_3()
-            .py_1()
-            .justify_between()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .gap_4()
-            .child("Prism")
-            .child(self.engine(cx))
-            .child(
-                Button::new("add-widget")
-                    .icon(IconName::Plus)
-                    .label("Add widget")
-                    .small()
-                    .dropdown_menu(move |menu, _, _| {
-                        let menu = WidgetKind::ALL.into_iter().fold(menu, |menu, kind| {
-                            let this = this.clone();
-                            menu.item(PopupMenuItem::new(kind.title()).on_click(
-                                move |_, window, cx| {
-                                    this.update(cx, |this, cx| this.add(kind, window, cx)).ok();
-                                },
-                            ))
-                        });
-                        let this = this.clone();
-                        menu.separator()
-                            .item(PopupMenuItem::new("Reset layout").on_click(
-                                move |_, window, cx| {
-                                    this.update(cx, |this, cx| this.reset(window, cx)).ok();
-                                },
-                            ))
-                    }),
-            )
-    }
 }
 
 impl Render for Workspace {
@@ -437,7 +359,7 @@ impl Render for Workspace {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.bar(cx))
+            .child(self.bar.clone())
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
     }
 }

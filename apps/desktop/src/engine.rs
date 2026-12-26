@@ -1,22 +1,44 @@
-//! The engine as the windows see it: how it stands, and which symbols the
-//! widgets need. The connection itself is in `link`.
+//! The engine as the windows see it: how it stands, what it says, requests
+//! to it, and which symbols the widgets need. The connection itself is in `link`.
 
 use std::sync::Arc;
 use std::sync::mpsc::channel;
+use std::time::Duration;
 use std::{io, thread};
 
-use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
+use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use prism_core::InstrumentKey;
-use tokio::sync::{mpsc, watch};
+use reqwest::Method;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::link::{self, Command, Config, Status, Times, Wanted};
+use crate::link::{self, Answered, Ask, AskError, Command, Config, Report, Status, Times, Wanted};
+use crate::state::{BrokerRow, EngineState, Session};
 
 pub struct Engine {
     status: Status,
+    /// What the engine said last,
+    said: Option<EngineState>,
+    /// and whether it was said on this connection.
+    current: bool,
+    brokers: Vec<BrokerRow>,
+    /// The question about the brokers, open or answered on this connection.
+    asking: Option<Task<()>>,
     commands: mpsc::UnboundedSender<Command>,
+    asks: mpsc::UnboundedSender<Ask>,
     wanted: Arc<watch::Sender<Wanted>>,
     _listening: Task<()>,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineEvent {
+    /// The kill switch was on when the connection was lost, and is off now.
+    KillSwitchLost,
+    /// A broker you were logged in to no longer takes the session.
+    SessionEnded { id: String },
+}
+
+impl EventEmitter<EngineEvent> for Engine {}
 
 struct TheEngine(Entity<Engine>);
 
@@ -29,33 +51,43 @@ pub fn connect(config: Config, cx: &mut App) -> io::Result<()> {
         .build()?;
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let (wanted, wanted_rx) = watch::channel(Wanted::new());
-    let (status_tx, status) = mpsc::unbounded_channel();
+    let (asks, asks_rx) = mpsc::unbounded_channel();
+    let (reports_tx, reports) = mpsc::unbounded_channel();
     thread::Builder::new()
         .name("engine link".into())
         .spawn(move || {
-            runtime.block_on(link::run(config, commands_rx, wanted_rx, status_tx));
+            runtime.block_on(link::run(
+                config,
+                commands_rx,
+                asks_rx,
+                wanted_rx,
+                reports_tx,
+            ));
         })?;
-    attach(commands, wanted, status, cx);
+    attach(commands, asks, wanted, reports, cx);
     Ok(())
 }
 
 /// Makes the app follow a link.
 pub(crate) fn attach(
     commands: mpsc::UnboundedSender<Command>,
+    asks: mpsc::UnboundedSender<Ask>,
     wanted: watch::Sender<Wanted>,
-    mut status: mpsc::UnboundedReceiver<Status>,
+    mut reports: mpsc::UnboundedReceiver<Report>,
     cx: &mut App,
 ) {
     let engine = cx.new(|cx: &mut Context<Engine>| Engine {
         status: Status::Starting,
+        said: None,
+        current: false,
+        brokers: Vec::new(),
+        asking: None,
         commands,
+        asks,
         wanted: Arc::new(wanted),
         _listening: cx.spawn(async move |this, cx| {
-            while let Some(status) = status.recv().await {
-                let told = this.update(cx, |this, cx| {
-                    this.status = status;
-                    cx.notify();
-                });
+            while let Some(report) = reports.recv().await {
+                let told = this.update(cx, |this, cx| this.hear(report, cx));
                 if told.is_err() {
                     return;
                 }
@@ -78,6 +110,98 @@ pub fn the(cx: &App) -> Entity<Engine> {
 impl Engine {
     pub fn status(&self) -> &Status {
         &self.status
+    }
+
+    /// What the engine says now; `None` while that is not known.
+    pub fn state(&self) -> Option<&EngineState> {
+        self.said.as_ref().filter(|_| self.current)
+    }
+
+    /// Every broker, paper included. Empty until the engine has named them.
+    pub fn brokers(&self) -> &[BrokerRow] {
+        &self.brokers
+    }
+
+    /// Sends a request, at once or never.
+    pub fn ask(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        wait: Duration,
+    ) -> impl Future<Output = Answered> + use<> {
+        let (answer, answered) = oneshot::channel();
+        let ask = Ask {
+            method,
+            path: path.into(),
+            body,
+            wait,
+            answer,
+        };
+        let sent = self.asks.send(ask).is_ok();
+        async move {
+            match answered.await {
+                Ok(answered) => answered,
+                Err(_) if sent => Err(AskError::NoAnswer),
+                Err(_) => Err(AskError::NotConnected),
+            }
+        }
+    }
+
+    fn hear(&mut self, report: Report, cx: &mut Context<Self>) {
+        match report {
+            Report::Status(status) => {
+                (self.current, self.asking) = (false, None);
+                self.status = status;
+                if self.status == Status::Connected {
+                    self.ask_brokers(cx);
+                }
+            }
+            Report::State(state) => {
+                self.compare(&state, cx);
+                (self.said, self.current) = (Some(state), true);
+                if self.asking.is_none() {
+                    self.ask_brokers(cx);
+                }
+            }
+            Report::KillSwitch(halted) => {
+                if let Some(said) = self.said.as_mut().filter(|_| self.current) {
+                    said.halted = halted;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Tells what changed for the worse without you.
+    fn compare(&self, now: &EngineState, cx: &mut Context<Self>) {
+        let Some(before) = &self.said else { return };
+        if before.halted && !now.halted && !self.current {
+            cx.emit(EngineEvent::KillSwitchLost);
+        }
+        for (id, session) in &now.sessions {
+            if *session == Session::Expired && before.session(id) == Some(Session::LoggedIn) {
+                cx.emit(EngineEvent::SessionEnded { id: id.clone() });
+            }
+        }
+    }
+
+    fn ask_brokers(&mut self, cx: &mut Context<Self>) {
+        let wait = Duration::from_secs(5);
+        let answered = self.ask(Method::GET, "/api/v1/brokers", None, wait);
+        self.asking = Some(cx.spawn(async move |this, cx| {
+            let brokers = answered.await.ok();
+            let brokers = brokers.and_then(|reply| BrokerRow::read_all(&reply.body));
+            this.update(cx, |this, cx| {
+                match brokers {
+                    Some(brokers) => this.brokers = brokers,
+                    // The next status asks again.
+                    None => this.asking = None,
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Looks for the engine again, and starts one if nobody answers.

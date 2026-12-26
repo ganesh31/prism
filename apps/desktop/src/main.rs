@@ -1,6 +1,7 @@
 //! Prism's desktop app: a workspace of widgets (docs/adr/0006) and one
 //! connection to prism-engine.
 
+mod bar;
 mod engine;
 mod keys;
 mod kind;
@@ -10,6 +11,7 @@ mod links;
 mod place;
 mod placeholder;
 mod popout;
+mod state;
 mod widget;
 mod workspace;
 
