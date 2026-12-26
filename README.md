@@ -110,7 +110,7 @@ Run the desktop app:
 ```sh
 cargo build -p prism-engine
 cd apps/desktop
-cargo run -- --engine ../../target/debug/prism-engine
+cargo run -- --engine ../../target/debug/prism-engine      # .exe on Windows
 ```
 
 It uses the engine that is running on port 5005, or starts the one given (without

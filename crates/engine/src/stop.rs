@@ -39,6 +39,29 @@ impl Stop {
     }
 }
 
+/// Serves until `stop`. Open requests get `limit` to finish; the port is free
+/// at once.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    stop: Stop,
+    limit: std::time::Duration,
+) -> std::io::Result<()> {
+    let late = stop.clone();
+    tokio::select! {
+        served = axum::serve(listener, app)
+            .with_graceful_shutdown(stop.wait())
+            .into_future() => served,
+        () = async {
+            late.wait().await;
+            tokio::time::sleep(limit).await;
+        } => {
+            tracing::warn!("a request was still open; stopping without it");
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,6 +79,24 @@ mod tests {
         assert!(timeout(slow, stop.clone().wait()).await.is_ok());
         // Whoever asks later hears it too.
         assert!(timeout(slow, stop.wait()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_stuck_request_does_not_hold_up_the_stop() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let app = axum::Router::new();
+        let limit = Duration::from_millis(100);
+        let served = tokio::spawn(serve(listener, app, Stop::on(Some(reader)), limit));
+        // Half a request, and then nothing.
+        let mut stuck = tokio::net::TcpStream::connect(address).await.unwrap();
+        stuck.write_all(b"GET / HTTP/1.1\r\nHost:").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(writer);
+        let ended = timeout(Duration::from_secs(3), served).await;
+        ended.expect("it stops").unwrap().unwrap();
     }
 
     #[tokio::test]

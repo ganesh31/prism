@@ -136,6 +136,8 @@ pub async fn run(
         status,
         last: None,
         engine: None,
+        answered: false,
+        hangs: false,
         key: None,
     };
     loop {
@@ -145,7 +147,12 @@ pub async fn run(
         };
         match command {
             // Around again: `work` begins with a fresh look.
-            Some(Command::Start) => {}
+            Some(Command::Start) => {
+                if link.hangs {
+                    link.tell(Status::Starting);
+                    link.stop().await;
+                }
+            }
             Some(Command::Stop(done)) => {
                 link.stop().await;
                 done.send(()).ok();
@@ -164,6 +171,10 @@ struct Link {
     last: Option<Status>,
     /// The engine, if the app started it.
     engine: Option<Child>,
+    /// That engine has answered before,
+    answered: bool,
+    /// and no longer does.
+    hangs: bool,
     key: Option<SecretString>,
 }
 
@@ -204,7 +215,19 @@ impl Link {
         let mut given_up = false;
         let mut since = Instant::now();
         loop {
-            match self.look().await {
+            let found = self.look().await;
+            if matches!(found, Found::Engine) {
+                (self.answered, self.hangs) = (true, false);
+                since = Instant::now();
+                if self.key.is_none() {
+                    // The keychain may ask the user first. Until they answer,
+                    // an old reason and a Start button would only bring a
+                    // second question.
+                    self.tell(Status::Starting);
+                    (may_start, given_up) = (false, false);
+                }
+            }
+            match found {
                 Found::Engine => match self.connect(wanted).await {
                     Ended::NotReached => {}
                     Ended::Dropped => {
@@ -246,6 +269,10 @@ impl Link {
     fn absent(&mut self, nobody: bool, may_start: &mut bool, since: Instant) -> Option<String> {
         if let Some(engine) = &mut self.engine {
             return match engine.try_wait() {
+                Ok(None) if self.answered && since.elapsed() >= self.config.times.silent => {
+                    self.hangs = true;
+                    Some("the engine does not answer".into())
+                }
                 // However long it takes: the first start downloads a lot.
                 Ok(None) => None,
                 Ok(Some(status)) => {
@@ -397,15 +424,23 @@ impl Link {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            // Closing a terminal ends its whole group at once. In a group of
+            // its own the engine hears of it from the pipe, and can save.
+            command.process_group(0);
+        }
         let engine = command
             .spawn()
             .map_err(|e| format!("cannot start it: {e}"))?;
         self.engine = Some(engine);
+        (self.answered, self.hangs) = (false, false);
         Ok(())
     }
 
     /// Lets the engine save its work and end, if the app started it. One that
-    /// takes longer goes on by itself.
+    /// hangs is killed: left on the port, it would keep every later one out.
     async fn stop(&mut self) {
         let Some(mut engine) = self.engine.take() else {
             return;
@@ -416,7 +451,10 @@ impl Link {
                 sleep(Duration::from_millis(20)).await;
             }
         };
-        timeout(self.config.times.stop, ended).await.ok();
+        if timeout(self.config.times.stop, ended).await.is_err() {
+            engine.kill().ok();
+            engine.wait().ok();
+        }
     }
 }
 

@@ -378,9 +378,8 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state);
 
     tracing::info!("listening on {bind}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(stop.wait())
-        .await?;
+    // The app waits 5 s; the rest of them is for saving.
+    stop::serve(listener, app, stop, std::time::Duration::from_secs(3)).await?;
     if !paper.shut_down().await {
         anyhow::bail!("the paper book may be missing its last fills and prices: see the log");
     }

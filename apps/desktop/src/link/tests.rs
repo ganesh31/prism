@@ -112,6 +112,16 @@ struct Linked {
 }
 
 fn link(port: u16, key: Answer<&'static str>, engine: Option<&'static str>) -> Linked {
+    let read = move || key.clone().map(SecretString::from);
+    link_with(port, read, engine, Times::default().quiet)
+}
+
+fn link_with(
+    port: u16,
+    key: impl Fn() -> Answer<SecretString> + Send + Sync + 'static,
+    engine: Option<&'static str>,
+    quiet: Duration,
+) -> Linked {
     let dir = tempfile::tempdir().unwrap();
     let (keys_read, launched) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (commands, commands_rx) = mpsc::unbounded_channel();
@@ -123,7 +133,7 @@ fn link(port: u16, key: Answer<&'static str>, engine: Option<&'static str>) -> L
         port,
         key: Arc::new(move || {
             reads.fetch_add(1, Ordering::SeqCst);
-            key.clone().map(SecretString::from)
+            key()
         }),
         launch: Arc::new(move || {
             launches.fetch_add(1, Ordering::SeqCst);
@@ -143,7 +153,8 @@ fn link(port: u16, key: Answer<&'static str>, engine: Option<&'static str>) -> L
             answer: Duration::from_millis(500),
             gone: Duration::from_millis(300),
             silent: Duration::from_millis(1500),
-            ..Times::default()
+            quiet,
+            stop: Duration::from_secs(3),
         },
     };
     tokio::spawn(run(config, commands_rx, wanted_rx, status_tx));
@@ -341,11 +352,17 @@ fn stand_in_process() {
         eprintln!("Error: the disk is full\n\nCaused by: tests");
         std::process::exit(1);
     }
-    std::thread::spawn(|| {
+    let done = PathBuf::from(std::env::var("PRISM_TEST_DONE").unwrap());
+    fs::write(done.with_file_name("pid"), std::process::id().to_string()).ok();
+    let hangs = mode == "hang";
+    std::thread::spawn(move || {
+        if hangs {
+            return;
+        }
         std::io::stdin().read_to_end(&mut vec![]).unwrap();
         // Saving takes a moment.
         std::thread::sleep(Duration::from_millis(150));
-        fs::write(std::env::var("PRISM_TEST_DONE").unwrap(), "saved").ok();
+        fs::write(done, "saved").ok();
         std::process::exit(0);
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -360,7 +377,13 @@ fn stand_in_process() {
             sleep(Duration::from_millis(2500)).await;
             drop(busy);
         }
-        let engine = stand_in(port, "prism-engine").await;
+        let mut engine = stand_in(port, "prism-engine").await;
+        if hangs {
+            // Works until the first message, then does nothing at all.
+            engine.hears().await;
+            std::thread::sleep(LONG);
+            std::process::exit(1);
+        }
         engine.server.await.unwrap();
     });
 }
@@ -427,6 +450,82 @@ async fn an_engine_that_fails_says_why() {
     assert_eq!(link.reason().await, "the disk is full");
     assert_eq!(link.did(), (0, 2));
     assert_eq!(link.file("engine.old.log").as_deref(), Some("the first"));
+}
+
+#[tokio::test]
+async fn an_engine_that_hangs_can_be_replaced() {
+    let read = || Ok("right".to_owned().into());
+    let port = free_port();
+    let mut link = link_with(port, read, Some("hang"), Duration::from_millis(500));
+    link.want(&["INFY"]);
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.next().await, Status::Connected);
+    assert_eq!(link.next().await, Status::Reconnecting);
+    assert!(link.reason().await.contains("does not answer"));
+    assert_eq!(link.did(), (1, 1), "not replaced by itself");
+    let first = link.file("pid");
+
+    link.commands.send(Command::Start).ok().unwrap();
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.next().await, Status::Connected);
+    assert_eq!(link.did(), (1, 2));
+    assert_ne!(link.file("pid"), first);
+
+    // It hangs again. Closing the app must not leave it on the port.
+    assert_eq!(link.next().await, Status::Reconnecting);
+    link.stop().await;
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+#[tokio::test]
+async fn start_leaves_a_working_engine_alone() {
+    let mut link = link(free_port(), Err("you said no".into()), Some("serve"));
+    assert_eq!(link.next().await, Status::Starting);
+    assert!(link.reason().await.contains("you said no"));
+    let first = link.file("pid");
+    link.commands.send(Command::Start).ok().unwrap();
+    assert_eq!(link.next().await, Status::Starting);
+    link.reason().await;
+    assert_eq!(link.did(), (2, 1));
+    assert_eq!(link.file("pid"), first);
+    link.stop().await;
+}
+
+/// Closing a terminal ends everything in its group at once, so the engine
+/// would have no time to save.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_engine_outlives_the_apps_terminal() {
+    let mut link = link(free_port(), Ok("right"), Some("serve"));
+    while link.next().await != Status::Connected {}
+    let pid = link.file("pid").unwrap();
+    let ps = std::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(ps.stdout).unwrap().trim(), pid);
+    link.stop().await;
+}
+
+#[tokio::test]
+async fn an_open_keychain_question_shows_as_starting() {
+    let (answer, asked) = std::sync::mpsc::channel::<()>();
+    let asked = Mutex::new(asked);
+    let read = move || {
+        asked.lock().unwrap().recv().ok();
+        Ok("right".to_owned().into())
+    };
+    let port = free_port();
+    let mut link = link_with(port, read, None, LONG);
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.reason().await, "there is none");
+    // One started by hand. Offering Start now would ask a second time.
+    let _engine = stand_in(port, "prism-engine").await;
+    assert_eq!(link.next().await, Status::Starting);
+    link.stays().await;
+    answer.send(()).unwrap();
+    assert_eq!(link.next().await, Status::Connected);
+    assert_eq!(link.did(), (1, 1));
 }
 
 #[tokio::test]
