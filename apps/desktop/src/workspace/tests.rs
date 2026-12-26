@@ -26,6 +26,7 @@ async fn open_app(dir: &Path, cx: &mut TestAppContext) -> TestApp {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::widget::register(cx);
+        crate::keys::register(cx);
     });
     let task = cx.update(|cx| open(dir.to_path_buf(), cx));
     let (window, workspace) = task.await.unwrap();
@@ -519,6 +520,37 @@ async fn full_screen_windows_come_back_full_screen(cx: &mut TestAppContext) {
         assert!(is_full.unwrap());
     }
     assert_eq!(frames(&app, cx), full);
+}
+
+#[gpui_kit::test]
+async fn the_keyboard_enters_and_leaves_full_screen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let chart = app.pop_out(Chart, cx);
+    let key = if cfg!(target_os = "macos") {
+        "ctrl-cmd-f"
+    } else {
+        "f11"
+    };
+    let full = |window: AnyWindowHandle, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, _| window.is_fullscreen())
+            .unwrap()
+    };
+    for (window, other) in [(app.window, chart), (chart, app.window)] {
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        for expected in [true, false] {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press(key, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(full(window, cx), expected);
+            assert!(!full(other, cx));
+        }
+    }
 }
 
 #[gpui_kit::test]
