@@ -15,7 +15,7 @@ const PATH: &str = "/api/v1/login/nuvama";
 const POLL: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum LoginState {
     Idle,
     /// The engine has not named the page yet.
@@ -32,6 +32,18 @@ pub enum LoginState {
         account: String,
         stored: Option<String>,
     },
+}
+
+/// Without the page's address, which holds the broker's API key.
+impl std::fmt::Debug for LoginState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::Starting => f.write_str("Starting"),
+            Self::Waiting { id, .. } => write!(f, "Waiting({id})"),
+            Self::Confirm { id, .. } => write!(f, "Confirm({id})"),
+        }
+    }
 }
 
 pub enum LoginEvent {
@@ -271,5 +283,32 @@ fn checked(answered: Answered) -> Result<Value, Refused> {
         }),
         Err(AskError::NoAnswer) => Err(Refused::new("no answer from the engine")),
         Err(AskError::NotConnected) => Err(Refused::new("the engine is not connected")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::Reply;
+
+    #[test]
+    fn the_login_page_is_not_in_debug_output() {
+        let url = "https://nuvama.example/login?api_key=SECRET".to_owned();
+        let reply = Reply {
+            status: 200,
+            body: json!({ "login_url": url }),
+        };
+        let waiting = LoginState::Waiting {
+            id: 7,
+            url: url.clone(),
+        };
+        let confirm = LoginState::Confirm {
+            id: 7,
+            url,
+            account: "A1".into(),
+            stored: None,
+        };
+        let said = format!("{reply:?} {waiting:?} {confirm:?}");
+        assert!(!said.contains("SECRET"), "{said}");
     }
 }

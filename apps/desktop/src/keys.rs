@@ -25,7 +25,7 @@ pub fn register(cx: &mut App) {
         // Without a window in front, any one can tell of a failure.
         let window = cx.active_window().or_else(|| cx.windows().first().copied());
         if let Some(window) = window {
-            kill_switch::turn(true, window, cx);
+            kill_switch::turn_on(window, cx);
         }
     });
     let (quit, full_screen, kill_switch) = if cfg!(target_os = "macos") {

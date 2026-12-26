@@ -528,6 +528,28 @@ async fn there_is_no_way_back_while_a_choice_is_made(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_lost_connection_does_not_open_the_way_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(at_paper(), cx);
+    app.click("Switch", cx);
+    app.click(DHAN, cx);
+    let open = app.engine.asked().expect("a request");
+    app.engine.tell(Status::Reconnecting);
+    app.draw(cx);
+    app.click("Back", cx);
+    assert!(app.at_start(cx), "the engine may still make the change");
+    // Paper is what counts now, and would lead in as Back does.
+    app.connect(at_paper(), cx);
+    app.click(PAPER, cx);
+    assert!(app.at_start(cx));
+    open.answer.send(Err(link::AskError::NoAnswer)).unwrap();
+    app.draw(cx);
+    app.click("Back", cx);
+    assert!(!app.at_start(cx));
+}
+
+#[gpui_kit::test]
 async fn an_engine_of_another_version_is_named(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_at_start(dir.path(), cx).await;

@@ -365,6 +365,7 @@ The order limits are checked on every new order and every modify, before anythin
 **Kill switch**
 
 - Turned on by one click in the app’s bar, or with Cmd-Shift-K on macOS and Ctrl-Shift-K elsewhere from any Prism window, without a question. Turned off only by the button in the bar, after a confirmation.
+- **A newer halt wins:** the engine counts how often the switch was turned on (`halts`). The app names the time it showed when it turns the switch off, and the engine refuses with `halted_again` if it was turned on again since, whichever request arrives first. Without the number, `halt: false` always turns it off.
 - Covers the active broker and paper.
 - While on: new orders and modifies are rejected, also an order that would close a position; cancels still go through. To close a position, turn the switch off first.
 - Open orders and positions are left as they are.
@@ -514,7 +515,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | GET | `/api/v1/search` | Symbol search (from P-06) |
 | GET, PUT | `/api/v1/watchlists` | Read and save watchlists |
 | GET, PUT | `/api/v1/settings` | Risk limits, active broker, paper mode (trading settings from P-32) |
-| GET, POST | `/api/v1/killswitch` | Read the kill switch; turn it on or off |
+| GET, POST | `/api/v1/killswitch` | Read the kill switch; turn it on or off (`halt`, and `halts` to turn off only the time you saw) |
 | POST | `/api/v1/replay` | Start, play, pause, step, set speed, stop (from P-12) |
 | GET | `/api/v1/replay` | How the replay stands, and the days an instrument can be replayed on |
 | GET | `/api/v1/brokers` | Every broker: name, login state, whether you log in in the browser, and what it can do (P-21) |
@@ -548,15 +549,15 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | `candle` | A 1m candle of a subscribed symbol finishes, after its ticks | `instrument`, `replay`, and `candle` as a history row |
 | `order` | An order changes, at the broker orders go to | `data`: the whole order, as a row of the order book |
 | `position` | Positions or P&L change, at most once a second | `broker`, `data` and `total`, as the position book |
-| `risk` | The kill switch changes, or an order or modify goes over a limit | `event` of `kill_switch` with `halted`, or `limit` with `limit`, `value`, `cap`, `instrument` and `message` |
-| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `active` and `paper_mode` (the saved choice, as in the settings), `books`, `halted`, `replay` (`state`, `instrument`, `date`, `speed`; only `state`, `off`, without one), `brokers` (each `broker` and its `session`: `logged_in`, `expired` or `not_set_up`), and `symbols` (`count`, and the last download's `error`) |
+| `risk` | The kill switch changes, or an order or modify goes over a limit | `event` of `kill_switch` with `halted` and `halts`, or `limit` with `limit`, `value`, `cap`, `instrument` and `message` |
+| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `active` and `paper_mode` (the saved choice, as in the settings), `books`, `halted`, `halts` (how often the kill switch was turned on since the engine started), `replay` (`state`, `instrument`, `date`, `speed`; only `state`, `off`, without one), `brokers` (each `broker` and its `session`: `logged_in`, `expired` or `not_set_up`), and `symbols` (`count`, and the last download's `error`) |
 
 - `order`, `position`, `risk` and `status` go to every connection. `books` is a number that changes when orders go to another broker or another replay starts or ends. The client then reads the books again: changes made before that `status` are not sent, and nothing of the new broker comes before it.
 - While a replay runs, its instrument's ticks and candles come from the replay only, with `replay` true. The others stay live.
 - The engine never waits for a client. One that falls behind misses old ticks. If it misses any other message, or takes over 10 s to accept one, the engine closes the connection. It closes every connection if it loses a risk event itself. Either way the client connects again, subscribes and reads the books.
 - Positions are read after an order change and every 15 s, only while a client is connected. In between they are valued at new prices without asking the broker.
 
-**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `invalid_request` (also for a body that cannot be read), `order_not_found`, `order_not_open`, `open_orders`, `not_logged_in`, `unknown_broker`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`, `not_saved` (the broker choice is made, but only until the engine stops).
+**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `invalid_request` (also for a body that cannot be read), `order_not_found`, `order_not_open`, `open_orders`, `halted_again`, `not_logged_in`, `unknown_broker`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`, `not_saved` (the broker choice is made, but only until the engine stops).
 
 **Acceptance:** unit tests cover request parsing, the API key check and the error codes for each endpoint.
 

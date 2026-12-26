@@ -10,7 +10,7 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, black, div,
 };
 use reqwest::Method;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::bar::notify;
 use crate::engine;
@@ -18,11 +18,21 @@ use crate::link::AskError;
 
 const WAIT: Duration = Duration::from_secs(5);
 
-/// Asks the engine to turn it on or off. If that fails, `window` says so.
+/// Asks the engine to turn it on. If that fails, `window` says so.
 ///
 /// Sent even if it seems to be so already: what the app shows may be old.
-pub fn turn(on: bool, window: AnyWindowHandle, cx: &mut App) {
-    let body = json!({ "halt": on });
+pub fn turn_on(window: AnyWindowHandle, cx: &mut App) {
+    turn(true, json!({ "halt": true }), window, cx);
+}
+
+/// Asks the engine to turn it off. `halts` is the engine's number of the time
+/// it was turned on that you saw: a later one stays, whichever request comes
+/// first.
+pub fn turn_off(halts: u64, window: AnyWindowHandle, cx: &mut App) {
+    turn(false, json!({ "halt": false, "halts": halts }), window, cx);
+}
+
+fn turn(on: bool, body: Value, window: AnyWindowHandle, cx: &mut App) {
     let engine = engine::the(cx).read(cx);
     let answered = engine.ask(Method::POST, "/api/v1/killswitch", Some(body), WAIT);
     cx.spawn(async move |cx| {
@@ -45,9 +55,15 @@ pub fn turn(on: bool, window: AnyWindowHandle, cx: &mut App) {
                 format!("No answer from the engine: the kill switch {still}")
             }
         };
-        window
-            .update(cx, |_, window, cx| notify(window, cx, said))
-            .ok();
+        // The window may be closed by now. Then any other says it.
+        let others = cx.update(|cx| cx.windows());
+        for window in std::iter::once(window).chain(others) {
+            let said = said.clone();
+            let told = window.update(cx, |_, window, cx| notify(window, cx, said));
+            if told.is_ok() {
+                return;
+            }
+        }
     })
     .detach();
 }

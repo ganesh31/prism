@@ -22,6 +22,8 @@ pub struct EngineState {
     pub paper_mode: bool,
     /// The kill switch is on.
     pub halted: bool,
+    /// How often it was turned on. Turning it off names the time you saw.
+    pub halts: u64,
     pub replaying: bool,
     /// By broker id, in display order.
     pub sessions: Vec<(String, Session)>,
@@ -40,6 +42,7 @@ impl EngineState {
             active: Option::deserialize(status.get("active")?).ok()?,
             paper_mode: status["paper_mode"].as_bool()?,
             halted: status["halted"].as_bool()?,
+            halts: status["halts"].as_u64()?,
             replaying: status["replay"]["state"].as_str()? != "off",
             sessions: sessions.collect::<Option<_>>()?,
         })
@@ -185,6 +188,7 @@ mod tests {
             "paper_mode": true,
             "books": 3,
             "halted": true,
+            "halts": 2,
             "replay": { "state": "paused", "date": "2026-12-23" },
             "brokers": [
                 { "broker": "paper", "session": "logged_in" },
@@ -202,6 +206,7 @@ mod tests {
             active: Some("dhan_sandbox".into()),
             paper_mode: true,
             halted: true,
+            halts: 2,
             replaying: true,
             sessions: vec![
                 ("paper".into(), Session::LoggedIn),
@@ -236,7 +241,7 @@ mod tests {
     #[test]
     fn a_status_that_cannot_be_trusted_is_not_read() {
         // An engine older than the app.
-        for missing in ["active", "paper_mode", "halted"] {
+        for missing in ["active", "paper_mode", "halted", "halts"] {
             let mut old = status();
             old.as_object_mut().unwrap().remove(missing);
             assert_eq!(EngineState::read(&old), None, "{missing}");
@@ -264,6 +269,7 @@ mod tests {
             active: active.map(str::to_owned),
             paper_mode,
             halted: false,
+            halts: 0,
             replaying: false,
             sessions: vec![
                 ("paper".into(), Session::LoggedIn),

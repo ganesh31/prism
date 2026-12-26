@@ -180,9 +180,9 @@ impl Engine {
                 }
             }
             Report::Unreadable => (self.current, self.unreadable) = (false, true),
-            Report::KillSwitch(halted) => {
+            Report::KillSwitch { halted, halts } => {
                 if let Some(said) = self.said.as_mut().filter(|_| self.current) {
-                    said.halted = halted;
+                    (said.halted, said.halts) = (halted, halts);
                 }
             }
         }

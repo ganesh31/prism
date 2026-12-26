@@ -27,7 +27,6 @@ use prism_core::{
     OrderStatus, OrderTag, OrderType, OrderUpdate, Position,
 };
 use prism_feed::{LastPrice, NoPrices};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::sync::{RwLock as AsyncRwLock, RwLockReadGuard, RwLockWriteGuard, broadcast, watch};
@@ -115,11 +114,19 @@ struct Route {
     replay: Option<ReplayRoute>,
 }
 
+/// The kill switch, and how often it was turned on since the start. The
+/// number tells a new halt from the one somebody saw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KillSwitch {
+    pub halted: bool,
+    pub halts: u64,
+}
+
 /// Something the app should show at once.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RiskEvent {
     /// The kill switch went on or off.
-    KillSwitch { halted: bool },
+    KillSwitch(KillSwitch),
     /// A new order or a modify was refused for going over a limit.
     Limit {
         exceeded: Exceeded,
@@ -160,7 +167,7 @@ pub struct Oms {
     limits: RwLock<RiskLimits>,
     /// Values MARKET and SL-M orders for the order-value limit.
     prices: Arc<dyn LastPrice>,
-    halted: AtomicBool,
+    kill_switch: std::sync::Mutex<KillSwitch>,
     risks: broadcast::Sender<RiskEvent>,
     read_deadline: Duration,
     /// The symbol master's check; without one every instrument may be
@@ -180,7 +187,7 @@ impl Oms {
             admission: AsyncRwLock::default(),
             limits: RwLock::new(limits),
             prices: Arc::new(NoPrices),
-            halted: AtomicBool::new(false),
+            kill_switch: Default::default(),
             risks: broadcast::channel(64).0,
             read_deadline: READ_DEADLINE,
             tradability: None,
@@ -560,22 +567,46 @@ impl Oms {
     }
 
     pub fn halt(&self) {
-        self.set_halted(true);
+        let mut switch = self.switch();
+        switch.halts += 1;
+        self.set_halted(&mut switch, true);
         tracing::warn!("kill switch on");
     }
 
     pub fn resume(&self) {
-        self.set_halted(false);
+        self.set_halted(&mut self.switch(), false);
     }
 
-    fn set_halted(&self, halted: bool) {
-        if self.halted.swap(halted, Ordering::SeqCst) != halted {
-            let _ = self.risks.send(RiskEvent::KillSwitch { halted });
+    /// Turns the kill switch off, unless it was turned on again after the
+    /// time `seen`: whoever asks did not know of that. Whether it is off.
+    pub fn resume_after(&self, seen: u64) -> bool {
+        let mut switch = self.switch();
+        if switch.halted && switch.halts != seen {
+            return false;
+        }
+        self.set_halted(&mut switch, false);
+        true
+    }
+
+    /// The event is sent under the lock, so the last one is always right.
+    fn set_halted(&self, switch: &mut KillSwitch, halted: bool) {
+        if switch.halted != halted {
+            switch.halted = halted;
+            let _ = self.risks.send(RiskEvent::KillSwitch(*switch));
         }
     }
 
     pub fn is_halted(&self) -> bool {
-        self.halted.load(Ordering::SeqCst)
+        self.switch().halted
+    }
+
+    pub fn kill_switch(&self) -> KillSwitch {
+        *self.switch()
+    }
+
+    fn switch(&self) -> std::sync::MutexGuard<'_, KillSwitch> {
+        let switch = self.kill_switch.lock();
+        switch.unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn open_order(
@@ -1583,6 +1614,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_older_resume_leaves_a_newer_halt() {
+        let oms = Oms::new(Resting::new("first"), RiskLimits::default());
+        oms.halt();
+        let seen = oms.kill_switch().halts;
+        // Turned on again, whether or not it was off in between.
+        oms.halt();
+        assert!(!oms.resume_after(seen));
+        assert!(oms.is_halted());
+        assert!(oms.resume_after(oms.kill_switch().halts));
+        assert!(!oms.is_halted());
+        assert!(oms.resume_after(seen), "nothing to protect");
+    }
+
+    #[tokio::test]
     async fn the_kill_switch_and_limits_raise_events() {
         let limits = RiskLimits {
             max_quantity: 10,
@@ -1591,12 +1636,17 @@ mod tests {
         let oms = Oms::new(Resting::new("first"), limits);
         let mut events = oms.risk_events();
         let mut raised = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+        let kill = |halted, halts| RiskEvent::KillSwitch(KillSwitch { halted, halts });
         oms.halt();
+        assert_eq!(raised(), [kill(true, 1)]);
         oms.halt();
-        assert_eq!(raised(), [RiskEvent::KillSwitch { halted: true }]);
+        assert_eq!(raised(), []);
+        oms.resume();
+        oms.halt();
+        assert_eq!(raised(), [kill(false, 2), kill(true, 3)]);
         oms.resume();
         oms.resume();
-        assert_eq!(raised(), [RiskEvent::KillSwitch { halted: false }]);
+        assert_eq!(raised(), [kill(false, 3)]);
 
         let over = |qty: u32, message: String| RiskEvent::Limit {
             exceeded: Exceeded {

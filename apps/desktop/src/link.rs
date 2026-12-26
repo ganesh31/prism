@@ -49,7 +49,10 @@ pub enum Report {
     /// The engine's own `status`.
     State(EngineState),
     /// The kill switch went on or off. Arrives before the `State` with it.
-    KillSwitch(bool),
+    KillSwitch {
+        halted: bool,
+        halts: u64,
+    },
     /// A status this app can't read, of an engine older or newer than it.
     Unreadable,
 }
@@ -65,10 +68,18 @@ pub struct Ask {
 }
 
 /// The engine's answer, also when it refuses.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub struct Reply {
     pub status: u16,
     pub body: Value,
+}
+
+/// Without the body: a login page's address holds the broker's API key.
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut reply = f.debug_struct("Reply");
+        reply.field("status", &self.status).finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -560,7 +571,12 @@ fn report(text: &str) -> Option<Report> {
             Some(state) => Report::State(state),
             None => Report::Unreadable,
         }),
-        ("risk", Some("kill_switch")) => message["halted"].as_bool().map(Report::KillSwitch),
+        ("risk", Some("kill_switch")) => {
+            match (message["halted"].as_bool(), message["halts"].as_u64()) {
+                (Some(halted), Some(halts)) => Some(Report::KillSwitch { halted, halts }),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

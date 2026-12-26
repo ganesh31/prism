@@ -420,6 +420,7 @@ fn a_status(halted: bool) -> Value {
         "active": null,
         "paper_mode": false,
         "halted": halted,
+        "halts": 0,
         "replay": { "state": "off" },
         "brokers": [{ "broker": "paper", "session": "logged_in" }],
     })
@@ -431,11 +432,17 @@ async fn the_status_reaches_the_app() {
     let mut link = link(engine.port, Ok("right"), None);
     while link.next().await != Status::Connected {}
     engine.say.send(a_status(false).to_string()).unwrap();
-    let kill = json!({ "type": "risk", "event": "kill_switch", "halted": true });
+    let kill = json!({ "type": "risk", "event": "kill_switch", "halted": true, "halts": 1 });
     engine.say.send(kill.to_string()).unwrap();
     let state = EngineState::read(&a_status(false)).unwrap();
     assert_eq!(link.report().await, Report::State(state));
-    assert_eq!(link.report().await, Report::KillSwitch(true));
+    assert_eq!(
+        link.report().await,
+        Report::KillSwitch {
+            halted: true,
+            halts: 1
+        }
+    );
 }
 
 #[tokio::test]

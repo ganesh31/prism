@@ -665,13 +665,16 @@ async fn kill_switch_state(State(st): State<Shared>, headers: HeaderMap) -> impl
 }
 
 fn halted(st: &AppState) -> orders::Answer {
-    let body = json!({ "status": "success", "halted": st.oms.is_halted() });
+    let switch = st.oms.kill_switch();
+    let body = json!({ "status": "success", "halted": switch.halted, "halts": switch.halts });
     (StatusCode::OK, Json(body))
 }
 
 #[derive(Deserialize)]
 struct KillBody {
     halt: bool,
+    /// With `halt` false: the `halts` of the status that was looked at.
+    halts: Option<u64>,
 }
 
 async fn kill_switch(
@@ -683,10 +686,18 @@ async fn kill_switch(
         Ok(b) => b,
         Err(refused) => return refused,
     };
-    if b.halt {
-        st.oms.halt()
-    } else {
-        st.oms.resume()
+    match (b.halt, b.halts) {
+        (true, _) => st.oms.halt(),
+        (false, None) => st.oms.resume(),
+        (false, Some(seen)) => {
+            if !st.oms.resume_after(seen) {
+                return error(
+                    StatusCode::CONFLICT,
+                    "halted_again",
+                    "it was turned on again since",
+                );
+            }
+        }
     }
     halted(&st)
 }

@@ -52,10 +52,11 @@ pub async fn run(st: Shared) {
 async fn send_risks(st: &AppState, mut events: broadcast::Receiver<RiskEvent>) {
     loop {
         let message = match events.recv().await {
-            Ok(RiskEvent::KillSwitch { halted }) => json!({
+            Ok(RiskEvent::KillSwitch(switch)) => json!({
                 "type": "risk",
                 "event": "kill_switch",
-                "halted": halted,
+                "halted": switch.halted,
+                "halts": switch.halts,
             }),
             Ok(RiskEvent::Limit {
                 exceeded,
@@ -95,6 +96,7 @@ fn status(st: &AppState, (broker, books): Followed) -> Value {
         json!({ "broker": plugin.id(), "session": session })
     };
     let choice = st.choice.borrow().clone();
+    let switch = st.oms.kill_switch();
     json!({
         "type": "status",
         "feed": feed,
@@ -102,7 +104,8 @@ fn status(st: &AppState, (broker, books): Followed) -> Value {
         "active": choice.active,
         "paper_mode": choice.paper_mode,
         "books": books,
-        "halted": st.oms.is_halted(),
+        "halted": switch.halted,
+        "halts": switch.halts,
         "replay": st.replay.summary(),
         "brokers": st.brokers.all().iter().map(session).collect::<Vec<_>>(),
         "symbols": {
@@ -658,7 +661,8 @@ mod tests {
         };
         let refused = desk.st.oms.submit(&over, None).await.unwrap_err();
         soon().await;
-        let kill = |on: bool| json!({ "type": "risk", "event": "kill_switch", "halted": on });
+        let kill =
+            |on: bool| json!({ "type": "risk", "event": "kill_switch", "halted": on, "halts": 1 });
         let limit = json!({
             "type": "risk",
             "event": "limit",
@@ -729,6 +733,7 @@ mod tests {
             "paper_mode": false,
             "books": 0,
             "halted": false,
+            "halts": 0,
             "replay": { "state": "off" },
             "brokers": [{ "broker": "login", "session": "logged_in" }],
             "symbols": { "count": 0, "error": null },
@@ -739,6 +744,8 @@ mod tests {
 
         st.oms.halt();
         assert_eq!(next().await.unwrap()["halted"], true);
+        st.oms.halt();
+        assert_eq!(next().await.unwrap()["halts"], 2);
         session.set(SessionStatus::Expired);
         assert_eq!(next().await.unwrap()["brokers"][0]["session"], "expired");
         st.symbol_health

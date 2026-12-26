@@ -938,6 +938,7 @@ fn calm() -> EngineState {
         active: None,
         paper_mode: false,
         halted: false,
+        halts: 0,
         replaying: false,
         sessions: ["paper", "dhan_sandbox", "nuvama"]
             .map(|id| (id.into(), Session::LoggedIn))
@@ -1004,7 +1005,13 @@ async fn the_engines_state_is_only_known_while_connected(cx: &mut TestAppContext
     });
     assert_eq!(names, ["Paper", "Dhan sandbox", "Nuvama"]);
     // The switch is told before the status that has it.
-    app.engine.reports.send(Report::KillSwitch(true)).unwrap();
+    app.engine
+        .reports
+        .send(Report::KillSwitch {
+            halted: true,
+            halts: 1,
+        })
+        .unwrap();
     app.draw(cx);
     assert!(state(cx).unwrap().halted);
     app.engine.tell(Status::Reconnecting);

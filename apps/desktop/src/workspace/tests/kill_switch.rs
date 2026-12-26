@@ -12,12 +12,17 @@ const KEYS: &str = if cfg!(target_os = "macos") {
 fn on() -> EngineState {
     EngineState {
         halted: true,
+        halts: 1,
         ..calm()
     }
 }
 
 fn halt(on: bool) -> (&'static str, &'static str, Option<serde_json::Value>) {
-    let body = json!({ "halt": on });
+    let body = match on {
+        true => json!({ "halt": true }),
+        // Of the time that was shown.
+        false => json!({ "halt": false, "halts": 1 }),
+    };
     ("POST", "/api/v1/killswitch", Some(body))
 }
 
@@ -56,7 +61,13 @@ async fn one_click_turns_it_on(cx: &mut TestAppContext) {
     app.answers(halt(true), done(), cx);
     assert_eq!(app.label("question", cx), None);
     assert!(app.sees("Kill switch", cx), "until the engine says so");
-    app.engine.reports.send(Report::KillSwitch(true)).unwrap();
+    app.engine
+        .reports
+        .send(Report::KillSwitch {
+            halted: true,
+            halts: 1,
+        })
+        .unwrap();
     assert!(app.sees("Kill switch on", cx));
     assert_eq!(app.notes(cx), [""; 0]);
 }
@@ -85,6 +96,34 @@ async fn turning_it_off_asks_first(cx: &mut TestAppContext) {
     assert!(app.sees("Kill switch on", cx));
     app.say(calm(), cx);
     assert!(app.sees("Kill switch", cx));
+}
+
+#[gpui_kit::test]
+async fn turning_it_off_is_about_the_time_you_saw(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(on(), cx);
+    app.click("Kill switch on", cx);
+    // Turned on again while the question is open.
+    app.say(EngineState { halts: 2, ..on() }, cx);
+    app.click("Turn off", cx);
+    let again = json!({ "code": "halted_again", "message": "it was turned on again since" });
+    app.answers(halt(false), reply(409, again), cx);
+    let said = "The kill switch can't be turned off: it was turned on again since";
+    assert_eq!(app.notes(cx), [said]);
+}
+
+#[gpui_kit::test]
+async fn a_failure_is_said_though_its_window_is_closed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(calm(), cx);
+    let chart = app.pop_out(Chart, cx);
+    press_in(chart, &app, cx);
+    close(chart, cx);
+    app.answers(halt(true), Err(link::AskError::NoAnswer), cx);
+    let said = "No answer from the engine: the kill switch may not be on";
+    assert_eq!(app.notes(cx), [said]);
 }
 
 #[gpui_kit::test]

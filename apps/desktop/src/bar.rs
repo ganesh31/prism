@@ -207,15 +207,16 @@ impl Render for Bar {
 /// One click turns it on. Turning it off lets orders through again, so that
 /// is asked about first.
 fn kill_switch_button(engine: &Engine) -> impl IntoElement + use<> {
-    let halted = engine.state().map(|state| state.halted);
+    let state = engine.state();
     let button = Button::new("kill-switch").small().flex_none();
-    if halted == Some(true) {
+    if let Some(state) = state.filter(|state| state.halted) {
+        let halts = state.halts;
         return button
             .label("Kill switch on")
             .danger()
-            .on_click(|_, window, cx| {
-                let off = |window: &mut Window, cx: &mut App| {
-                    kill_switch::turn(false, window.window_handle(), cx);
+            .on_click(move |_, window, cx| {
+                let off = move |window: &mut Window, cx: &mut App| {
+                    kill_switch::turn_off(halts, window.window_handle(), cx);
                 };
                 ask(
                     "Turn the kill switch off? New orders and changes will go through again.",
@@ -229,8 +230,8 @@ fn kill_switch_button(engine: &Engine) -> impl IntoElement + use<> {
     button
         .label("Kill switch")
         .tooltip("Block new orders and changes")
-        .disabled(halted.is_none())
-        .on_click(|_, window, cx| kill_switch::turn(true, window.window_handle(), cx))
+        .disabled(state.is_none())
+        .on_click(|_, window, cx| kill_switch::turn_on(window.window_handle(), cx))
 }
 
 /// How much of a status the bar has room for. The tooltip has all of it.

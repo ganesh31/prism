@@ -44,7 +44,10 @@ pub struct Start {
     again: bool,
     /// The choice the engine has not reported yet.
     choosing: Option<String>,
-    /// Follows the request for it.
+    /// The choice whose request is open. It could still be made after the
+    /// connection is lost, when nobody waits for it any more.
+    pending: Option<String>,
+    /// Follows that request.
     request: Task<()>,
     /// The choice is made, and the login for live prices is offered.
     offering: bool,
@@ -59,6 +62,7 @@ impl Start {
         Self {
             again: false,
             choosing: None,
+            pending: None,
             request: Task::ready(()),
             offering: false,
             prices,
@@ -75,6 +79,9 @@ impl Start {
     /// Goes on if the engine now reports what was waited for.
     fn look(&mut self, cx: &mut Context<Self>) {
         cx.notify();
+        let state = engine::of(cx).state();
+        let made = |id: &mut String| state.is_some_and(|state| state.uses(id));
+        self.pending.take_if(made);
         if self.offering && source(cx).is_some_and(|(_, session)| session == Session::LoggedIn) {
             return self.go_in(cx);
         }
@@ -137,6 +144,11 @@ impl Start {
         let to = id.clone();
         self.request = cx.spawn_in(window, async move |this, cx| {
             let answered = answered.await;
+            this.update(cx, |this, cx| {
+                this.pending = None;
+                cx.notify();
+            })
+            .ok();
             let said = match answered {
                 // It is made, and you may be in already.
                 Ok(reply) if reply.body["code"] == "not_saved" => {
@@ -182,8 +194,14 @@ impl Start {
             })
             .ok();
         });
+        self.pending = Some(id.clone());
         self.choosing = Some(id);
         cx.notify();
+    }
+
+    /// A choice is being made, or may still be.
+    fn busy(&self) -> bool {
+        self.choosing.is_some() || self.pending.is_some()
     }
 
     fn choice(
@@ -211,7 +229,7 @@ impl Start {
         let id = row.id.clone();
         Button::new(part("choose"))
             .accessibility_label(name.clone())
-            .disabled(session != Some(Session::LoggedIn) || self.choosing.is_some())
+            .disabled(session != Some(Session::LoggedIn) || self.busy())
             .w_full()
             .h_auto()
             .p_3()
@@ -286,7 +304,7 @@ impl Start {
         let leave = cx.listener(|this, _, _, cx| this.go_in(cx));
         let button = Button::new(id).label(label).on_click(leave);
         // Leaving would not stop a choice: it could still be made later.
-        h_flex().child(button.disabled(self.choosing.is_some()))
+        h_flex().child(button.disabled(self.busy()))
     }
 }
 
