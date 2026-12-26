@@ -148,10 +148,10 @@ pub fn register(cx: &mut App) {
     for kind in WidgetKind::ALL {
         register_panel(cx, kind.name(), move |saved, _, cx| {
             let state = match saved.info() {
-                PanelInfo::Panel(state) => serde_json::from_value(state.clone()),
-                _ => Ok(WidgetState::default()),
+                PanelInfo::Panel(state) => WidgetState::read(state).0,
+                _ => WidgetState::default(),
             };
-            handle(Widget::new(kind, state.unwrap_or_default(), cx))
+            handle(Widget::new(kind, state, cx))
         });
     }
 }
