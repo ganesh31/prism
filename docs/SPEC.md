@@ -50,6 +50,7 @@ All MVP decisions were settled in the grill session on 19 Dec 2026, the M1 found
 | Secrets | OS keychain |
 | Watchlists | Multiple named lists, up to 50 symbols each |
 | App layout | A workspace of widgets that can be moved, popped out and customized, under one fixed bar (25 Dec 2026, ADR-0006). This replaced one fixed layout |
+| The bar | Shows and switches the mode, logs in to Nuvama and holds the kill switch (26 Dec 2026). The mode switch replaced the one planned for Settings |
 | Charts on screen | Many, linked to watchlists by colour (25 Dec 2026). This replaced one chart |
 | Order pad | One in the whole app, as in OpenAlgo (25 Dec 2026) |
 | Operating systems | Windows, macOS, Linux |
@@ -361,12 +362,12 @@ The order limits are checked on every new order and every modify, before anythin
 
 **Kill switch**
 
-- Turned on and off by hand from the app’s bar.
+- Turned on by one click in the app’s bar, or with Cmd-Shift-K on macOS and Ctrl-Shift-K elsewhere from any Prism window, without a question. Turned off only by the button in the bar, after a confirmation.
 - Covers the active broker and paper.
 - While on: new orders and modifies are rejected, also an order that would close a position; cancels still go through. To close a position, turn the switch off first.
 - Open orders and positions are left as they are.
 - Stays on until turned off by hand or the engine restarts.
-- Shown as a red banner in the app.
+- Shown as a red strip in every window of the app. If it was on when the connection to the engine was lost and is off when it returns, the app says so.
 
 **Phase 2, before live orders** (moved out of the MVP on 25 Dec 2026)
 
@@ -392,7 +393,12 @@ Prism shows gross P&L and calculates no charges: the broker works out its own br
 
 The app is a workspace of widgets: every part of the screen except one thin bar is a widget you can move, resize, close, add again and pop out into its own window (ADR-0006).
 
-**The bar** stays at the top of the main window, so what it shows can't be closed or lost: engine status, broker login status (Nuvama, Dhan), mode (Paper, Dhan sandbox, Replay), kill switch, one-click toggle, settings, and a menu to add a widget or reset the layout.
+**The bar** stays at the top of the main window, so what it shows can't be closed or lost: engine status, broker login status (Nuvama, Dhan), mode (Paper, Dhan sandbox, Replay), kill switch, one-click toggle (from P-29), settings (from P-32), and a menu to add a widget or reset the layout.
+
+- **Only what the engine says:** a click changes nothing on the bar until the engine reports the change; a failure is shown. While the engine isn't connected, mode and brokers read "unknown" and the kill switch is disabled. A click made then is refused, never sent later.
+- **Mode** is a menu of Paper and each order broker. A broker that isn't logged in is disabled, with the reason. The app asks first only if the engine refuses the switch with `open_orders`; it gives their number, or says they can't be counted. The mode never changes by itself, and says why a chosen broker can't take orders: "Dhan sandbox: expired" in red while orders still go to it and are refused, "Paper: Dhan sandbox not set up" in amber while they go to paper instead. During a replay it reads "Replay" and is locked.
+- **Brokers** read Logged in, Expired or Not set up. Nuvama's login runs from here (Broker login and secrets); Dhan sandbox shows its status only, until P-42. Not set up names the `prism-engine secrets set` commands in a tooltip. A session that ends while the app is open brings one notification.
+- **Narrow window:** the engine status shortens to its dot first, then the brokers to a dot and name and "Add widget" to its icon; then the bar takes a second row. Mode, kill switch, Start and Log in are always shown in full.
 
 **Widgets**
 
@@ -431,7 +437,7 @@ The app is a workspace of widgets: every part of the screen except one thin bar 
 - **Symbols:** each widget says which symbols it needs; the app subscribes to all of them together and again after a reconnect.
 - **Log:** the output of an engine the app started goes to `engine.log` in the data directory, the one before it to `engine.old.log`.
 
-**Acceptance:** unit tests cover watchlist storage and the 50-symbol cap. App tests run without a screen on all three OSes in CI: the default layout is drawn, a widget pops out and returns with its state, a layout survives a restart, link colours change only their own widgets, and the app connects to a stand-in engine.
+**Acceptance:** unit tests cover watchlist storage and the 50-symbol cap. App tests run without a screen on all three OSes in CI: the default layout is drawn, a widget pops out and returns with its state, a layout survives a restart, link colours change only their own widgets, the app connects to a stand-in engine, and the bar shows and changes the mode, the Nuvama login and the kill switch.
 
 ## Storage and settings
 
@@ -453,9 +459,9 @@ You log in to each broker once each morning in your own browser; the engine catc
 **Guided login**
 
 1. The bar shows each broker as Logged in, Expired or Not set up.
-2. Clicking Log in opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/<broker>/callback`, OpenAlgo's path) as the redirect. Starting the login records a one-time pending login for that broker, valid for 10 minutes; the callback is accepted only while it exists, and the first login whose session is stored uses it up, so a redirect that arrives with no pending login can never write any broker's token. Starting another login replaces it, and a callback still completing the earlier one is refused. Nuvama's redirect does not say which login it belongs to, so if you start a second login and then finish in the first one's tab, that tab completes the second login. A callback that fails (no request id, one the broker rejects, or a session the keychain does not store) leaves the pending login in place, so a junk request from another page cannot spoil the login. The callback is accepted only as a page load: a request the browser marks with a `Sec-Fetch-Dest` other than `document` (an image, script, frame or `fetch` from another page) is refused. (Nuvama does not echo a `state` parameter, so the binding lives in the engine.) The running engine starts the login (`POST /api/v1/login/{broker}`) and keeps the pending login in memory only; `prism-engine login nuvama` calls that endpoint, opens the page it answers with and follows the login to its end, so the engine must be running.
+2. Clicking Log in (Log in again, from the menu of a broker that is logged in) opens the broker’s login page in the default browser, with the engine’s local callback (`http://127.0.0.1:<port>/<broker>/callback`, OpenAlgo's path) as the redirect. Starting the login records a one-time pending login for that broker, valid for 10 minutes; the callback is accepted only while it exists, and the first login whose session is stored uses it up, so a redirect that arrives with no pending login can never write any broker's token. Starting another login replaces it, and a callback still completing the earlier one is refused. Nuvama's redirect does not say which login it belongs to, so if you start a second login and then finish in the first one's tab, that tab completes the second login. A callback that fails (no request id, one the broker rejects, or a session the keychain does not store) leaves the pending login in place, so a junk request from another page cannot spoil the login. The callback is accepted only as a page load: a request the browser marks with a `Sec-Fetch-Dest` other than `document` (an image, script, frame or `fetch` from another page) is refused. (Nuvama does not echo a `state` parameter, so the binding lives in the engine.) The running engine starts the login (`POST /api/v1/login/{broker}`) and keeps the pending login in memory only; `prism-engine login nuvama` calls that endpoint, opens the page it answers with and follows the login to its end, so the engine must be running.
 3. You enter your user id, password and TOTP on the broker’s own page.
-4. The engine receives the request id or token, completes the broker’s session calls (Nuvama: vendor session from `nuvama.api_key` and `nuvama.api_secret`, then the session for the request id), and stores the session in `nuvama.session_token`. A session for the account last used is stored at once. **Any other account, a first login included, is confirmed first**, because an older tab or another website could have sent its own request id: the engine holds the session in memory, neither stored nor used, and the app, or `prism-engine login nuvama` if you started it there, shows the account and asks whether to use it. Only a yes stores it. A no, or no answer within the 10 minutes, drops it and leaves the current session as it was. If another callback replaces the held session while you are asked, your yes is refused and you are asked again. The confirmation needs the engine's API key, so no website can give it; the callback page only sends you back to the app or the terminal and never shows the account.
+4. The engine receives the request id or token, completes the broker’s session calls (Nuvama: vendor session from `nuvama.api_key` and `nuvama.api_secret`, then the session for the request id), and stores the session in `nuvama.session_token`. A session for the account last used is stored at once. **Any other account, a first login included, is confirmed first**, because an older tab or another website could have sent its own request id: the engine holds the session in memory, neither stored nor used, and the app, or `prism-engine login nuvama` if you started it there, shows the account and asks whether to use it. In the app neither answer is preselected, and closing the question leaves it open in the bar. While it waits, the bar offers to open the page again or cancel. Only a yes stores it. A no, or no answer within the 10 minutes, drops it and leaves the current session as it was. If another callback replaces the held session while you are asked, your yes is refused and you are asked again. The confirmation needs the engine's API key, so no website can give it; the callback page only sends you back to the app or the terminal and never shows the account.
 5. The bar turns green; data and orders start. Logging in to an order broker makes it the active broker (Broker plugins and active broker).
 
 **Dhan sandbox:** the sandbox client id and access token are pasted once into settings and kept until they expire. Until the app can take them (P-42), `prism-engine secrets set <owner>.<field>` stores them, and the engine reads them when it starts.
@@ -531,7 +537,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | `order` | An order changes, at the broker orders go to | `data`: the whole order, as a row of the order book |
 | `position` | Positions or P&L change, at most once a second | `broker`, `data` and `total`, as the position book |
 | `risk` | The kill switch changes, or an order or modify goes over a limit | `event` of `kill_switch` with `halted`, or `limit` with `limit`, `value`, `cap`, `instrument` and `message` |
-| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `books`, `halted`, `replay` (`state`, `instrument`, `date`, `speed`; only `state`, `off`, without one), `brokers` (each `broker` and its `session`: `logged_in`, `expired` or `not_set_up`), and `symbols` (`count`, and the last download's `error`) |
+| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `active` and `paper_mode` (the saved choice, as in the settings), `books`, `halted`, `replay` (`state`, `instrument`, `date`, `speed`; only `state`, `off`, without one), `brokers` (each `broker` and its `session`: `logged_in`, `expired` or `not_set_up`), and `symbols` (`count`, and the last download's `error`) |
 
 - `order`, `position`, `risk` and `status` go to every connection. `books` is a number that changes when orders go to another broker or another replay starts or ends. The client then reads the books again: changes made before that `status` are not sent, and nothing of the new broker comes before it.
 - While a replay runs, its instrument's ticks and candles come from the replay only, with `replay` true. The others stay live.

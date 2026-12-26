@@ -88,11 +88,19 @@ _Avoid_: Auto-close, expiry square-off
 The day paper's order book and realised P&L cover, starting at 09:00 IST.
 _Avoid_: Session, calendar day
 
+**Kill switch**:
+The control that blocks every new order and modify, at the active broker and in paper, until it is turned off; cancels still go through.
+_Avoid_: Panic button, halt
+
 **Sandbox**:
 A broker's test environment that accepts orders with test credentials and never trades real money.
 _Avoid_: Test mode, demo account
 
 ## App
+
+**Bar**:
+The strip at the top of the main window that always shows the engine, brokers, mode and kill switch. It is not a widget.
+_Avoid_: Toolbar, header, status bar
 
 **Workspace**:
 Everything the app shows below the bar: the widgets, how they are arranged, and the windows they are popped out into.
