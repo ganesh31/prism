@@ -9,16 +9,16 @@ fn login_page() -> Answered {
     reply(200, json!({ "login_id": 7, "login_url": PAGE }))
 }
 
-fn confirm(account: &str, stored: Option<&str>) -> Answered {
+pub(super) fn confirm(account: &str, stored: Option<&str>) -> Answered {
     let body = json!({ "login": "confirm", "account_id": account, "stored_account_id": stored });
     reply(200, body)
 }
 
-fn login(is: &str) -> Answered {
+pub(super) fn login(is: &str) -> Answered {
     reply(200, json!({ "login": is }))
 }
 
-fn refused(status: u16, code: &str, message: &str) -> Answered {
+pub(super) fn refused(status: u16, code: &str, message: &str) -> Answered {
     reply(status, json!({ "code": code, "message": message }))
 }
 
@@ -30,7 +30,7 @@ impl TestApp {
     }
 
     /// The app asks how the login is going; the engine answers this.
-    fn polls(&mut self, answer: Answered, cx: &mut TestAppContext) {
+    pub(super) fn polls(&mut self, answer: Answered, cx: &mut TestAppContext) {
         self.asks_nothing(cx);
         cx.executor().advance_clock(Duration::from_secs(1));
         let path = format!("{LOGIN}?login_id=7");
@@ -38,7 +38,13 @@ impl TestApp {
     }
 
     /// The app's answer about an account, and what the engine says to it.
-    fn answered(&mut self, account: &str, accept: bool, answer: Answered, cx: &mut TestAppContext) {
+    pub(super) fn answered(
+        &mut self,
+        account: &str,
+        accept: bool,
+        answer: Answered,
+        cx: &mut TestAppContext,
+    ) {
         let body = json!({ "login_id": 7, "account_id": account, "accept": accept });
         let path = format!("{LOGIN}/confirm");
         self.answers(("POST", &path, Some(body)), answer, cx);

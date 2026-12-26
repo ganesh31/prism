@@ -107,6 +107,11 @@ pub fn the(cx: &App) -> Entity<Engine> {
     cx.global::<TheEngine>().0.clone()
 }
 
+/// The same, to read it for as long as `cx` lasts.
+pub fn of(cx: &App) -> &Engine {
+    cx.global::<TheEngine>().0.read(cx)
+}
+
 impl Engine {
     pub fn status(&self) -> &Status {
         &self.status

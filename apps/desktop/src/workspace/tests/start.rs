@@ -1,5 +1,6 @@
 //! The start screen, and going back to it with Switch.
 
+use super::prices::{confirm, login, refused};
 use super::*;
 
 const TITLE: &str = "Where should orders go?";
@@ -371,4 +372,119 @@ async fn the_start_screen_fits_a_small_window(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
+}
+
+const STEP: &str = "Live prices come from Nuvama";
+const CONTINUE: &str = "Continue without live prices";
+
+/// The app at the step for live prices, with paper chosen.
+async fn at_step(dir: &Path, nuvama: Session, cx: &mut TestAppContext) -> TestApp {
+    let mut app = open_at_start(dir, cx).await;
+    app.connect(with_session(at_paper(), "nuvama", nuvama), cx);
+    assert!(!app.sees(STEP, cx));
+    app.click(PAPER, cx);
+    assert!(app.sees(STEP, cx));
+    assert!(!app.sees(TITLE, cx) && !app.sees("Pop out Watchlist", cx));
+    app
+}
+
+#[gpui_kit::test]
+async fn the_step_offers_the_login(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = at_step(dir.path(), Session::Expired, cx).await;
+    assert!(app.sees("Log in to Nuvama", cx));
+    // You may go on whatever the engine does.
+    app.engine.tell(Status::Reconnecting);
+    app.click(CONTINUE, cx);
+    app.asks_nothing(cx);
+    assert!(!app.at_start(cx));
+}
+
+#[gpui_kit::test]
+async fn the_step_follows_a_new_choice_too(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    app.connect(with_session(at_paper(), "nuvama", Session::Expired), cx);
+    app.click(DHAN, cx);
+    app.answers(to_dhan(), ok(), cx);
+    app.say(with_session(at_dhan(), "nuvama", Session::Expired), cx);
+    assert!(app.sees(STEP, cx));
+}
+
+#[gpui_kit::test]
+async fn a_finished_login_goes_in(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = at_step(dir.path(), Session::Expired, cx).await;
+    app.logs_in(cx);
+    app.polls(login("waiting"), cx);
+    app.polls(login("done"), cx);
+    assert!(app.sees(STEP, cx), "until the engine says so");
+    app.say(at_paper(), cx);
+    assert!(!app.at_start(cx));
+    assert_eq!(app.label("prices", cx).unwrap(), "Live prices");
+    assert_eq!(app.notes(cx), [""; 0]);
+}
+
+#[gpui_kit::test]
+async fn a_login_that_fails_leaves_the_step(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = at_step(dir.path(), Session::Expired, cx).await;
+    let offers_both = |app: &TestApp, cx: &mut TestAppContext| {
+        assert!(app.sees(STEP, cx) && app.sees(CONTINUE, cx));
+        assert!(app.sees("Log in to Nuvama", cx));
+    };
+    app.logs_in(cx);
+    app.polls(refused(409, "login_ended", "it has run out"), cx);
+    assert_eq!(app.notes(cx), ["Not logged in: it has run out"]);
+    offers_both(&app, cx);
+    app.logs_in(cx);
+    app.click("Cancel", cx);
+    app.answered("", false, login("declined"), cx);
+    offers_both(&app, cx);
+    app.logs_in(cx);
+    app.polls(confirm("ACC2", None), cx);
+    app.click("Don't use", cx);
+    app.answered("ACC2", false, login("declined"), cx);
+    offers_both(&app, cx);
+}
+
+#[gpui_kit::test]
+async fn continuing_during_a_login_keeps_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = at_step(dir.path(), Session::Expired, cx).await;
+    app.logs_in(cx);
+    for width in [480., 900., 1200.] {
+        app.resize(width, cx);
+        app.all_fit(&["login-waiting", "open-login", "cancel-login"], cx);
+    }
+    app.click(CONTINUE, cx);
+    assert!(!app.at_start(cx));
+    assert!(app.sees("Waiting for login", cx));
+    app.polls(login("done"), cx);
+    assert!(!app.sees("Waiting for login", cx));
+}
+
+#[gpui_kit::test]
+async fn not_set_up_shows_the_commands(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = at_step(dir.path(), Session::NotSetUp, cx).await;
+    let how = "Run `prism-engine secrets set nuvama.api_key` and `prism-engine secrets set nuvama.api_secret`, then start the engine again";
+    assert!(app.sees(how, cx));
+    assert!(!app.sees("Log in to Nuvama", cx));
+    app.click(CONTINUE, cx);
+    assert!(!app.at_start(cx));
+}
+
+#[gpui_kit::test]
+async fn switch_skips_the_step(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = at_step(dir.path(), Session::Expired, cx).await;
+    app.click(CONTINUE, cx);
+    app.click("Switch", cx);
+    assert!(app.at_start(cx));
+    app.click(DHAN, cx);
+    app.answers(to_dhan(), ok(), cx);
+    app.say(with_session(at_dhan(), "nuvama", Session::Expired), cx);
+    assert!(!app.sees(STEP, cx));
+    assert!(!app.at_start(cx));
 }

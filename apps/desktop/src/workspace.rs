@@ -89,7 +89,9 @@ impl Workspace {
         skin.set_panel_style(PanelStyle::TabBar, cx);
         skin.set_close_button_visible(true, cx);
 
-        let start = cx.new(Start::new);
+        // Drawn on the start screen or in the bar, never in both.
+        let prices = cx.new(|cx| Prices::new(window, cx));
+        let start = cx.new(|cx| Start::new(prices.clone(), cx));
         let subscriptions = vec![
             cx.subscribe(&start, |this, _, StartEvent::GoIn, cx| this.go_in(cx)),
             // For the strip.
@@ -123,7 +125,6 @@ impl Workspace {
         });
 
         let before = saved.as_ref().and_then(|layout| layout.window.as_ref());
-        let prices = cx.new(|cx| Prices::new(window, cx));
         let mut this = Self {
             dir,
             dock,

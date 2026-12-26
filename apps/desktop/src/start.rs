@@ -2,7 +2,8 @@
 //! choose where orders go, and the widgets then show only that. Switch in the
 //! bar leads back here.
 //!
-//! You go in when the engine reports the choice, not on the click.
+//! You go in when the engine reports the choice, not on the click. If there are
+//! no live prices, the login that brings them is offered first.
 
 use std::time::Duration;
 
@@ -11,9 +12,9 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    px,
+    App, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, px,
 };
 use reqwest::Method;
 use serde_json::json;
@@ -21,6 +22,7 @@ use serde_json::json;
 use crate::bar::{Answer, ask, notify, said_plain, set_up};
 use crate::engine;
 use crate::link::AskError;
+use crate::prices::Prices;
 use crate::state::{self, BrokerRow, EngineState, PAPER, Session};
 
 /// The engine may hold a switch back for over 10 s.
@@ -30,7 +32,7 @@ const REPORT: Duration = Duration::from_secs(5);
 const NO_ANSWER: &str = "No answer from the engine: choose again";
 
 pub enum StartEvent {
-    /// To the workspace: the choice is made, or stays as it was.
+    /// To the workspace.
     GoIn,
 }
 
@@ -38,6 +40,9 @@ pub struct Start {
     /// You came back with Switch, and can leave again.
     again: bool,
     choosing: Option<Choosing>,
+    /// The choice is made, and the login for live prices is offered.
+    offering: bool,
+    prices: Entity<Prices>,
     _engine: Subscription,
 }
 
@@ -50,29 +55,34 @@ struct Choosing {
 impl EventEmitter<StartEvent> for Start {}
 
 impl Start {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(prices: Entity<Prices>, cx: &mut Context<Self>) -> Self {
         Self {
             again: false,
             choosing: None,
+            offering: false,
+            prices,
             _engine: cx.observe(&engine::the(cx), |this, _, cx| this.look(cx)),
         }
     }
 
     /// Asks again, after Switch.
     pub fn again(&mut self, cx: &mut Context<Self>) {
-        (self.again, self.choosing) = (true, None);
+        (self.again, self.choosing, self.offering) = (true, None, false);
         cx.notify();
     }
 
-    /// Goes in if the engine now reports the choice.
+    /// Goes on if the engine now reports what was waited for.
     fn look(&mut self, cx: &mut Context<Self>) {
         cx.notify();
+        if self.offering && source(cx).is_some_and(|(_, session)| session == Session::LoggedIn) {
+            return self.go_in(cx);
+        }
         let Some(Choosing { id, .. }) = &self.choosing else {
             return;
         };
         let engine = engine::the(cx);
         match engine.read(cx).state() {
-            Some(state) if state.uses(id) => self.go_in(cx),
+            Some(state) if state.uses(id) => self.chosen(cx),
             // Still waiting for it.
             Some(state) if state.session(id) == Some(Session::LoggedIn) => {}
             // The engine is gone, or the broker's session is.
@@ -80,8 +90,20 @@ impl Start {
         }
     }
 
-    fn go_in(&mut self, cx: &mut Context<Self>) {
+    /// The choice is made. After Switch the bar has the login, so the offer
+    /// is only for the first time.
+    fn chosen(&mut self, cx: &mut Context<Self>) {
         self.choosing = None;
+        let out = source(cx).is_some_and(|(_, session)| session != Session::LoggedIn);
+        if self.again || !out {
+            return self.go_in(cx);
+        }
+        self.offering = true;
+        cx.notify();
+    }
+
+    fn go_in(&mut self, cx: &mut Context<Self>) {
+        (self.choosing, self.offering) = (None, false);
         cx.emit(StartEvent::GoIn);
     }
 
@@ -94,7 +116,7 @@ impl Start {
             return notify(window, cx, "Not changed: the engine is not connected");
         };
         if state.uses(&id) {
-            return self.go_in(cx);
+            return self.chosen(cx);
         }
         let from = match state.replaying {
             true => state.choice().unwrap_or(PAPER),
@@ -212,39 +234,61 @@ impl Start {
                 this.choose(id.clone(), false, window, cx);
             }))
     }
-}
 
-impl Render for Start {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let engine = engine::the(cx);
-        let engine = engine.read(cx);
+    fn choices(&self, page: Div, cx: &Context<Self>) -> Div {
+        let engine = engine::of(cx);
         let rows = engine.brokers().iter().filter(|row| row.orders);
         let choices: Vec<_> = rows
             .map(|row| self.choice(row, engine.state(), cx))
             .collect();
         let nothing = choices.is_empty();
-        div().id("start").size_full().overflow_y_scroll().child(
-            v_flex()
-                .mx_auto()
-                .w_full()
-                .max_w(px(480.))
-                .p_4()
-                .gap_3()
-                .child(said_plain("start-title", "Where should orders go?"))
-                .when(nothing, |page| {
-                    page.child(said_plain("start-waiting", "Waiting for the engine"))
-                })
-                .children(choices)
-                .when(self.again, |page| {
-                    page.child(
-                        h_flex().child(
-                            Button::new("back")
-                                .label("Back")
-                                .on_click(cx.listener(|this, _, _, cx| this.go_in(cx))),
-                        ),
-                    )
-                }),
-        )
+        page.child(said_plain("start-title", "Where should orders go?"))
+            .when(nothing, |page| {
+                page.child(said_plain("start-waiting", "Waiting for the engine"))
+            })
+            .children(choices)
+            .when(self.again, |page| {
+                page.child(self.leave("back", "Back", cx))
+            })
+    }
+
+    fn offer(&self, page: Div, cx: &Context<Self>) -> Div {
+        let how = source(cx).and_then(|(row, session)| set_up(row, session));
+        let muted = cx.theme().muted_foreground;
+        page.child(said_plain("start-title", "Live prices come from Nuvama"))
+            .child(self.prices.clone())
+            .children(how.map(|how| {
+                div()
+                    .text_color(muted)
+                    .child(said_plain("start-set-up", how))
+            }))
+            .child(self.leave("continue", "Continue without live prices", cx))
+    }
+
+    fn leave(&self, id: &'static str, label: &'static str, cx: &Context<Self>) -> Div {
+        let leave = cx.listener(|this, _, _, cx| this.go_in(cx));
+        h_flex().child(Button::new(id).label(label).on_click(leave))
+    }
+}
+
+/// Where prices come from, and how you stand there.
+fn source(cx: &App) -> Option<(&BrokerRow, Session)> {
+    let engine = engine::of(cx);
+    let row = state::source(engine.brokers())?;
+    Some((row, engine.state()?.session(&row.id)?))
+}
+
+impl Render for Start {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = v_flex().mx_auto().w_full().max_w(px(560.)).p_4().gap_3();
+        div()
+            .id("start")
+            .size_full()
+            .overflow_y_scroll()
+            .child(match self.offering {
+                true => self.offer(page, cx),
+                false => self.choices(page, cx),
+            })
     }
 }
 
