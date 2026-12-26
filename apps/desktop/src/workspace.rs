@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use crate::kind::WidgetKind;
-use crate::layout::{self, Frame, Layout};
+use crate::layout::{self, Frame, Layout, WindowState};
 use crate::widget::{self, Widget, WidgetEvent};
 use crate::{place, popout};
 
@@ -81,7 +81,7 @@ impl Workspace {
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
-                this.frame = place::of(window, cx);
+                this.frame = place::of(window, Some(&this.frame), cx);
                 this.save_soon(cx);
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -101,10 +101,11 @@ impl Workspace {
             true
         });
 
+        let before = saved.as_ref().and_then(|layout| layout.window.as_ref());
         let mut this = Self {
             dir,
             dock,
-            frame: place::of(window, cx),
+            frame: place::of(window, before, cx),
             popouts: HashMap::new(),
             followed: HashMap::new(),
             saving: None,
@@ -207,6 +208,7 @@ impl Workspace {
             y: self.frame.y + step,
             width: 720.,
             height: 480.,
+            state: WindowState::Normal,
         };
         widget.update(cx, |widget, cx| widget.set_window(Some(frame), cx));
         self.follow(cx);

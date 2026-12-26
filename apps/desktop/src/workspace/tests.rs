@@ -12,6 +12,7 @@ use serde_json::json;
 use super::*;
 use crate::kind::LinkColour;
 use crate::kind::WidgetKind::*;
+use crate::layout::WindowState;
 
 const DEFAULT: &str = "h[(watchlist*) v[(chart*) (orders* positions trades)]]";
 
@@ -354,6 +355,27 @@ async fn the_menu_adds_a_widget(cx: &mut TestAppContext) {
     assert_eq!(app.drawn(Chart, cx), 2);
 }
 
+/// A zoomed widget would hide every other one, and popping it out would leave
+/// nothing to click.
+#[gpui_kit::test]
+async fn a_title_menu_offers_no_zoom(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    cx.update_window(app.window, |_, window, cx| {
+        // One on each of the five tabs.
+        assert_eq!(window.find_all_by_label("Close").len(), 5);
+        let menu = window.find_all("menu")[0].bounds();
+        click(window, menu.center(), cx);
+    })
+    .unwrap();
+    app.draw(cx);
+    cx.update_window(app.window, |_, window, _| {
+        assert_eq!(window.find_all_by_label("Close").len(), 6);
+        assert_eq!(window.find_all_by_label("Zoom In").len(), 0);
+    })
+    .unwrap();
+}
+
 /// Content with a state of its own.
 struct Counter(usize);
 
@@ -445,6 +467,7 @@ async fn a_window_from_a_missing_screen_opens_on_the_main_one(cx: &mut TestAppCo
         y: 100.,
         width: 700.,
         height: 400.,
+        state: WindowState::Normal,
     };
     app.widget(Chart, cx)
         .update(cx, |w, cx| w.set_window(Some(away.clone()), cx));
@@ -453,12 +476,49 @@ async fn a_window_from_a_missing_screen_opens_on_the_main_one(cx: &mut TestAppCo
     let app = open_app(dir.path(), cx).await;
     let window = app.popped(Chart, cx).expect("still popped out");
     let frame = cx
-        .update_window(window, |_, window, cx| place::of(window, cx))
+        .update_window(window, |_, window, cx| place::of(window, None, cx))
         .unwrap();
     assert_eq!((frame.width, frame.height), (700., 400.));
     // In the middle of the test's 1920 × 1080 screen.
     assert_eq!((frame.x, frame.y), (610., 340.));
     assert_ne!(frame.screen, away.screen);
+}
+
+#[gpui_kit::test]
+async fn full_screen_windows_come_back_full_screen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let chart = app.pop_out(Chart, cx);
+    let frames = |app: &TestApp, cx: &TestAppContext| {
+        let chart = app
+            .widget(Chart, cx)
+            .read_with(cx, |w, _| w.window().cloned());
+        [
+            app.workspace.read_with(cx, |w, _| w.frame.clone()),
+            chart.unwrap(),
+        ]
+    };
+    let normal = frames(&app, cx);
+    for window in [app.window, chart] {
+        cx.update_window(window, |_, window, _| window.toggle_fullscreen())
+            .unwrap();
+        cx.simulate_window_resize(window, size(px(1920.), px(1080.)));
+    }
+    // The size to go back to is the one from before.
+    let full = normal.map(|frame| Frame {
+        state: WindowState::FullScreen,
+        ..frame
+    });
+    assert_eq!(frames(&app, cx), full);
+    app.quit(cx);
+
+    let app = open_app(dir.path(), cx).await;
+    let chart = app.popped(Chart, cx).expect("still popped out");
+    for window in [app.window, chart] {
+        let is_full = cx.update_window(window, |_, window, _| window.is_fullscreen());
+        assert!(is_full.unwrap());
+    }
+    assert_eq!(frames(&app, cx), full);
 }
 
 #[gpui_kit::test]

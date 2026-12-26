@@ -47,10 +47,10 @@ pub fn open(
 impl PopOut {
     fn new(widget: Entity<Widget>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let moved = cx.observe_window_bounds(window, |this, window, cx| {
-            let frame = place::of(window, cx);
             this.widget.update(cx, |widget, cx| {
                 // Not once it is back in the dock and this window is closing.
-                if widget.window().is_some() {
+                if let Some(before) = widget.window() {
+                    let frame = place::of(window, Some(before), cx);
                     widget.set_window(Some(frame), cx);
                 }
             });

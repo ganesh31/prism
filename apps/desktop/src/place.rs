@@ -5,20 +5,43 @@ use gpui_kit::{
     size,
 };
 
-use crate::layout::{self, Frame};
+use crate::layout::{self, Frame, WindowState};
 
-/// Where a window is now.
-pub fn of(window: &Window, cx: &App) -> Frame {
-    let origin = window.bounds().origin;
+/// Where a window is now. `before` is where it was last seen: maximised or in
+/// full screen it keeps that frame, because not every system tells which one
+/// it goes back to.
+pub fn of(window: &Window, before: Option<&Frame>, cx: &App) -> Frame {
+    // Unlike `bounds`, on Windows these stay the same while it is minimised.
+    let now = window.window_bounds();
+    let state = match now {
+        _ if window.is_fullscreen() => WindowState::FullScreen,
+        WindowBounds::Fullscreen(_) => WindowState::FullScreen,
+        WindowBounds::Maximized(_) => WindowState::Maximized,
+        WindowBounds::Windowed(_) => WindowState::Normal,
+    };
+    if state != WindowState::Normal
+        && let Some(before) = before
+    {
+        return Frame {
+            state,
+            ..before.clone()
+        };
+    }
+    let bounds = now.get_bounds();
     // Its contents only: on macOS the bounds count the title bar and opening a
     // window doesn't, so it would grow by that much at every start.
-    let size = window.viewport_size();
+    let size = if cfg!(target_os = "macos") {
+        window.viewport_size()
+    } else {
+        bounds.size
+    };
     Frame {
         screen: window.display(cx).and_then(|screen| id(screen.as_ref())),
-        x: origin.x.as_f32(),
-        y: origin.y.as_f32(),
+        x: bounds.origin.x.as_f32(),
+        y: bounds.origin.y.as_f32(),
         width: size.width.as_f32(),
         height: size.height.as_f32(),
+        state,
     }
 }
 
@@ -39,7 +62,11 @@ pub fn options(title: &str, frame: &Frame, cx: &App) -> WindowOptions {
         (Bounds::centered(main, size, cx), main)
     };
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(match frame.state {
+            WindowState::Normal => WindowBounds::Windowed(bounds),
+            WindowState::Maximized => WindowBounds::Maximized(bounds),
+            WindowState::FullScreen => WindowBounds::Fullscreen(bounds),
+        }),
         display_id,
         ..titled(title)
     }
@@ -67,5 +94,6 @@ fn screen_frame(screen: &dyn PlatformDisplay) -> Frame {
         y: bounds.origin.y.as_f32(),
         width: bounds.size.width.as_f32(),
         height: bounds.size.height.as_f32(),
+        state: WindowState::Normal,
     }
 }

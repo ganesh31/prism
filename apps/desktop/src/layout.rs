@@ -25,6 +25,19 @@ pub struct Frame {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default)]
+    pub state: WindowState,
+}
+
+/// How a window is shown. Maximised or full screen, its frame is the one it
+/// goes back to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowState {
+    #[default]
+    Normal,
+    Maximized,
+    FullScreen,
 }
 
 /// What one widget saves inside the layout.
@@ -105,6 +118,7 @@ mod tests {
         y: 20.,
         width: 800.,
         height: 600.,
+        state: WindowState::Normal,
     };
 
     fn layout() -> Layout {
@@ -165,6 +179,12 @@ mod tests {
         assert_eq!(state.link, Some(LinkColour::Green));
     }
 
+    #[test]
+    fn a_frame_without_a_state_is_a_normal_window() {
+        let saved = json!({"x": 10., "y": 20., "width": 800., "height": 600.});
+        assert_eq!(serde_json::from_value::<Frame>(saved).unwrap(), FRAME);
+    }
+
     fn screen(id: &str, x: f32) -> Frame {
         Frame {
             screen: Some(id.into()),
@@ -172,6 +192,7 @@ mod tests {
             y: 0.,
             width: 1000.,
             height: 800.,
+            state: WindowState::Normal,
         }
     }
 

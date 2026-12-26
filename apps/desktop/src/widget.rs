@@ -6,7 +6,8 @@
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    self, BasePanel, BasePanelView, PanelEvent, PanelInfo, PanelState, panel_handle, register_panel,
+    self, BasePanel, BasePanelView, PanelControl, PanelEvent, PanelInfo, PanelState, panel_handle,
+    register_panel,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
@@ -152,6 +153,12 @@ impl BasePanel for Widget {
         self.state.window.is_none()
     }
 
+    /// Zoomed, a widget would cover every other one, and popping it out would
+    /// leave an empty window.
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+
     fn dump(&self, cx: &App) -> PanelState {
         let state = WidgetState {
             symbol: self.symbol(cx),
@@ -168,6 +175,10 @@ impl BasePanel for Widget {
 impl dock::Panel for Widget {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.kind.title()
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
     }
 
     fn toolbar_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<Vec<Button>> {
