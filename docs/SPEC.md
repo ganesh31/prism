@@ -401,9 +401,9 @@ The app is a workspace of widgets: every part of the screen except one thin bar 
 - **A session that is still valid is reused**, so choosing is one click. An order broker that is Expired or Not set up can't be chosen, and the screen says why and what to do. The Dhan sandbox has no login page: its stored token is its login, until P-42.
 - **Then live prices:** if Nuvama is not logged in, the next step offers its login, or **Continue without live prices**. Stored charts still open then, but paper refuses orders without a fresh price. The step goes away by itself once the login is done.
 - **Open orders:** the app asks first only if the engine refuses the change with `open_orders`; it gives their number, or says they can't be counted.
-- **Only what the engine says:** you go in when the engine reports the choice, not on the click. While it isn't connected nothing can be chosen, and the bar above says how it stands, with Start.
+- **Only what the engine says:** you go in when the engine reports the choice, not on the click. While it isn't connected nothing can be chosen, and the bar above says how it stands, with Start. If the app can't read what the engine says, because one is older than the other, the screen says so. If the engine makes the choice but can't save it, you go in and are told that it counts until the engine stops.
 - **Pop-out windows** saved in the layout open once you have chosen.
-- **Switch** in the bar comes back here. Until you choose something else nothing changes, and **Back** returns to the workspace. Pop-out windows stay open, and the step for live prices is left out: the bar has it.
+- **Switch** in the bar comes back here. Until you choose something else nothing changes, and **Back** returns to the workspace; it waits while a choice is being made, as leaving would not stop it. Pop-out windows stay open, and the step for live prices is left out: the bar has it.
 
 **The bar** stays at the top of the main window, so what it shows can't be closed or lost: engine status, live prices, where orders go with a Switch button, kill switch, one-click toggle (from P-29), settings (from P-32), and a menu to add a widget or reset the layout. On the start screen it holds only the engine status and the kill switch.
 
@@ -556,7 +556,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 - The engine never waits for a client. One that falls behind misses old ticks. If it misses any other message, or takes over 10 s to accept one, the engine closes the connection. It closes every connection if it loses a risk event itself. Either way the client connects again, subscribes and reads the books.
 - Positions are read after an order change and every 15 s, only while a client is connected. In between they are valued at new prices without asking the broker.
 
-**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `invalid_request` (also for a body that cannot be read), `order_not_found`, `order_not_open`, `open_orders`, `not_logged_in`, `unknown_broker`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`.
+**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `invalid_request` (also for a body that cannot be read), `order_not_found`, `order_not_open`, `open_orders`, `not_logged_in`, `unknown_broker`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`, `not_saved` (the broker choice is made, but only until the engine stops).
 
 **Acceptance:** unit tests cover request parsing, the API key check and the error codes for each endpoint.
 

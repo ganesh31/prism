@@ -488,3 +488,102 @@ async fn switch_skips_the_step(cx: &mut TestAppContext) {
     assert!(!app.sees(STEP, cx));
     assert!(!app.at_start(cx));
 }
+
+#[gpui_kit::test]
+async fn a_layout_that_was_never_shown_is_not_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let sizes = |app: &TestApp, cx: &mut TestAppContext| {
+        app.draw(cx);
+        cx.update_window(app.window, |_, window, _| {
+            ["Pop out Chart", "Pop out Orders"].map(|label| window.find_by_label(label).bounds())
+        })
+        .unwrap()
+    };
+    let fresh = tempfile::tempdir().unwrap();
+    let app = open_app(fresh.path(), cx).await;
+    let expected = sizes(&app, cx);
+    app.quit(cx);
+    // Its first start, closed without a choice. Also after a while.
+    let app = open_at_start(dir.path(), cx).await;
+    cx.executor().advance_clock(Duration::from_secs(1));
+    app.quit(cx);
+    let app = open_app(dir.path(), cx).await;
+    assert_eq!(sizes(&app, cx), expected);
+}
+
+#[gpui_kit::test]
+async fn there_is_no_way_back_while_a_choice_is_made(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(at_paper(), cx);
+    app.click("Switch", cx);
+    app.click(DHAN, cx);
+    app.click("Back", cx);
+    assert!(app.at_start(cx), "the engine may still make the change");
+    let refused = json!({ "code": "not_logged_in", "message": "log in first" });
+    app.answers(to_dhan(), reply(409, refused), cx);
+    assert_eq!(app.notes(cx), ["Not changed: log in first"]);
+    app.click("Back", cx);
+    assert!(!app.at_start(cx));
+}
+
+#[gpui_kit::test]
+async fn an_engine_of_another_version_is_named(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    let said =
+        "This engine and the app are of different versions: stop the engine, then start it again";
+    app.connect(at_paper(), cx);
+    assert!(!app.sees(said, cx));
+    app.engine.reports.send(Report::Unreadable).unwrap();
+    assert!(app.sees(said, cx));
+    app.click(PAPER, cx);
+    app.asks_nothing(cx);
+    assert!(app.at_start(cx));
+    app.engine.tell(Status::Reconnecting);
+    assert!(!app.sees(said, cx));
+    app.connect(at_paper(), cx);
+    app.click(PAPER, cx);
+    assert!(!app.at_start(cx));
+    // What it said before may be wrong by now.
+    app.engine.reports.send(Report::Unreadable).unwrap();
+    assert_eq!(app.label("mode", cx).unwrap(), "Orders unknown");
+}
+
+#[gpui_kit::test]
+async fn a_choice_that_is_not_saved_is_made_and_says_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let said = "Your choice could not be saved: it counts until the engine stops";
+    for status_first in [false, true] {
+        let mut app = open_at_start(dir.path(), cx).await;
+        app.connect(at_paper(), cx);
+        app.click(DHAN, cx);
+        if status_first {
+            app.say(at_dhan(), cx);
+        }
+        let full = json!({ "code": "not_saved", "message": "the disk is full" });
+        app.answers(to_dhan(), reply(500, full), cx);
+        app.say(at_dhan(), cx);
+        assert!(!app.at_start(cx));
+        assert_eq!(app.notes(cx), [said]);
+        app.quit(cx);
+    }
+}
+
+#[gpui_kit::test]
+async fn a_token_found_expired_on_the_way_keeps_you_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    app.connect(at_paper(), cx);
+    app.click(DHAN, cx);
+    app.answers(to_dhan(), ok(), cx);
+    // Orders go there already, and it refuses them.
+    app.say(
+        with_session(at_dhan(), "dhan_sandbox", Session::Expired),
+        cx,
+    );
+    assert!(app.at_start(cx));
+    assert!(app.sees("Dhan sandbox: expired", cx));
+    app.click(PAPER, cx);
+    app.answers(to_paper(), ok(), cx);
+}

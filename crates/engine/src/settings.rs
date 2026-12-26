@@ -62,7 +62,8 @@ fn refused(e: &ActiveError) -> Answer {
             None,
             format!("{e}; send confirm to switch without counting them"),
         ),
-        ActiveError::Save(_) => not_saved(e),
+        // Unlike the others: the switch is made, for this run.
+        ActiveError::Save(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "not_saved", e),
     }
 }
 
@@ -315,6 +316,28 @@ mod tests {
             ..state("key")
         };
         (Arc::new(st), sandbox, other)
+    }
+
+    #[tokio::test]
+    async fn a_choice_that_cannot_be_saved_has_its_own_code() {
+        let paper = paper();
+        let registry = Registry::new(vec![
+            Arc::new(PaperPlugin::new(paper.clone())),
+            Arc::new(Sandbox::new("sandbox")),
+        ]);
+        let oms = Oms::new(paper, RiskLimits::default());
+        let active = ActiveBroker::restore(registry, BrokerSettings::default(), &oms)
+            .with_saver(|_| Err("the disk is full".into()));
+        let st = Arc::new(AppState {
+            oms,
+            choice: active.choices(),
+            active: tokio::sync::Mutex::new(active),
+            ..state("key")
+        });
+        let (status, body) = put(&st, json!({ "broker": { "active": "sandbox" } })).await;
+        // It is made all the same, so the app must not call it refused.
+        assert_eq!((status, &body["code"]), (500, &json!("not_saved")));
+        assert_eq!(get(&st).await["broker"]["orders_to"], "sandbox");
     }
 
     async fn get(st: &Shared) -> Value {

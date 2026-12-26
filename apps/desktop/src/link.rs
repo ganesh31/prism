@@ -50,6 +50,8 @@ pub enum Report {
     State(EngineState),
     /// The kill switch went on or off. Arrives before the `State` with it.
     KillSwitch(bool),
+    /// A status this app can't read, of an engine older or newer than it.
+    Unreadable,
 }
 
 /// A request to the engine's REST API.
@@ -531,7 +533,10 @@ fn http(wait: Duration) -> reqwest::Result<reqwest::Client> {
 fn heard(text: &str) -> Option<Report> {
     let message: Value = serde_json::from_str(text).ok()?;
     match (message["type"].as_str()?, message["event"].as_str()) {
-        ("status", _) => EngineState::read(&message).map(Report::State),
+        ("status", _) => Some(match EngineState::read(&message) {
+            Some(state) => Report::State(state),
+            None => Report::Unreadable,
+        }),
         ("risk", Some("kill_switch")) => message["halted"].as_bool().map(Report::KillSwitch),
         _ => None,
     }

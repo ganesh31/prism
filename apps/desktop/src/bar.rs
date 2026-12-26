@@ -28,7 +28,7 @@ use crate::kill_switch;
 use crate::kind::WidgetKind;
 use crate::link::Status;
 use crate::prices::Prices;
-use crate::state::{self, BrokerRow, Session, Tone};
+use crate::state::{self, BrokerRow, PAPER, Session, Tone};
 use crate::workspace::Workspace;
 
 /// Below this width the engine's status is its dot,
@@ -303,10 +303,13 @@ fn told(engine: &Engine, event: &EngineEvent) -> Option<String> {
             let name = state::name(id, brokers);
             if state::source(brokers).is_some_and(|row| row.id == *id) {
                 format!("{name} has logged you out: log in again from the bar")
-            } else if engine.state().and_then(|state| state.choice()) == Some(id) {
-                format!("{name}'s token has expired: orders to it are refused")
             } else {
-                return None;
+                let state = engine.state().filter(|state| state.choice() == Some(id))?;
+                let now = match state.orders_to == PAPER && !state.replaying {
+                    true => "orders go to paper trading",
+                    false => "orders to it are refused",
+                };
+                format!("{name}'s token has expired: {now}")
             }
         }
     };

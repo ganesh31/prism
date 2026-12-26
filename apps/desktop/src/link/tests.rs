@@ -429,20 +429,25 @@ async fn a_message_it_does_not_know_is_skipped() {
     let mut link = link(engine.port, Ok("right"), None);
     while link.next().await != Status::Connected {}
     let limit = json!({ "type": "risk", "event": "limit", "message": "too much" });
-    let mut old = a_status(false);
-    old.as_object_mut().unwrap().remove("active");
     let new = json!({ "type": "new" });
-    for text in [
-        new.to_string(),
-        "{".into(),
-        limit.to_string(),
-        old.to_string(),
-    ] {
+    for text in [new.to_string(), "{".into(), limit.to_string()] {
         engine.say.send(text).unwrap();
     }
     engine.say.send(a_status(true).to_string()).unwrap();
     let state = EngineState::read(&a_status(true)).unwrap();
     assert_eq!(link.report().await, Report::State(state));
+    link.stays().await;
+}
+
+#[tokio::test]
+async fn a_status_it_cannot_read_is_told() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    let mut old = a_status(false);
+    old.as_object_mut().unwrap().remove("active");
+    engine.say.send(old.to_string()).unwrap();
+    assert_eq!(link.report().await, Report::Unreadable);
     link.stays().await;
 }
 

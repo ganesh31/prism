@@ -1023,7 +1023,9 @@ async fn the_brokers_are_asked_for_again_if_that_failed(cx: &mut TestAppContext)
     assert!(app.engine.asked().is_none(), "one question at a time");
     ask.answer.send(Err(link::AskError::NoAnswer)).unwrap();
     app.draw(cx);
-    app.say(calm(), cx);
+    // The engine may have nothing more to say for hours.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    app.draw(cx);
     let ask = app.engine.asked().unwrap();
     ask.answer.send(reply(200, brokers())).unwrap();
     app.draw(cx);
@@ -1184,6 +1186,14 @@ async fn only_a_session_you_use_is_reported(cx: &mut TestAppContext) {
     assert_eq!(app.notes(cx), [said]);
     app.say(with_session(nuvama, "dhan_sandbox", Session::Expired), cx);
     let said = "Dhan sandbox's token has expired: orders to it are refused";
+    assert_eq!(app.notes(cx), [said]);
+    // An engine that starts with it expired sends orders to paper.
+    app.say(at_dhan(), cx);
+    app.engine.tell(Status::Reconnecting);
+    let mut fallen = with_session(at_dhan(), "dhan_sandbox", Session::Expired);
+    fallen.orders_to = "paper".into();
+    app.connect(fallen, cx);
+    let said = "Dhan sandbox's token has expired: orders go to paper trading";
     assert_eq!(app.notes(cx), [said]);
 }
 

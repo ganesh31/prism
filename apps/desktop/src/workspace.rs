@@ -43,6 +43,8 @@ pub struct Workspace {
     inside: bool,
     /// and they were at some time, so the popped-out ones have windows.
     been_in: bool,
+    /// The layout is a saved one, not the default.
+    loaded: bool,
     /// The main window's place.
     frame: Frame,
     /// The windows of the widgets that are popped out, by widget; `None`
@@ -132,6 +134,7 @@ impl Workspace {
             start,
             inside: false,
             been_in: false,
+            loaded: false,
             frame: place::of(window, before, cx),
             popouts: HashMap::new(),
             followed: HashMap::new(),
@@ -146,6 +149,7 @@ impl Workspace {
                 .update(cx, |dock, cx| dock.load(layout.dock, window, cx))
                 .is_ok()
         });
+        this.loaded = loaded;
         if !loaded {
             this.reset(window, cx);
         }
@@ -364,6 +368,11 @@ impl Workspace {
 
     fn save(&mut self, cx: &App) {
         self.saving = None;
+        // A default layout has no right sizes until it is drawn, which the
+        // start screen keeps it from.
+        if !self.loaded && !self.been_in {
+            return;
+        }
         if let Some(dir) = &self.dir
             && let Err(e) = layout::save(dir, &self.layout(cx))
         {

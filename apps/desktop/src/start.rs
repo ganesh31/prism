@@ -30,6 +30,9 @@ const WAIT: Duration = Duration::from_secs(20);
 /// After a yes, its next status should have the choice within a second.
 const REPORT: Duration = Duration::from_secs(5);
 const NO_ANSWER: &str = "No answer from the engine: choose again";
+const NOT_SAVED: &str = "Your choice could not be saved: it counts until the engine stops";
+const OTHER_VERSION: &str =
+    "This engine and the app are of different versions: stop the engine, then start it again";
 
 pub enum StartEvent {
     /// To the workspace.
@@ -39,17 +42,14 @@ pub enum StartEvent {
 pub struct Start {
     /// You came back with Switch, and can leave again.
     again: bool,
-    choosing: Option<Choosing>,
+    /// The choice the engine has not reported yet.
+    choosing: Option<String>,
+    /// Follows the request for it.
+    request: Task<()>,
     /// The choice is made, and the login for live prices is offered.
     offering: bool,
     prices: Entity<Prices>,
     _engine: Subscription,
-}
-
-/// A choice the engine has not reported yet.
-struct Choosing {
-    id: String,
-    _task: Task<()>,
 }
 
 impl EventEmitter<StartEvent> for Start {}
@@ -59,6 +59,7 @@ impl Start {
         Self {
             again: false,
             choosing: None,
+            request: Task::ready(()),
             offering: false,
             prices,
             _engine: cx.observe(&engine::the(cx), |this, _, cx| this.look(cx)),
@@ -77,16 +78,18 @@ impl Start {
         if self.offering && source(cx).is_some_and(|(_, session)| session == Session::LoggedIn) {
             return self.go_in(cx);
         }
-        let Some(Choosing { id, .. }) = &self.choosing else {
+        let Some(id) = &self.choosing else {
             return;
         };
         let engine = engine::the(cx);
-        match engine.read(cx).state() {
+        let state = engine.read(cx).state();
+        match state.filter(|state| state.session(id) == Some(Session::LoggedIn)) {
             Some(state) if state.uses(id) => self.chosen(cx),
             // Still waiting for it.
-            Some(state) if state.session(id) == Some(Session::LoggedIn) => {}
-            // The engine is gone, or the broker's session is.
-            _ => self.choosing = None,
+            Some(_) => {}
+            // The engine is gone, or the broker's session is: it may take
+            // orders there already, but would refuse each.
+            None => self.choosing = None,
         }
     }
 
@@ -132,9 +135,16 @@ impl Start {
         }
         let answered = engine.ask(Method::PUT, "/api/v1/settings", Some(body), WAIT);
         let to = id.clone();
-        let task = cx.spawn_in(window, async move |this, cx| {
+        self.request = cx.spawn_in(window, async move |this, cx| {
             let answered = answered.await;
             let said = match answered {
+                // It is made, and you may be in already.
+                Ok(reply) if reply.body["code"] == "not_saved" => {
+                    this.update_in(cx, |_, window, cx| notify(window, cx, NOT_SAVED))
+                        .ok();
+                    cx.background_executor().timer(REPORT).await;
+                    NO_ANSWER.to_owned()
+                }
                 Ok(reply) if reply.status == 200 => {
                     cx.background_executor().timer(REPORT).await;
                     NO_ANSWER.to_owned()
@@ -142,7 +152,9 @@ impl Start {
                 Ok(reply) if reply.body["code"] == "open_orders" && !sure => {
                     let text = open_orders(reply.body["open_orders"].as_u64(), &from);
                     this.update_in(cx, |this, window, cx| {
-                        this.choosing = None;
+                        if this.choosing.take().is_none() {
+                            return;
+                        }
                         cx.notify();
                         let this = cx.entity();
                         let switch = move |window: &mut Window, cx: &mut App| {
@@ -162,13 +174,15 @@ impl Start {
                 Err(AskError::NotConnected) => "Not changed: the engine is not connected".into(),
             };
             this.update_in(cx, |this, window, cx| {
-                this.choosing = None;
-                cx.notify();
-                notify(window, cx, said);
+                // Nobody waits for it any more.
+                if this.choosing.take().is_some() {
+                    cx.notify();
+                    notify(window, cx, said);
+                }
             })
             .ok();
         });
-        self.choosing = Some(Choosing { id, _task: task });
+        self.choosing = Some(id);
         cx.notify();
     }
 
@@ -243,6 +257,9 @@ impl Start {
             .collect();
         let nothing = choices.is_empty();
         page.child(said_plain("start-title", "Where should orders go?"))
+            .when(engine.unreadable(), |page| {
+                page.child(said_plain("start-unreadable", OTHER_VERSION))
+            })
             .when(nothing, |page| {
                 page.child(said_plain("start-waiting", "Waiting for the engine"))
             })
@@ -267,7 +284,9 @@ impl Start {
 
     fn leave(&self, id: &'static str, label: &'static str, cx: &Context<Self>) -> Div {
         let leave = cx.listener(|this, _, _, cx| this.go_in(cx));
-        h_flex().child(Button::new(id).label(label).on_click(leave))
+        let button = Button::new(id).label(label).on_click(leave);
+        // Leaving would not stop a choice: it could still be made later.
+        h_flex().child(button.disabled(self.choosing.is_some()))
     }
 }
 

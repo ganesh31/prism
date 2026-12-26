@@ -21,6 +21,8 @@ pub struct Engine {
     said: Option<EngineState>,
     /// and whether it was said on this connection.
     current: bool,
+    /// What it said last can't be read.
+    unreadable: bool,
     brokers: Vec<BrokerRow>,
     /// The question about the brokers, open or answered on this connection.
     asking: Option<Task<()>>,
@@ -80,6 +82,7 @@ pub(crate) fn attach(
         status: Status::Starting,
         said: None,
         current: false,
+        unreadable: false,
         brokers: Vec::new(),
         asking: None,
         commands,
@@ -122,6 +125,11 @@ impl Engine {
         self.said.as_ref().filter(|_| self.current)
     }
 
+    /// It is connected, but this app can't read what it says of itself.
+    pub fn unreadable(&self) -> bool {
+        self.unreadable
+    }
+
     /// Every broker, paper included. Empty until the engine has named them.
     pub fn brokers(&self) -> &[BrokerRow] {
         &self.brokers
@@ -157,6 +165,7 @@ impl Engine {
         match report {
             Report::Status(status) => {
                 (self.current, self.asking) = (false, None);
+                self.unreadable = false;
                 self.status = status;
                 if self.status == Status::Connected {
                     self.ask_brokers(cx);
@@ -165,10 +174,12 @@ impl Engine {
             Report::State(state) => {
                 self.compare(&state, cx);
                 (self.said, self.current) = (Some(state), true);
+                self.unreadable = false;
                 if self.asking.is_none() {
                     self.ask_brokers(cx);
                 }
             }
+            Report::Unreadable => (self.current, self.unreadable) = (false, true),
             Report::KillSwitch(halted) => {
                 if let Some(said) = self.said.as_mut().filter(|_| self.current) {
                     said.halted = halted;
@@ -191,21 +202,26 @@ impl Engine {
         }
     }
 
+    /// Asks until it knows them, or the connection is lost.
     fn ask_brokers(&mut self, cx: &mut Context<Self>) {
-        let wait = Duration::from_secs(5);
-        let answered = self.ask(Method::GET, "/api/v1/brokers", None, wait);
         self.asking = Some(cx.spawn(async move |this, cx| {
-            let brokers = answered.await.ok();
-            let brokers = brokers.and_then(|reply| BrokerRow::read_all(&reply.body));
-            this.update(cx, |this, cx| {
-                match brokers {
-                    Some(brokers) => this.brokers = brokers,
-                    // The next status asks again.
-                    None => this.asking = None,
+            loop {
+                let answered = this.update(cx, |this, _| {
+                    let wait = Duration::from_secs(5);
+                    this.ask(Method::GET, "/api/v1/brokers", None, wait)
+                });
+                let Ok(answered) = answered else { return };
+                let brokers = answered.await.ok();
+                if let Some(brokers) = brokers.and_then(|r| BrokerRow::read_all(&r.body)) {
+                    this.update(cx, |this, cx| {
+                        this.brokers = brokers;
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
                 }
-                cx.notify();
-            })
-            .ok();
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
         }));
     }
 

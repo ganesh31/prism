@@ -103,7 +103,7 @@ _Avoid_: Test mode, demo account
 ## App
 
 **Bar**:
-The strip at the top of the main window that always shows the engine, brokers, mode and kill switch. It is not a widget.
+The strip at the top of the main window that always shows the engine and the kill switch and, past the start screen, live prices and where orders go. It is not a widget.
 _Avoid_: Toolbar, header, status bar
 
 **Workspace**:
