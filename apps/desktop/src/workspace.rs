@@ -30,8 +30,9 @@ mod tests;
 const SAVE_AFTER: Duration = Duration::from_millis(500);
 
 pub struct Workspace {
-    /// Where `layout.json` is kept.
-    dir: PathBuf,
+    /// Where `layout.json` is kept. `None` when the file there can't be read
+    /// and can't be kept aside either: it is not written over.
+    dir: Option<PathBuf>,
     dock: Entity<DockArea>,
     /// The main window's place.
     frame: Frame,
@@ -47,7 +48,13 @@ pub struct Workspace {
 
 /// Opens the main window with the saved layout, or the default one.
 pub fn open(dir: PathBuf, cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<Workspace>)>> {
-    let saved = layout::load(&dir);
+    let (dir, saved) = match layout::load(&dir) {
+        Ok(saved) => (Some(dir), saved),
+        Err(e) => {
+            eprintln!("cannot keep a copy of the old layout, so changes are not saved: {e}");
+            (None, None)
+        }
+    };
     let options = WindowOptions {
         window_min_size: Some(size(px(480.), px(320.))),
         ..match saved.as_ref().and_then(|layout| layout.window.as_ref()) {
@@ -62,7 +69,7 @@ pub fn open(dir: PathBuf, cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<
 
 impl Workspace {
     fn new(
-        dir: PathBuf,
+        dir: Option<PathBuf>,
         saved: Option<Layout>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -320,7 +327,9 @@ impl Workspace {
 
     fn save(&mut self, cx: &App) {
         self.saving = None;
-        if let Err(e) = layout::save(&self.dir, &self.layout(cx)) {
+        if let Some(dir) = &self.dir
+            && let Err(e) = layout::save(dir, &self.layout(cx))
+        {
             eprintln!("cannot save the layout: {e}");
         }
     }

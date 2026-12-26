@@ -305,7 +305,9 @@ async fn a_change_is_saved_without_closing(cx: &mut TestAppContext) {
     app.add(Chart, cx);
     cx.executor().advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
-    let saved = crate::layout::load(dir.path()).expect("a saved layout");
+    let saved = crate::layout::load(dir.path())
+        .unwrap()
+        .expect("a saved layout");
     assert_eq!(shape(&saved.dock.center), app.shape(cx));
 }
 
@@ -323,10 +325,55 @@ async fn an_unknown_widget_keeps_its_place(cx: &mut TestAppContext) {
     let app = open_app(dir.path(), cx).await;
     app.add(Chart, cx);
     app.quit(cx);
-    let saved = crate::layout::load(dir.path()).unwrap();
+    let saved = crate::layout::load(dir.path()).unwrap().unwrap();
     let depth = &saved.dock.center.children[0].children[0];
     assert_eq!(depth.panel_name, "depth");
     assert_eq!(depth.info, PanelInfo::panel(json!({"levels": 20})));
+}
+
+#[gpui_kit::test]
+async fn a_widget_that_is_partly_unreadable_keeps_the_rest(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let mut layout = app.workspace.read_with(cx, |w, cx| w.layout(cx));
+    app.quit(cx);
+    let chart = &mut layout.dock.center.children[1].children[0].children[0];
+    assert_eq!(chart.panel_name, "chart");
+    chart.info = PanelInfo::panel(json!({
+        "link": "red",
+        "symbol": key("INFY"),
+        "settings": { "interval": "5m" },
+    }));
+    crate::layout::save(dir.path(), &layout).unwrap();
+    let written = std::fs::read(dir.path().join("layout.json")).unwrap();
+
+    let app = open_app(dir.path(), cx).await;
+    assert_eq!(app.shape(cx), DEFAULT);
+    let chart = app.widget(Chart, cx);
+    assert_eq!(symbol(&chart, cx), Some(key("INFY")));
+    app.quit(cx);
+    let saved = crate::layout::load(dir.path()).unwrap().unwrap();
+    let chart = &saved.dock.center.children[1].children[0].children[0];
+    let PanelInfo::Panel(state) = &chart.info else {
+        panic!("not a widget: {chart:?}");
+    };
+    assert_eq!(state["settings"], json!({ "interval": "5m" }));
+    let kept = std::fs::read(dir.path().join("layout.old.json")).unwrap();
+    assert_eq!(kept, written);
+}
+
+#[gpui_kit::test]
+async fn a_layout_that_cannot_be_kept_is_not_written_over(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("layout.json");
+    std::fs::write(&file, "damaged").unwrap();
+    // A directory with something in it can't be replaced by a file.
+    std::fs::create_dir_all(dir.path().join("layout.old.json/taken")).unwrap();
+    let app = open_app(dir.path(), cx).await;
+    assert_eq!(app.shape(cx), DEFAULT);
+    app.add(Chart, cx);
+    app.quit(cx);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "damaged");
 }
 
 #[gpui_kit::test]
@@ -714,7 +761,7 @@ async fn linked_symbols_come_back_after_a_restart(cx: &mut TestAppContext) {
     // Saved by itself: a crash loses at most the last half second.
     cx.executor().advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
-    let saved = crate::layout::load(dir.path()).unwrap();
+    let saved = crate::layout::load(dir.path()).unwrap().unwrap();
     assert_eq!(saved, app.workspace.read_with(cx, |w, cx| w.layout(cx)));
     app.quit(cx);
 

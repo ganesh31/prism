@@ -3,11 +3,12 @@
 use std::path::Path;
 use std::{fs, io};
 
-use gpui_kit::component::dock::DockAreaState;
+use gpui_kit::component::dock::{DockAreaState, PanelInfo, PanelState};
 use prism_core::InstrumentKey;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
-use crate::kind::LinkColour;
+use crate::kind::{LinkColour, WidgetKind};
 
 /// Raise it when an older app could no longer read the file.
 pub const VERSION: u32 = 1;
@@ -50,7 +51,29 @@ pub struct WidgetState {
     /// Set while the widget is popped out: its own window's place.
     pub window: Option<Frame>,
     /// The kind's own settings.
-    pub settings: serde_json::Value,
+    pub settings: Value,
+}
+
+impl WidgetState {
+    /// What can be read of a saved state, and whether that is all of it. A
+    /// field that can't be read gets its default.
+    pub fn read(saved: &Value) -> (Self, bool) {
+        let Value::Object(fields) = saved else {
+            return (Self::default(), saved.is_null());
+        };
+        let (mut state, mut good, mut whole) = (Self::default(), Map::new(), true);
+        for (name, value) in fields {
+            good.insert(name.clone(), value.clone());
+            match serde_json::from_value(Value::Object(good.clone())) {
+                Ok(read) => state = read,
+                Err(_) => {
+                    good.remove(name);
+                    whole = false;
+                }
+            }
+        }
+        (state, whole)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,23 +86,39 @@ pub struct Layout {
 }
 
 /// The saved layout, or `None` for the default one. A file this version can't
-/// use is moved aside, so the next save doesn't lose it.
-pub fn load(dir: &Path) -> Option<Layout> {
-    let path = dir.join(FILE);
+/// use is moved aside, and one it can use only in part is copied, so the next
+/// save doesn't lose it. An error means that failed: don't save over the file.
+pub fn load(dir: &Path) -> io::Result<Option<Layout>> {
+    let (path, old) = (dir.join(FILE), dir.join(OLD_FILE));
     let problem = match fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<Layout>(&bytes) {
-            Ok(layout) if layout.version <= VERSION => return Some(layout),
+            Ok(layout) if layout.version <= VERSION => {
+                if !readable(&layout.dock.center) {
+                    eprintln!("{} is only partly readable", path.display());
+                    fs::copy(&path, old)?;
+                }
+                return Ok(Some(layout));
+            }
             Ok(layout) => format!("it is from a newer version ({})", layout.version),
             Err(e) => e.to_string(),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => e.to_string(),
     };
     eprintln!("cannot use {}: {problem}", path.display());
-    if let Err(e) = fs::rename(&path, dir.join(OLD_FILE)) {
-        eprintln!("cannot keep it as {OLD_FILE}: {e}");
-    }
-    None
+    fs::rename(&path, old)?;
+    Ok(None)
+}
+
+/// Whether every widget here that this version knows can be read whole. One it
+/// doesn't know keeps what it saved.
+fn readable(state: &PanelState) -> bool {
+    let known = WidgetKind::ALL.iter().any(|k| k.name() == state.panel_name);
+    let whole = match &state.info {
+        PanelInfo::Panel(saved) if known => WidgetState::read(saved).1,
+        _ => true,
+    };
+    whole && state.children.iter().all(readable)
 }
 
 /// Writes a new file and swaps it in, so a crash never leaves half a layout.
@@ -107,7 +146,6 @@ pub fn fits(frame: &Frame, screens: &[Frame]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::component::dock::PanelState;
     use serde_json::json;
 
     use super::*;
@@ -138,14 +176,14 @@ mod tests {
         // The data directory does not exist before the engine's first run.
         let dir = home.path().join("prism");
         save(&dir, &layout()).unwrap();
-        assert_eq!(load(&dir), Some(layout()));
+        assert_eq!(load(&dir).unwrap(), Some(layout()));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]
     fn a_first_run_has_no_layout() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load(dir.path()), None);
+        assert_eq!(load(dir.path()).unwrap(), None);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 
@@ -153,7 +191,7 @@ mod tests {
     fn a_damaged_layout_is_kept_aside() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(FILE), "{\"version\":1,").unwrap();
-        assert_eq!(load(dir.path()), None);
+        assert_eq!(load(dir.path()).unwrap(), None);
         let kept = fs::read_to_string(dir.path().join(OLD_FILE)).unwrap();
         assert_eq!(kept, "{\"version\":1,");
     }
@@ -167,7 +205,7 @@ mod tests {
         };
         save(dir.path(), &newer).unwrap();
         let written = fs::read(dir.path().join(FILE)).unwrap();
-        assert_eq!(load(dir.path()), None);
+        assert_eq!(load(dir.path()).unwrap(), None);
         assert_eq!(fs::read(dir.path().join(OLD_FILE)).unwrap(), written);
     }
 
