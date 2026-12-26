@@ -48,6 +48,8 @@ struct AppState {
     /// Read and changed through the settings API; async because a switch
     /// first counts the orders it would leave behind.
     active: tokio::sync::Mutex<ActiveBroker>,
+    /// The choice in `active`, without waiting for a switch.
+    choice: tokio::sync::watch::Receiver<BrokerSettings>,
     /// Saves the risk limits.
     store: prism_store::Store,
     api_key: SecretString,
@@ -320,6 +322,7 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         oms,
         symbols,
+        choice: active.choices(),
         active: tokio::sync::Mutex::new(active),
         store,
         api_key,
@@ -725,15 +728,12 @@ mod tests {
         let paper = replay::tests::paper();
         let oms = Oms::new(paper.clone(), RiskLimits::default());
         let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
-        let active = tokio::sync::Mutex::new(ActiveBroker::restore(
-            registry.clone(),
-            BrokerSettings::default(),
-            &oms,
-        ));
+        let active = ActiveBroker::restore(registry.clone(), BrokerSettings::default(), &oms);
         AppState {
             oms,
             symbols: Symbols::default(),
-            active,
+            choice: active.choices(),
+            active: tokio::sync::Mutex::new(active),
             store: prism_store::Store::open_in_memory().unwrap(),
             api_key: SecretString::from(key),
             secrets: Arc::new(MemoryStore::default()),

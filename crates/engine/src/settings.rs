@@ -309,6 +309,7 @@ mod tests {
             .with_saver(move |s| saver.save_settings(s).map_err(|e| e.to_string()));
         let st = AppState {
             oms,
+            choice: active.choices(),
             active: tokio::sync::Mutex::new(active),
             store,
             ..state("key")

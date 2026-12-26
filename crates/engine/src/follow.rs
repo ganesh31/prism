@@ -94,10 +94,13 @@ fn status(st: &AppState, (broker, books): Followed) -> Value {
         let session = crate::brokers::session(plugin.session_status());
         json!({ "broker": plugin.id(), "session": session })
     };
+    let choice = st.choice.borrow().clone();
     json!({
         "type": "status",
         "feed": feed,
         "orders_to": broker,
+        "active": choice.active,
+        "paper_mode": choice.paper_mode,
         "books": books,
         "halted": st.oms.is_halted(),
         "replay": st.replay.summary(),
@@ -669,6 +672,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_choice_that_moves_no_orders_is_still_sent() {
+        let st = Arc::new(state("key"));
+        let mut feeds = st.live.subscribe();
+        tokio::spawn(run(st.clone()));
+        sleep(Duration::from_secs(2)).await;
+        let mut statuses = || {
+            let mut all = account(&mut feeds);
+            all.retain(|m| m["type"] == "status");
+            all
+        };
+        let before = statuses().pop().unwrap();
+        assert_eq!(before["orders_to"], "paper");
+        assert_eq!(before["paper_mode"], false);
+
+        let mut active = st.active.lock().await;
+        let change = prism_oms::BrokerChange {
+            active: None,
+            paper_mode: Some(true),
+        };
+        let next = active.check(&change).unwrap();
+        active.set(next, &st.oms).unwrap();
+        // Sent although a switch still holds the lock.
+        sleep(Duration::from_secs(2)).await;
+        let sent = statuses();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["paper_mode"], true);
+        assert_eq!(sent[0]["books"], before["books"]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn status_is_sent_only_when_it_changes() {
         let broker = Fake::new("first", vec![], vec![]);
         let session = prism_broker::SessionFlag::new(SessionStatus::LoggedIn);
@@ -692,6 +725,8 @@ mod tests {
             "type": "status",
             "feed": "idle",
             "orders_to": "first",
+            "active": null,
+            "paper_mode": false,
             "books": 0,
             "halted": false,
             "replay": { "state": "off" },
