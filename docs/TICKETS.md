@@ -84,18 +84,19 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-22 | App shell: fixed layout, engine connection, start the bundled engine | Desktop app and watchlists | P-19 | To do |
-| P-23 | Toolbar: broker status, mode, kill switch, one-click toggle | Desktop app and watchlists | P-22 | To do |
+| P-22 | Workspace of widgets (ADR-0006): move, split, tab, resize, close, add, pop out and back, link colours, saved layout; placeholder widgets; app tests in CI | Desktop app and watchlists | P-01 | Done |
+| P-43 | Engine connection: use a running engine or start the bundled one, stop it on close, status in the bar with a Start button, one `/ws` connection for all widgets; `scripts/` signs the app `prism` on macOS as it does the engine | Desktop app and watchlists | P-22, P-20 | To do |
+| P-23 | The bar: broker status, mode, kill switch, one-click toggle | Desktop app and watchlists | P-43 | To do |
 | P-39 | Feed status shown: Nuvama's feed state (idle, connected, reconnecting), which the `/ws` `status` message already has, reaches `/health`, and the app shows "Feed reconnecting" while the feed is down | Nuvama data; Engine API | P-08, P-20, P-23 | To do |
-| P-24 | Watchlists: named tabs, 50-symbol cap, search to add, reorder | Desktop app and watchlists | P-22, P-06 | To do |
-| P-25 | Chart core: candles, axes, crosshair, pan and zoom, live updates, load more history | Chart | P-22, P-20 | To do |
+| P-24 | Watchlist widget: named lists, 50-symbol cap, search to add, reorder; several at once, each with its list and link colour | Desktop app and watchlists | P-43, P-06 | To do |
+| P-25 | Chart widget: candles, axes, crosshair, pan and zoom, live updates, load more history; several at once, each with its symbol and link colour | Chart | P-43, P-20 | To do |
 | P-26 | Timeframe picker with custom minutes | Chart | P-25, P-11 | To do |
 | P-27 | `prism-indicators` crate and panes: volume, SMA, EMA, VWAP, RSI, MACD | Chart | P-25 | To do |
 | P-28 | Order lines, position line, fill markers | Chart trading | P-25, P-20 | To do |
-| P-29 | Click to order: side rules, modifiers, mini ticket, one-click mode, market buttons | Chart trading | P-28 | To do |
+| P-29 | Click to order: side rules, modifiers, mini ticket (one in the whole app), one-click mode, market buttons | Chart trading | P-28 | To do |
 | P-30 | Drag to modify, × to cancel, exit position | Chart trading | P-28 | To do |
-| P-31 | Bottom panel: open orders, positions with P&L, trades | Desktop app and watchlists | P-22, P-18 | To do |
-| P-32 | Settings: default quantity, SL offset, risk limits, active broker and paper mode | Desktop app; Broker plugins | P-22, P-37 | To do |
+| P-31 | Orders, positions with P&L, and trades: three widgets, one of each | Desktop app and watchlists | P-43, P-18 | To do |
+| P-32 | Settings: default quantity, SL offset, risk limits, active broker and paper mode | Desktop app; Broker plugins | P-43, P-37 | To do |
 | P-42 | Set broker keys and tokens from the app: Nuvama's API key and secret and the Dhan sandbox client id and token go from the settings screen to the engine, which stores them in the keychain and uses them without a restart. Design first: how a secret gets from the app to the engine | Broker login and secrets | P-21, P-32 | To do |
 | P-33 | Replay controls and REPLAY banner; warns about open orders before a replay starts | Feed bus, candles and replay | P-12, P-25 | To do |
 
@@ -103,5 +104,5 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 
 | ID | Ticket | Spec | Depends on | Status |
 | --- | --- | --- | --- | --- |
-| P-35 | Installers on each tag: .dmg, .msi, AppImage, engine bundled | Testing and release | P-34, P-22 | To do |
+| P-35 | Installers on each tag: .dmg, .msi, AppImage, engine bundled | Testing and release | P-34, P-43 | To do |
 | P-36 | Pre-release checklist and README install steps | Testing and release | P-35 | To do |
