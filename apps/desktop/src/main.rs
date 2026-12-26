@@ -3,7 +3,9 @@
 
 mod kind;
 mod layout;
+mod place;
 mod placeholder;
+mod popout;
 mod widget;
 mod workspace;
 

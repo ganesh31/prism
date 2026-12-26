@@ -3,6 +3,8 @@
 //! A widget doesn't know which window draws it, and keeps its content and
 //! state wherever it is moved (docs/adr/0006).
 
+use gpui_kit::component::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::{
     self, BasePanel, BasePanelView, PanelEvent, PanelInfo, PanelState, panel_handle, register_panel,
 };
@@ -13,15 +15,22 @@ use gpui_kit::{
 use std::sync::Arc;
 
 use crate::kind::{LinkColour, WidgetKind};
-use crate::layout::WidgetState;
+use crate::layout::{Frame, WidgetState};
 use crate::placeholder;
 
 pub struct Widget {
     kind: WidgetKind,
     state: WidgetState,
     /// The kind's own part, which outlives any move.
-    content: AnyView,
+    pub(crate) content: AnyView,
     focus: FocusHandle,
+}
+
+/// What a widget asks of the workspace.
+pub enum WidgetEvent {
+    PopOut,
+    /// Something that is saved changed.
+    Changed,
 }
 
 impl Widget {
@@ -45,6 +54,19 @@ impl Widget {
 
     pub fn kind(&self) -> WidgetKind {
         self.kind
+    }
+
+    /// Its own window's place, while it is popped out.
+    pub fn window(&self) -> Option<&Frame> {
+        self.state.window.as_ref()
+    }
+
+    pub fn set_window(&mut self, window: Option<Frame>, cx: &mut Context<Self>) {
+        if self.state.window != window {
+            self.state.window = window;
+            cx.emit(WidgetEvent::Changed);
+            cx.notify();
+        }
     }
 }
 
@@ -71,6 +93,12 @@ impl BasePanel for Widget {
         self.kind.name()
     }
 
+    /// A popped-out widget is drawn by its own window. The dock keeps its
+    /// place meanwhile.
+    fn visible(&self, _: &App) -> bool {
+        self.state.window.is_none()
+    }
+
     fn dump(&self, _: &App) -> PanelState {
         let state = serde_json::to_value(&self.state).unwrap_or_default();
         PanelState {
@@ -84,9 +112,19 @@ impl dock::Panel for Widget {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.kind.title()
     }
+
+    fn toolbar_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<Vec<Button>> {
+        let pop_out = Button::new("pop-out")
+            .icon(IconName::ExternalLink)
+            .accessibility_label(format!("Pop out {}", self.kind.title()))
+            .tooltip("Pop out")
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(WidgetEvent::PopOut)));
+        Some(vec![pop_out])
+    }
 }
 
 impl EventEmitter<PanelEvent> for Widget {}
+impl EventEmitter<WidgetEvent> for Widget {}
 
 impl Focusable for Widget {
     fn focus_handle(&self, _: &App) -> FocusHandle {

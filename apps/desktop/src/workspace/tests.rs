@@ -76,12 +76,39 @@ impl TestApp {
         .unwrap()
     }
 
+    fn widget(&self, kind: WidgetKind, cx: &TestAppContext) -> Entity<Widget> {
+        self.workspace
+            .read_with(cx, |w, cx| w.find(kind, cx).expect("an open widget"))
+    }
+
+    /// Clicks the pop-out button of a widget that is in front.
+    fn pop_out(&self, kind: WidgetKind, cx: &mut TestAppContext) -> AnyWindowHandle {
+        cx.update_window(self.window, |_, window, cx| {
+            let label = format!("Pop out {}", kind.title());
+            let button = window.find_by_label(&label).bounds();
+            click(window, button.center(), cx);
+        })
+        .unwrap();
+        self.draw(cx);
+        self.popped(kind, cx).expect("a window of its own")
+    }
+
+    /// The window a widget is popped out into.
+    fn popped(&self, kind: WidgetKind, cx: &TestAppContext) -> Option<AnyWindowHandle> {
+        let id = self.widget(kind, cx).entity_id();
+        self.workspace
+            .read_with(cx, |w, _| w.popouts.get(&id).copied().flatten())
+    }
+
     /// Closes the app as its close button does.
     fn quit(self, cx: &mut TestAppContext) {
         let mut window = gpui_kit::VisualTestContext::from_window(self.window, cx);
         assert!(window.simulate_close());
-        cx.update_window(self.window, |_, window, _| window.remove_window())
-            .unwrap();
+        // The quit that follows takes every window with it.
+        for window in cx.windows() {
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+        }
         cx.run_until_parked();
     }
 }
@@ -268,4 +295,156 @@ async fn the_menu_adds_a_widget(cx: &mut TestAppContext) {
     .unwrap();
     app.draw(cx);
     assert_eq!(app.drawn(Chart, cx), 2);
+}
+
+/// Content with a state of its own.
+struct Counter(usize);
+
+impl Render for Counter {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Button::new("count")
+            .label("Count")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.0 += 1;
+                cx.notify();
+            }))
+    }
+}
+
+fn count_in(window: AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("count", cx);
+    })
+    .unwrap();
+}
+
+/// Closes a popped-out window as its close button does.
+fn close(window: AnyWindowHandle, cx: &mut TestAppContext) {
+    assert!(gpui_kit::VisualTestContext::from_window(window, cx).simulate_close());
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[gpui_kit::test]
+async fn a_popped_out_widget_keeps_its_state_and_returns_to_its_place(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let counter = cx.update(|cx| cx.new(|_| Counter(0)));
+    app.widget(Chart, cx)
+        .update(cx, |w, _| w.content = counter.clone().into());
+    let before = app.workspace.read_with(cx, |w, cx| w.layout(cx));
+    count_in(app.window, cx);
+
+    let window = app.pop_out(Chart, cx);
+    assert_eq!(app.drawn(Chart, cx), 0);
+    count_in(window, cx);
+    let state = app.workspace.read_with(cx, |w, cx| w.layout(cx));
+    assert_ne!(state, before, "the layout says it is popped out");
+
+    close(window, cx);
+    app.draw(cx);
+    assert_eq!(app.drawn(Chart, cx), 1);
+    count_in(app.window, cx);
+    assert_eq!(counter.read_with(cx, |c, _| c.0), 3);
+    assert_eq!(app.workspace.read_with(cx, |w, cx| w.layout(cx)), before);
+}
+
+#[gpui_kit::test]
+async fn popped_out_windows_come_back_after_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let window = app.pop_out(Chart, cx);
+    cx.simulate_window_resize(window, size(px(640.), px(360.)));
+    let place = cx
+        .update_window(window, |_, window, _| window.bounds())
+        .unwrap();
+    // Closing the main window closes the app, and the chart stays popped out.
+    app.quit(cx);
+
+    let app = open_app(dir.path(), cx).await;
+    assert_eq!(app.shape(cx), DEFAULT);
+    assert_eq!(app.drawn(Chart, cx), 0);
+    let window = app.popped(Chart, cx).expect("still popped out");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.bounds(), place);
+        assert_eq!(window.find_all("chart").len(), 1);
+    })
+    .unwrap();
+    close(window, cx);
+    app.draw(cx);
+    assert_eq!(app.drawn(Chart, cx), 1);
+}
+
+#[gpui_kit::test]
+async fn a_window_from_a_missing_screen_opens_on_the_main_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    app.pop_out(Chart, cx);
+    let away = Frame {
+        screen: Some("unplugged".into()),
+        x: 300.,
+        y: 100.,
+        width: 700.,
+        height: 400.,
+    };
+    app.widget(Chart, cx)
+        .update(cx, |w, cx| w.set_window(Some(away.clone()), cx));
+    app.quit(cx);
+
+    let app = open_app(dir.path(), cx).await;
+    let window = app.popped(Chart, cx).expect("still popped out");
+    let frame = cx
+        .update_window(window, |_, window, cx| place::of(window, cx))
+        .unwrap();
+    assert_eq!((frame.width, frame.height), (700., 400.));
+    // In the middle of the test's 1920 × 1080 screen.
+    assert_eq!((frame.x, frame.y), (610., 340.));
+    assert_ne!(frame.screen, away.screen);
+}
+
+#[gpui_kit::test]
+async fn reset_closes_popped_out_windows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    app.pop_out(Chart, cx);
+    app.pop_out(Orders, cx);
+    assert_eq!(cx.windows().len(), 3);
+    app.act(cx, |w, window, cx| w.reset(window, cx));
+    assert_eq!(cx.windows(), [app.window]);
+    assert_eq!(app.shape(cx), DEFAULT);
+    assert_eq!(app.drawn(Chart, cx), 1);
+}
+
+#[gpui_kit::test]
+async fn adding_an_open_orders_widget_raises_its_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let orders = app.pop_out(Orders, cx);
+    cx.update_window(app.window, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    app.add(Orders, cx);
+    assert_eq!(cx.update(|cx| cx.active_window()), Some(orders));
+    assert_eq!(cx.windows().len(), 2);
+    assert_eq!(app.shape(cx), DEFAULT);
+}
+
+#[gpui_kit::test]
+async fn everything_popped_out_leaves_a_working_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    for kind in WidgetKind::ALL {
+        app.pop_out(kind, cx);
+    }
+    assert_eq!(cx.windows().len(), 6);
+    app.add(Chart, cx);
+    assert_eq!(app.drawn(Chart, cx), 1);
+    for kind in WidgetKind::ALL {
+        close(app.popped(kind, cx).unwrap(), cx);
+    }
+    app.draw(cx);
+    assert_eq!(app.drawn(Chart, cx), 2);
+    assert_eq!(app.kinds(cx).len(), 6);
 }

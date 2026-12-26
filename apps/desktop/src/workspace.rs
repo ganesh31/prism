@@ -1,5 +1,6 @@
 //! The main window: the bar, and the dock that holds every widget.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,14 +13,15 @@ use gpui_kit::component::dock::{
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, Theme};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, IntoElement,
-    ParentElement as _, Pixels, Render, Result, Styled as _, Subscription, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, IntoElement,
+    ParentElement as _, Render, Result, Styled as _, Subscription, Task, Window, WindowOptions,
+    div, px, size,
 };
 
 use crate::kind::WidgetKind;
 use crate::layout::{self, Frame, Layout};
-use crate::widget::{self, Widget};
+use crate::widget::{self, Widget, WidgetEvent};
+use crate::{place, popout};
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +35,11 @@ pub struct Workspace {
     dock: Entity<DockArea>,
     /// The main window's place.
     frame: Frame,
+    /// The windows of the widgets that are popped out, by widget; `None`
+    /// while one is opening.
+    popouts: HashMap<EntityId, Option<AnyWindowHandle>>,
+    /// The widgets in the dock that this listens to.
+    followed: HashMap<EntityId, Subscription>,
     /// A save waiting for the workspace to stay still.
     saving: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -41,18 +48,12 @@ pub struct Workspace {
 /// Opens the main window with the saved layout, or the default one.
 pub fn open(dir: PathBuf, cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<Workspace>)>> {
     let saved = layout::load(&dir);
-    let place = saved
-        .as_ref()
-        .and_then(|layout| layout.window)
-        .and_then(|frame| layout::fit(frame, &screens(cx)));
     let options = WindowOptions {
-        window_bounds: place.map(|frame| WindowBounds::Windowed(frame.into())),
         window_min_size: Some(size(px(480.), px(320.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Prism".into()),
-            ..Default::default()
-        }),
-        ..Default::default()
+        ..match saved.as_ref().and_then(|layout| layout.window.as_ref()) {
+            Some(frame) => place::options("Prism", frame, cx),
+            None => place::titled("Prism"),
+        }
     };
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new(dir, saved, window, cx))
@@ -75,11 +76,12 @@ impl Workspace {
         let subscriptions = vec![
             cx.subscribe(&dock, |this, _, event, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
+                    this.follow(cx);
                     this.save_soon(cx);
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
-                this.frame = window.bounds().into();
+                this.frame = place::of(window, cx);
                 this.save_soon(cx);
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -102,7 +104,9 @@ impl Workspace {
         let mut this = Self {
             dir,
             dock,
-            frame: window.bounds().into(),
+            frame: place::of(window, cx),
+            popouts: HashMap::new(),
+            followed: HashMap::new(),
             saving: None,
             _subscriptions: subscriptions,
         };
@@ -170,9 +174,100 @@ impl Workspace {
     }
 
     fn show(&mut self, widget: &Entity<Widget>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Some(popout)) = self.popouts.get(&widget.entity_id()) {
+            popout
+                .update(cx, |_, window, _| window.activate_window())
+                .ok();
+            return;
+        }
         let id = PanelId::from(widget.entity_id());
         self.dock
             .update(cx, |dock, cx| dock.select_panel(id, window, cx));
+    }
+
+    /// Moves a widget into its own window. It keeps its place in the dock,
+    /// hidden, so it can return there.
+    pub fn pop_out(&mut self, widget: &Entity<Widget>, cx: &mut Context<Self>) {
+        // Each new one a little lower, so none hides another.
+        let step = 30. * (self.popouts.len() + 2) as f32;
+        let frame = Frame {
+            screen: self.frame.screen.clone(),
+            x: self.frame.x + step,
+            y: self.frame.y + step,
+            width: 720.,
+            height: 480.,
+        };
+        widget.update(cx, |widget, cx| widget.set_window(Some(frame), cx));
+        self.follow(cx);
+    }
+
+    /// Shows a popped-out widget in the dock again. Its window is closing.
+    pub fn put_back(&mut self, widget: &Entity<Widget>, cx: &mut Context<Self>) {
+        self.popouts.remove(&widget.entity_id());
+        widget.update(cx, |widget, cx| widget.set_window(None, cx));
+        self.follow(cx);
+    }
+
+    /// Brings the windows and subscriptions in line with the widgets: one
+    /// that is popped out has a window, one that is gone has neither.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let widgets: HashMap<_, _> = self
+            .widgets(cx)
+            .into_iter()
+            .map(|widget| (widget.entity_id(), widget))
+            .collect();
+        self.followed.retain(|id, _| widgets.contains_key(id));
+        for (&id, widget) in &widgets {
+            self.followed.entry(id).or_insert_with(|| {
+                cx.subscribe(widget, |this, widget, event, cx| match event {
+                    WidgetEvent::PopOut => this.pop_out(&widget, cx),
+                    WidgetEvent::Changed => this.save_soon(cx),
+                })
+            });
+            if let Some(frame) = widget.read(cx).window().cloned()
+                && !self.popouts.contains_key(&id)
+            {
+                self.popouts.insert(id, None);
+                self.open_popout(widget.clone(), frame, cx);
+            }
+        }
+        self.popouts.retain(|id, window| {
+            let open = widgets
+                .get(id)
+                .is_some_and(|widget| widget.read(cx).window().is_some());
+            if !open && let Some(window) = window {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            }
+            open
+        });
+        // The dock draws a widget again only when it is told to look.
+        cx.refresh_windows();
+    }
+
+    fn open_popout(&mut self, widget: Entity<Widget>, frame: Frame, cx: &mut Context<Self>) {
+        let opening = popout::open(cx.entity(), widget.clone(), &frame, cx);
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            this.update(cx, |this, cx| match opened {
+                Ok(window) => match this.popouts.get_mut(&widget.entity_id()) {
+                    Some(slot) => *slot = Some(window),
+                    // Put back or closed while its window was opening.
+                    None => {
+                        window
+                            .update(cx, |_, window, _| window.remove_window())
+                            .ok();
+                    }
+                },
+                Err(e) => {
+                    eprintln!("cannot open a window: {e}");
+                    this.put_back(&widget, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Puts the default layout back.
@@ -205,7 +300,7 @@ impl Workspace {
     fn layout(&self, cx: &App) -> Layout {
         Layout {
             version: layout::VERSION,
-            window: Some(self.frame),
+            window: Some(self.frame.clone()),
             dock: self.dock.read(cx).dump(cx),
         }
     }
@@ -292,28 +387,4 @@ fn first_front(dock: &DockArea) -> Option<PanelId> {
             }
         });
     front
-}
-
-fn screens(cx: &App) -> Vec<Frame> {
-    cx.displays()
-        .iter()
-        .map(|screen| screen.bounds().into())
-        .collect()
-}
-
-impl From<Bounds<Pixels>> for Frame {
-    fn from(b: Bounds<Pixels>) -> Self {
-        Self {
-            x: b.origin.x.as_f32(),
-            y: b.origin.y.as_f32(),
-            width: b.size.width.as_f32(),
-            height: b.size.height.as_f32(),
-        }
-    }
-}
-
-impl From<Frame> for Bounds<Pixels> {
-    fn from(f: Frame) -> Self {
-        Bounds::new(point(px(f.x), px(f.y)), size(px(f.width), px(f.height)))
-    }
 }

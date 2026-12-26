@@ -13,9 +13,13 @@ pub const VERSION: u32 = 1;
 const FILE: &str = "layout.json";
 const OLD_FILE: &str = "layout.old.json";
 
-/// A window's place, in screen points.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// A window's place, in points. On macOS it is counted from the corner of the
+/// window's own screen, so it means nothing without that screen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Frame {
+    /// The screen's lasting id, where the system tells it.
+    #[serde(default)]
+    pub screen: Option<String>,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -70,18 +74,19 @@ pub fn save(dir: &Path, layout: &Layout) -> io::Result<()> {
     fs::rename(new, dir.join(FILE))
 }
 
-/// The frame, if enough of it is on a screen to see it and take hold of it.
-pub fn fit(frame: Frame, screens: &[Frame]) -> Option<Frame> {
+/// Whether enough of the frame is on its screen to see it and take hold of
+/// it. Each screen is given as its id and its own bounds.
+pub fn fits(frame: &Frame, screens: &[Frame]) -> bool {
     let shared = |start: f32, length: f32, from: f32, size: f32| {
         (start + length).min(from + size) - start.max(from)
     };
     screens
         .iter()
+        .filter(|screen| frame.screen.is_none() || frame.screen == screen.screen)
         .any(|s| {
             shared(frame.x, frame.width, s.x, s.width) >= 100.
                 && shared(frame.y, frame.height, s.y, s.height) >= 40.
         })
-        .then_some(frame)
 }
 
 #[cfg(test)]
@@ -92,6 +97,7 @@ mod tests {
     use super::*;
 
     const FRAME: Frame = Frame {
+        screen: None,
         x: 10.,
         y: 20.,
         width: 800.,
@@ -156,20 +162,36 @@ mod tests {
         assert_eq!(state.link, Some(LinkColour::Green));
     }
 
-    #[test]
-    fn a_window_off_every_screen_does_not_fit() {
-        let screen = |x: f32| Frame {
+    fn screen(id: &str, x: f32) -> Frame {
+        Frame {
+            screen: Some(id.into()),
             x,
             y: 0.,
             width: 1000.,
             height: 800.,
-        };
-        let on_second = Frame { x: 1100., ..FRAME };
-        let both = [screen(0.), screen(1000.)];
-        assert_eq!(fit(on_second, &both), Some(on_second));
-        assert_eq!(fit(on_second, &both[..1]), None);
+        }
+    }
+
+    #[test]
+    fn a_window_off_every_screen_does_not_fit() {
+        // Windows and X11 count from the corner of the main screen.
+        let both = [screen("a", 0.), screen("b", 1000.)];
+        let on_b = Frame { x: 1100., ..FRAME };
+        assert!(fits(&on_b, &both));
+        assert!(!fits(&on_b, &both[..1]));
         // 20 points of it are not enough to grab.
-        let sliver = Frame { x: 980., ..FRAME };
-        assert_eq!(fit(sliver, &both[..1]), None);
+        assert!(!fits(&Frame { x: 980., ..FRAME }, &both[..1]));
+    }
+
+    #[test]
+    fn a_window_fits_only_its_own_screen() {
+        // macOS counts from the corner of each screen, so both start at 0.
+        let both = [screen("a", 0.), screen("b", 0.)];
+        let on_b = Frame {
+            screen: Some("b".into()),
+            ..FRAME
+        };
+        assert!(fits(&on_b, &both));
+        assert!(!fits(&on_b, &both[..1]));
     }
 }
