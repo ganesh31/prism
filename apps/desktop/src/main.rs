@@ -1,9 +1,11 @@
-//! Prism's desktop app: a workspace of widgets (docs/adr/0006). It does not
-//! talk to the engine yet; that is P-43.
+//! Prism's desktop app: a workspace of widgets (docs/adr/0006) and one
+//! connection to prism-engine.
 
+mod engine;
 mod keys;
 mod kind;
 mod layout;
+mod link;
 mod links;
 mod place;
 mod placeholder;
@@ -12,6 +14,7 @@ mod widget;
 mod workspace;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
 use gpui_kit::TaskExt as _;
@@ -23,10 +26,18 @@ struct Args {
     /// Where layout.json lives. Defaults to the OS data directory.
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    /// The engine's port on 127.0.0.1.
+    #[arg(long, default_value_t = 5005)]
+    port: u16,
+    /// The engine to start when none is running. Defaults to the one next to
+    /// this program.
+    #[arg(long)]
+    engine: Option<PathBuf>,
 }
 
 fn main() {
-    let dir = Args::parse().data_dir.or_else(|| {
+    let args = Args::parse();
+    let dir = args.data_dir.or_else(|| {
         // The same directory as the engine's.
         directories::ProjectDirs::from("", "", "prism").map(|dirs| dirs.data_dir().to_path_buf())
     });
@@ -34,10 +45,18 @@ fn main() {
         eprintln!("cannot find the home directory; give --data-dir");
         std::process::exit(1);
     };
+    let config = link::Config {
+        port: args.port,
+        key: Arc::new(link::key),
+        launch: Arc::new(link::launch(args.engine, dir.clone(), args.port)),
+        log: dir.join("engine.log"),
+        times: link::Times::default(),
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            engine::connect(config, cx).expect("a thread for the engine connection");
             widget::register(cx);
             keys::register(cx);
             workspace::open(dir, cx).detach_and_log_err(cx);

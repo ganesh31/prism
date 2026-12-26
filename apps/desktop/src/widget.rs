@@ -20,6 +20,7 @@ use gpui_kit::{
 use prism_core::InstrumentKey;
 use std::sync::Arc;
 
+use crate::engine::{self, Need};
 use crate::kind::{LinkColour, WidgetKind};
 use crate::layout::{Frame, WidgetState};
 use crate::links::{self, Links};
@@ -31,6 +32,8 @@ pub struct Widget {
     /// The kind's own part, which outlives any move.
     pub(crate) content: AnyView,
     focus: FocusHandle,
+    /// The symbol asked of the engine.
+    need: Option<(InstrumentKey, Need)>,
     _links: Subscription,
 }
 
@@ -44,15 +47,20 @@ pub enum WidgetEvent {
 impl Widget {
     pub fn new(kind: WidgetKind, state: WidgetState, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
-            let this = Self {
+            let mut this = Self {
                 kind,
                 content: placeholder::content(kind, cx.weak_entity(), cx),
                 focus: cx.focus_handle(),
-                _links: cx.observe_global::<Links>(|_, cx| cx.notify()),
+                need: None,
+                _links: cx.observe_global::<Links>(|this: &mut Self, cx| {
+                    this.ask_engine(cx);
+                    cx.notify();
+                }),
                 state,
             };
             // The first of a colour brings its symbol, also after a restart.
             this.offer_symbol(cx);
+            this.ask_engine(cx);
             this
         })
     }
@@ -62,6 +70,15 @@ impl Widget {
             && cx.global::<Links>().symbol(colour).is_none()
         {
             links::choose(colour, symbol.clone(), cx);
+        }
+    }
+
+    /// Keeps the engine sending what this widget shows. A watchlist needs its
+    /// whole list, which comes with P-24.
+    fn ask_engine(&mut self, cx: &App) {
+        let symbol = self.symbol(cx).filter(|_| self.kind == WidgetKind::Chart);
+        if self.need.as_ref().map(|(symbol, _)| symbol) != symbol.as_ref() {
+            self.need = symbol.map(|symbol| (symbol.clone(), engine::need(symbol, cx)));
         }
     }
 
@@ -87,6 +104,7 @@ impl Widget {
         self.state.symbol = self.symbol(cx);
         self.state.link = link;
         self.offer_symbol(cx);
+        self.ask_engine(cx);
         cx.emit(WidgetEvent::Changed);
         cx.notify();
     }
@@ -105,6 +123,7 @@ impl Widget {
             Some(colour) => links::choose(colour, symbol, cx),
             None => self.state.symbol = Some(symbol),
         }
+        self.ask_engine(cx);
         cx.emit(WidgetEvent::Changed);
         cx.notify();
     }

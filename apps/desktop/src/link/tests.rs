@@ -1,0 +1,460 @@
+//! The link against stand-in engines on free ports, in this process and in
+//! one of its own. Nothing here touches the keychain or port 5005.
+
+use std::io::Read as _;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::extract::ws::{Message as Sent, WebSocketUpgrade};
+use axum::http::HeaderMap;
+use axum::response::IntoResponse as _;
+use axum::routing::get;
+use axum::{Json, Router};
+use prism_core::Exchange;
+
+use super::*;
+
+const LONG: Duration = Duration::from_secs(20);
+
+/// An engine as far as the app can tell.
+pub(crate) struct StandIn {
+    pub(crate) port: u16,
+    /// Every `/ws` request's key.
+    keys: Arc<Mutex<Vec<String>>>,
+    /// Every message the app sent.
+    heard: mpsc::UnboundedReceiver<Value>,
+    /// Changing it closes the open connections.
+    drop_them: watch::Sender<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+pub(crate) async fn stand_in(port: u16, name: &'static str) -> StandIn {
+    let keys = Arc::new(Mutex::new(vec![]));
+    let (hear, heard) = mpsc::unbounded_channel();
+    let (drop_them, dropped) = watch::channel(());
+    let seen = keys.clone();
+    let ws = move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
+        let key = headers.get("x-api-key").map(|k| k.to_str().unwrap());
+        let key = key.unwrap_or_default().to_owned();
+        seen.lock().unwrap().push(key.clone());
+        if key != "right" {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        ws.on_upgrade(move |mut socket| async move {
+            let mut dropped = dropped.clone();
+            dropped.mark_unchanged();
+            loop {
+                tokio::select! {
+                    _ = dropped.changed() => return,
+                    message = socket.recv() => match message {
+                        Some(Ok(Sent::Text(text))) => {
+                            hear.send(serde_json::from_str(&text).unwrap()).ok();
+                        }
+                        Some(Ok(_)) => {}
+                        _ => return,
+                    }
+                }
+            }
+        })
+    };
+    let app = Router::new()
+        .route(
+            "/health",
+            get(move || async move { Json(json!({ "name": name })) }),
+        )
+        .route("/ws", get(ws));
+    // A port that was in use a moment ago may need another try.
+    let mut listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
+    for _ in 0..50 {
+        if listener.is_ok() {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+        listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
+    }
+    let listener = listener.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    StandIn {
+        port,
+        keys,
+        heard,
+        drop_them,
+        server,
+    }
+}
+
+impl StandIn {
+    pub(crate) async fn hears(&mut self) -> Value {
+        timeout(LONG, self.heard.recv()).await.unwrap().unwrap()
+    }
+
+    async fn end(self) {
+        self.server.abort();
+        self.server.await.ok();
+        self.drop_them.send(()).ok();
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// A running link and what it did.
+struct Linked {
+    dir: tempfile::TempDir,
+    commands: mpsc::UnboundedSender<Command>,
+    wanted: watch::Sender<Wanted>,
+    status: mpsc::UnboundedReceiver<Status>,
+    keys_read: Arc<AtomicUsize>,
+    launched: Arc<AtomicUsize>,
+}
+
+fn link(port: u16, key: Answer<&'static str>, engine: Option<&'static str>) -> Linked {
+    let dir = tempfile::tempdir().unwrap();
+    let (keys_read, launched) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (commands, commands_rx) = mpsc::unbounded_channel();
+    let (wanted, wanted_rx) = watch::channel(Wanted::new());
+    let (status_tx, status) = mpsc::unbounded_channel();
+    let (reads, launches) = (keys_read.clone(), launched.clone());
+    let done = dir.path().join("done");
+    let config = Config {
+        port,
+        key: Arc::new(move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            key.clone().map(SecretString::from)
+        }),
+        launch: Arc::new(move || {
+            launches.fetch_add(1, Ordering::SeqCst);
+            let mode = engine.ok_or("there is none")?;
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "link::tests::stand_in_process"])
+                .args(["--ignored", "--nocapture"])
+                .env("PRISM_TEST_MODE", mode)
+                .env("PRISM_TEST_PORT", port.to_string())
+                .env("PRISM_TEST_DONE", &done);
+            Ok(command)
+        }),
+        log: dir.path().join("engine.log"),
+        times: Times {
+            retry: Duration::from_millis(30),
+            answer: Duration::from_millis(500),
+            gone: Duration::from_millis(300),
+            silent: Duration::from_millis(1500),
+            ..Times::default()
+        },
+    };
+    tokio::spawn(run(config, commands_rx, wanted_rx, status_tx));
+    Linked {
+        dir,
+        commands,
+        wanted,
+        status,
+        keys_read,
+        launched,
+    }
+}
+
+impl Linked {
+    async fn next(&mut self) -> Status {
+        timeout(LONG, self.status.recv())
+            .await
+            .expect("a change of status")
+            .expect("a running link")
+    }
+
+    async fn reason(&mut self) -> String {
+        match self.next().await {
+            Status::NotRunning(reason) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// No change for a good while.
+    async fn stays(&mut self) {
+        let next = timeout(Duration::from_millis(400), self.status.recv()).await;
+        assert!(next.is_err(), "{next:?}");
+    }
+
+    fn did(&self) -> (usize, usize) {
+        let count = |n: &AtomicUsize| n.load(Ordering::SeqCst);
+        (count(&self.keys_read), count(&self.launched))
+    }
+
+    fn want(&self, symbols: &[&str]) {
+        let wanted = symbols.iter().map(|s| (key_of(s), 1)).collect();
+        self.wanted.send_replace(wanted);
+    }
+
+    async fn stop(&self) {
+        let (done, stopped) = std::sync::mpsc::channel();
+        self.commands.send(Command::Stop(done)).ok().unwrap();
+        tokio::task::spawn_blocking(move || stopped.recv_timeout(LONG).unwrap())
+            .await
+            .unwrap();
+    }
+
+    fn file(&self, name: &str) -> Option<String> {
+        fs::read_to_string(self.dir.path().join(name)).ok()
+    }
+}
+
+fn key_of(symbol: &str) -> InstrumentKey {
+    InstrumentKey::new(Exchange::Nse, symbol)
+}
+
+/// What the app asks for: the action and the symbols, sorted.
+pub(crate) fn asked(message: &Value) -> (String, Vec<String>) {
+    let symbols = message["symbols"].as_array().unwrap();
+    let mut symbols: Vec<_> = symbols
+        .iter()
+        .map(|s| {
+            serde_json::from_value::<InstrumentKey>(s.clone())
+                .unwrap()
+                .symbol
+        })
+        .collect();
+    symbols.sort();
+    (message["action"].as_str().unwrap().into(), symbols)
+}
+
+#[tokio::test]
+async fn a_running_engine_is_used() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.next().await, Status::Connected);
+    assert_eq!(*engine.keys.lock().unwrap(), ["right"]);
+    assert_eq!(link.did(), (1, 0));
+    link.stays().await;
+}
+
+#[tokio::test]
+async fn another_program_on_the_port_gets_no_key() {
+    let other = stand_in(0, "something-else").await;
+    let mut link = link(other.port, Ok("right"), Some("serve"));
+    assert_eq!(link.next().await, Status::Starting);
+    assert!(link.reason().await.contains(&other.port.to_string()));
+    link.stays().await;
+    assert_eq!(link.did(), (0, 0));
+    assert!(other.keys.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_program_that_never_answers_is_not_an_engine() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut link = link(
+        listener.local_addr().unwrap().port(),
+        Ok("right"),
+        Some("serve"),
+    );
+    assert_eq!(link.next().await, Status::Starting);
+    assert!(link.reason().await.contains("does not answer"));
+    assert_eq!(link.did(), (0, 0));
+}
+
+#[tokio::test]
+async fn symbols_are_asked_for_together_and_again_after_a_drop() {
+    let mut engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    link.want(&["TCS", "INFY"]);
+    let both = ("subscribe".into(), vec!["INFY".into(), "TCS".into()]);
+    assert_eq!(asked(&engine.hears().await), both);
+    link.want(&["INFY", "SBIN"]);
+    let first = asked(&engine.hears().await);
+    let second = asked(&engine.hears().await);
+    assert_eq!(first, ("unsubscribe".into(), vec!["TCS".into()]));
+    assert_eq!(second, ("subscribe".into(), vec!["SBIN".into()]));
+    // Needed twice is still one subscription.
+    link.wanted
+        .send_modify(|w| *w.get_mut(&key_of("SBIN")).unwrap() += 1);
+
+    engine.drop_them.send(()).unwrap();
+    for status in [
+        Status::Starting,
+        Status::Connected,
+        Status::Reconnecting,
+        Status::Connected,
+    ] {
+        assert_eq!(link.next().await, status);
+    }
+    let both = ("subscribe".into(), vec!["INFY".into(), "SBIN".into()]);
+    assert_eq!(asked(&engine.hears().await), both);
+    assert_eq!(link.did(), (1, 0), "the key is read once");
+}
+
+#[tokio::test]
+async fn an_engine_that_went_away_is_not_running_until_it_is_back() {
+    let engine = stand_in(0, "prism-engine").await;
+    let port = engine.port;
+    let mut link = link(port, Ok("right"), Some("serve"));
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.next().await, Status::Connected);
+    engine.end().await;
+    assert_eq!(link.next().await, Status::Reconnecting);
+    assert!(link.reason().await.contains("stopped"));
+    link.stays().await;
+    assert_eq!(link.did(), (1, 0), "not restarted by itself");
+
+    let _engine = stand_in(port, "prism-engine").await;
+    assert_eq!(link.next().await, Status::Connected);
+    assert_eq!(link.did(), (1, 0));
+}
+
+#[tokio::test]
+async fn a_refused_key_is_not_tried_for_ever() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("wrong"), None);
+    assert_eq!(link.next().await, Status::Starting);
+    assert!(link.reason().await.contains("key"));
+    link.stays().await;
+    assert_eq!(engine.keys.lock().unwrap().len(), 1);
+    link.commands.send(Command::Start).ok().unwrap();
+    assert_eq!(link.next().await, Status::Starting);
+    link.reason().await;
+    // It may have changed meanwhile.
+    assert_eq!(link.did(), (2, 0));
+}
+
+#[tokio::test]
+async fn a_refused_keychain_is_asked_once() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Err("you said no".into()), None);
+    assert_eq!(link.next().await, Status::Starting);
+    assert!(link.reason().await.contains("you said no"));
+    link.stays().await;
+    assert_eq!(link.did(), (1, 0));
+    assert!(engine.keys.lock().unwrap().is_empty());
+}
+
+/// Not a test of its own: the engine that the tests below start.
+#[test]
+#[ignore = "started by other tests"]
+fn stand_in_process() {
+    let Ok(mode) = std::env::var("PRISM_TEST_MODE") else {
+        return;
+    };
+    let port = std::env::var("PRISM_TEST_PORT").unwrap().parse().unwrap();
+    if mode == "fail" {
+        eprintln!("Error: the disk is full\n\nCaused by: tests");
+        std::process::exit(1);
+    }
+    std::thread::spawn(|| {
+        std::io::stdin().read_to_end(&mut vec![]).unwrap();
+        // Saving takes a moment.
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(std::env::var("PRISM_TEST_DONE").unwrap(), "saved").ok();
+        std::process::exit(0);
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        if mode == "slow" {
+            let busy = tokio::net::TcpListener::bind(("127.0.0.1", port));
+            let busy = busy.await.unwrap();
+            // Longer than a program that is not ours would get.
+            sleep(Duration::from_millis(2500)).await;
+            drop(busy);
+        }
+        let engine = stand_in(port, "prism-engine").await;
+        engine.server.await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn no_engine_starts_one_and_stop_waits_for_it() {
+    let mut link = link(free_port(), Ok("right"), Some("serve"));
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.next().await, Status::Connected);
+    assert_eq!(link.did(), (1, 1));
+    assert_eq!(link.file("done"), None);
+    link.stop().await;
+    assert_eq!(link.file("done").as_deref(), Some("saved"));
+}
+
+#[tokio::test]
+async fn an_engine_stops_when_the_link_is_gone() {
+    let mut link = link(free_port(), Ok("right"), Some("serve"));
+    while link.next().await != Status::Connected {}
+    let Linked { dir, commands, .. } = link;
+    // What the system does when the app crashes.
+    drop(commands);
+    let done = dir.path().join("done");
+    timeout(LONG, async {
+        while !done.exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stop_leaves_an_engine_started_by_hand_alone() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    link.stop().await;
+    assert!(!engine.server.is_finished());
+}
+
+#[tokio::test]
+async fn a_slow_start_is_still_one_start() {
+    let mut link = link(free_port(), Ok("right"), Some("slow"));
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.next().await, Status::Connected);
+    assert_eq!(link.did(), (1, 1));
+    link.stop().await;
+}
+
+#[tokio::test]
+async fn an_engine_that_fails_says_why() {
+    let mut link = link(free_port(), Ok("right"), Some("fail"));
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.reason().await, "the disk is full");
+    link.stays().await;
+    assert_eq!(link.did(), (0, 1));
+    let log = link.file("engine.log").unwrap();
+    assert!(log.contains("the disk is full"));
+
+    fs::write(link.dir.path().join("engine.log"), "the first").unwrap();
+    link.commands.send(Command::Start).ok().unwrap();
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.reason().await, "the disk is full");
+    assert_eq!(link.did(), (0, 2));
+    assert_eq!(link.file("engine.old.log").as_deref(), Some("the first"));
+}
+
+#[tokio::test]
+async fn an_engine_that_cannot_be_started_says_why() {
+    let mut link = link(free_port(), Ok("right"), None);
+    assert_eq!(link.next().await, Status::Starting);
+    assert_eq!(link.reason().await, "there is none");
+    link.stays().await;
+    assert_eq!(link.did(), (0, 1));
+}
+
+#[test]
+fn the_engine_gets_the_apps_directory_and_port() {
+    let program = std::env::current_exe().unwrap();
+    let command = launch(Some(program.clone()), "/data".into(), 5105)().unwrap();
+    assert_eq!(command.get_program(), program);
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(
+        args,
+        ["--with-app", "--port", "5105", "--data-dir", "/data"]
+    );
+}
+
+#[test]
+fn a_missing_program_is_named() {
+    let error = launch(Some("/nowhere/engine".into()), "/data".into(), 1)().unwrap_err();
+    assert!(error.contains("/nowhere/engine"), "{error}");
+    // Without one, it is looked for next to the app.
+    let error = launch(None, "/data".into(), 1)().unwrap_err();
+    assert!(error.contains("prism-engine"), "{error}");
+}
