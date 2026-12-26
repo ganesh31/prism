@@ -96,9 +96,20 @@ impl StandIn {
     }
 }
 
+/// A port for an engine that starts later. The system could give one it picks
+/// itself to another test meanwhile, so these are from below its range, and
+/// each only once.
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    // Two runs of the tests at once begin at different places.
+    let first = std::process::id() as usize * 97;
+    loop {
+        let next = first + NEXT.fetch_add(1, Ordering::SeqCst);
+        let port = 20_000 + (next % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// A running link and what it did.
@@ -113,14 +124,25 @@ struct Linked {
 
 fn link(port: u16, key: Answer<&'static str>, engine: Option<&'static str>) -> Linked {
     let read = move || key.clone().map(SecretString::from);
-    link_with(port, read, engine, Times::default().quiet)
+    link_with(port, read, engine, quick())
+}
+
+fn quick() -> Times {
+    Times {
+        retry: Duration::from_millis(30),
+        answer: Duration::from_millis(500),
+        gone: Duration::from_millis(300),
+        silent: Duration::from_millis(1500),
+        quiet: LONG,
+        stop: Duration::from_secs(3),
+    }
 }
 
 fn link_with(
     port: u16,
     key: impl Fn() -> Answer<SecretString> + Send + Sync + 'static,
     engine: Option<&'static str>,
-    quiet: Duration,
+    times: Times,
 ) -> Linked {
     let dir = tempfile::tempdir().unwrap();
     let (keys_read, launched) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -148,14 +170,7 @@ fn link_with(
             Ok(command)
         }),
         log: dir.path().join("engine.log"),
-        times: Times {
-            retry: Duration::from_millis(30),
-            answer: Duration::from_millis(500),
-            gone: Duration::from_millis(300),
-            silent: Duration::from_millis(1500),
-            quiet,
-            stop: Duration::from_secs(3),
-        },
+        times,
     };
     tokio::spawn(run(config, commands_rx, wanted_rx, status_tx));
     Linked {
@@ -456,7 +471,11 @@ async fn an_engine_that_fails_says_why() {
 async fn an_engine_that_hangs_can_be_replaced() {
     let read = || Ok("right".to_owned().into());
     let port = free_port();
-    let mut link = link_with(port, read, Some("hang"), Duration::from_millis(500));
+    let times = Times {
+        quiet: Duration::from_millis(500),
+        ..quick()
+    };
+    let mut link = link_with(port, read, Some("hang"), times);
     link.want(&["INFY"]);
     assert_eq!(link.next().await, Status::Starting);
     assert_eq!(link.next().await, Status::Connected);
@@ -475,6 +494,49 @@ async fn an_engine_that_hangs_can_be_replaced() {
     assert_eq!(link.next().await, Status::Reconnecting);
     link.stop().await;
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+#[tokio::test]
+async fn an_engine_that_hangs_is_reported_after_one_limit_not_two() {
+    let read = || Ok("right".to_owned().into());
+    let limit = Duration::from_secs(4);
+    let times = Times {
+        quiet: limit,
+        silent: limit,
+        ..quick()
+    };
+    let mut link = link_with(free_port(), read, Some("hang"), times);
+    while link.next().await != Status::Connected {}
+    // It hangs from this message on.
+    link.want(&["INFY"]);
+    let asked = Instant::now();
+    assert_eq!(link.next().await, Status::Reconnecting);
+    assert!(link.reason().await.contains("does not answer"));
+    let waited = asked.elapsed();
+    assert!(waited < limit * 2, "{waited:?}");
+    link.stop().await;
+}
+
+#[tokio::test]
+async fn a_connection_with_nothing_to_say_is_kept() {
+    // This engine sends nothing by itself, not even a ping.
+    let engine = stand_in(0, "prism-engine").await;
+    let read = || Ok("right".to_owned().into());
+    let times = Times {
+        quiet: Duration::from_millis(300),
+        silent: Duration::from_millis(900),
+        ..quick()
+    };
+    let mut link = link_with(engine.port, read, None, times);
+    while link.next().await != Status::Connected {}
+    let next = timeout(Duration::from_secs(2), link.status.recv()).await;
+    assert!(next.is_err(), "{next:?}");
+}
+
+#[test]
+fn no_two_tests_get_the_same_port() {
+    let ports: HashSet<_> = (0..300).map(|_| free_port()).collect();
+    assert_eq!(ports.len(), 300);
 }
 
 #[tokio::test]
@@ -516,7 +578,7 @@ async fn an_open_keychain_question_shows_as_starting() {
         Ok("right".to_owned().into())
     };
     let port = free_port();
-    let mut link = link_with(port, read, None, LONG);
+    let mut link = link_with(port, read, None, quick());
     assert_eq!(link.next().await, Status::Starting);
     assert_eq!(link.reason().await, "there is none");
     // One started by hand. Offering Start now would ask a second time.
@@ -547,6 +609,14 @@ fn the_engine_gets_the_apps_directory_and_port() {
         args,
         ["--with-app", "--port", "5105", "--data-dir", "/data"]
     );
+}
+
+#[test]
+fn a_program_given_without_its_folder_is_the_one_here() {
+    // The system would look for a bare name in PATH.
+    let command = launch(Some("Cargo.toml".into()), "/data".into(), 1)().unwrap();
+    let here = std::env::current_dir().unwrap().join("Cargo.toml");
+    assert_eq!(command.get_program(), here);
 }
 
 #[test]

@@ -19,7 +19,7 @@ use prism_secrets::{ExposeSecret as _, KeychainStore, SecretString};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -68,9 +68,9 @@ pub struct Times {
     pub answer: Duration,
     /// Until an engine started by hand that went away counts as not running.
     pub gone: Duration,
-    /// Until a program that never answers does.
+    /// Without any answer, until a program counts as not answering.
     pub silent: Duration,
-    /// Without any message; the engine pings every 30 s.
+    /// Without any message, until the link asks if the engine is there.
     pub quiet: Duration,
     /// For the engine to save its work.
     pub stop: Duration,
@@ -83,7 +83,7 @@ impl Default for Times {
             answer: Duration::from_secs(1),
             gone: Duration::from_secs(10),
             silent: Duration::from_secs(30),
-            quiet: Duration::from_secs(90),
+            quiet: Duration::from_secs(10),
             stop: Duration::from_secs(5),
         }
     }
@@ -115,6 +115,9 @@ pub fn launch(
         if !program.is_file() {
             return Err(format!("there is no {}", program.display()));
         }
+        // The system would look for a name without a folder in PATH.
+        let program = std::path::absolute(&program)
+            .map_err(|e| format!("cannot find {}: {e}", program.display()))?;
         let mut command = std::process::Command::new(program);
         command
             .args(["--with-app", "--port", &port.to_string()])
@@ -195,6 +198,8 @@ enum Ended {
     /// Another try would end the same way.
     Refused(String),
     Dropped,
+    /// Still open, but the engine has said nothing since.
+    Silent(Instant),
 }
 
 impl Link {
@@ -230,10 +235,13 @@ impl Link {
             match found {
                 Found::Engine => match self.connect(wanted).await {
                     Ended::NotReached => {}
-                    Ended::Dropped => {
+                    ended @ (Ended::Dropped | Ended::Silent(_)) => {
                         self.tell(Status::Reconnecting);
                         (may_start, given_up) = (false, false);
-                        since = Instant::now();
+                        since = match ended {
+                            Ended::Silent(heard) => heard,
+                            _ => Instant::now(),
+                        };
                     }
                     Ended::Refused(reason) => {
                         // The key may have changed by the next Start. Asking
@@ -348,8 +356,7 @@ impl Link {
         match timeout(self.config.times.answer, opening).await {
             Ok(Ok((socket, _))) => {
                 self.tell(Status::Connected);
-                self.stay(socket, wanted).await;
-                Ended::Dropped
+                self.stay(socket, wanted).await
             }
             Ok(Err(tungstenite::Error::Http(answer))) => Ended::Refused(match answer.status() {
                 StatusCode::UNAUTHORIZED => "the engine refused the app's key".into(),
@@ -377,7 +384,9 @@ impl Link {
         &self,
         mut socket: WebSocketStream<TcpStream>,
         wanted: &mut watch::Receiver<Wanted>,
-    ) {
+    ) -> Ended {
+        let mut heard = Instant::now();
+        let mut ask_at = heard + self.config.times.quiet;
         let mut have = HashSet::new();
         loop {
             let need: HashSet<_> = wanted.borrow_and_update().keys().cloned().collect();
@@ -390,7 +399,7 @@ impl Link {
                 }
                 let ask = json!({ "action": action, "symbols": symbols }).to_string();
                 if socket.send(Message::Text(ask.into())).await.is_err() {
-                    return;
+                    return Ended::Dropped;
                 }
             }
             have = need;
@@ -399,11 +408,21 @@ impl Link {
                     Ok(()) = wanted.changed() => break,
                     // Read to answer the engine's pings; no widget uses the
                     // messages yet.
-                    message = timeout(self.config.times.quiet, socket.next()) => match message {
-                        Ok(Some(Ok(_))) => {}
-                        _ => return,
+                    message = timeout_at(ask_at, socket.next()) => match message {
+                        Ok(Some(Ok(_))) => heard = Instant::now(),
+                        Ok(_) => return Ended::Dropped,
+                        Err(_) if heard.elapsed() >= self.config.times.silent => {
+                            return Ended::Silent(heard);
+                        }
+                        // Any working engine answers a ping.
+                        Err(_) => {
+                            if socket.send(Message::Ping(Default::default())).await.is_err() {
+                                return Ended::Dropped;
+                            }
+                        }
                     },
                 }
+                ask_at = Instant::now() + self.config.times.quiet;
             }
         }
     }
