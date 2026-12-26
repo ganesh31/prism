@@ -3,19 +3,25 @@
 //! A widget doesn't know which window draws it, and keeps its content and
 //! state wherever it is moved (docs/adr/0006).
 
-use gpui_kit::component::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     self, BasePanel, BasePanelView, PanelEvent, PanelInfo, PanelState, panel_handle, register_panel,
 };
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window, div,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, rgb,
 };
+use prism_core::InstrumentKey;
 use std::sync::Arc;
 
 use crate::kind::{LinkColour, WidgetKind};
 use crate::layout::{Frame, WidgetState};
+use crate::links::{self, Links};
 use crate::placeholder;
 
 pub struct Widget {
@@ -24,6 +30,7 @@ pub struct Widget {
     /// The kind's own part, which outlives any move.
     pub(crate) content: AnyView,
     focus: FocusHandle,
+    _links: Subscription,
 }
 
 /// What a widget asks of the workspace.
@@ -35,12 +42,26 @@ pub enum WidgetEvent {
 
 impl Widget {
     pub fn new(kind: WidgetKind, state: WidgetState, cx: &mut App) -> Entity<Self> {
-        cx.new(|cx| Self {
-            kind,
-            state,
-            content: placeholder::content(kind, cx),
-            focus: cx.focus_handle(),
+        cx.new(|cx| {
+            let this = Self {
+                kind,
+                content: placeholder::content(kind, cx.weak_entity(), cx),
+                focus: cx.focus_handle(),
+                _links: cx.observe_global::<Links>(|_, cx| cx.notify()),
+                state,
+            };
+            // The first of a colour brings its symbol, also after a restart.
+            this.offer_symbol(cx);
+            this
         })
+    }
+
+    fn offer_symbol(&self, cx: &mut Context<Self>) {
+        if let (Some(colour), Some(symbol)) = (self.state.link, &self.state.symbol)
+            && cx.global::<Links>().symbol(colour).is_none()
+        {
+            links::choose(colour, symbol.clone(), cx);
+        }
     }
 
     /// A widget added by hand: linked ones start blue.
@@ -54,6 +75,37 @@ impl Widget {
 
     pub fn kind(&self) -> WidgetKind {
         self.kind
+    }
+
+    pub fn link(&self) -> Option<LinkColour> {
+        self.state.link
+    }
+
+    /// Joining a colour takes its symbol; leaving one keeps it.
+    pub fn set_link(&mut self, link: Option<LinkColour>, cx: &mut Context<Self>) {
+        self.state.symbol = self.symbol(cx);
+        self.state.link = link;
+        self.offer_symbol(cx);
+        cx.emit(WidgetEvent::Changed);
+        cx.notify();
+    }
+
+    /// The symbol it shows: its colour's, or its own without one.
+    pub fn symbol(&self, cx: &App) -> Option<InstrumentKey> {
+        match self.state.link {
+            Some(colour) => cx.global::<Links>().symbol(colour).cloned(),
+            None => self.state.symbol.clone(),
+        }
+    }
+
+    /// Shows this symbol, in every widget of its colour.
+    pub fn choose(&mut self, symbol: InstrumentKey, cx: &mut Context<Self>) {
+        match self.state.link {
+            Some(colour) => links::choose(colour, symbol, cx),
+            None => self.state.symbol = Some(symbol),
+        }
+        cx.emit(WidgetEvent::Changed);
+        cx.notify();
     }
 
     /// Its own window's place, while it is popped out.
@@ -72,6 +124,7 @@ impl Widget {
 
 /// Teaches the dock to build each kind again from a saved layout.
 pub fn register(cx: &mut App) {
+    cx.set_global(Links::default());
     for kind in WidgetKind::ALL {
         register_panel(cx, kind.name(), move |saved, _, cx| {
             let state = match saved.info() {
@@ -99,8 +152,12 @@ impl BasePanel for Widget {
         self.state.window.is_none()
     }
 
-    fn dump(&self, _: &App) -> PanelState {
-        let state = serde_json::to_value(&self.state).unwrap_or_default();
+    fn dump(&self, cx: &App) -> PanelState {
+        let state = WidgetState {
+            symbol: self.symbol(cx),
+            ..self.state.clone()
+        };
+        let state = serde_json::to_value(state).unwrap_or_default();
         PanelState {
             info: PanelInfo::panel(state),
             ..PanelState::new(self.kind.name())
@@ -133,12 +190,65 @@ impl Focusable for Widget {
 }
 
 impl Render for Widget {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let body = div().id(self.kind.name());
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = v_flex().id(self.kind.name());
         #[cfg(test)]
         let body = gpui_kit::TestSupportExt::test_support(body);
         body.track_focus(&self.focus)
             .size_full()
-            .child(self.content.clone())
+            .when(self.kind.linked(), |body| body.child(self.header(cx)))
+            .child(div().flex_1().min_h_0().child(self.content.clone()))
+    }
+}
+
+impl Widget {
+    /// The colour and the symbol. It is part of the widget and not of the
+    /// dock's title, so a popped-out window has it too.
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let link = self.link();
+        let this = cx.weak_entity();
+        let title = |link: Option<LinkColour>| link.map_or("No colour", LinkColour::title);
+        let label = format!("Link colour: {}", title(link));
+        let colours = Button::new("link-colour")
+            .child(dot(link, cx))
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .xsmall()
+            .ghost()
+            .dropdown_menu(move |menu, _, _| {
+                let choices = LinkColour::ALL.into_iter().map(Some).chain([None]);
+                choices.fold(menu, |menu, choice| {
+                    let this = this.clone();
+                    menu.item(
+                        PopupMenuItem::element(move |_, cx| {
+                            h_flex().gap_2().child(dot(choice, cx)).child(title(choice))
+                        })
+                        .accessibility_label(title(choice))
+                        .checked(choice == link)
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| this.set_link(choice, cx)).ok();
+                        }),
+                    )
+                })
+            });
+        let symbol = self.symbol(cx).map(|symbol| symbol.to_string());
+        let shown = div().id("symbol").children(symbol.clone());
+        #[cfg(test)]
+        let shown = gpui_kit::TestSupportExt::test_support(shown);
+        h_flex()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .child(colours)
+            .child(shown.when_some(symbol, |shown, symbol| shown.aria_label(symbol)))
+    }
+}
+
+/// A colour as a dot; a ring without one.
+fn dot(link: Option<LinkColour>, cx: &App) -> impl IntoElement {
+    let dot = div().size_3().rounded_full().border_1();
+    match link {
+        Some(colour) => dot.bg(rgb(colour.rgb())).border_color(rgb(colour.rgb())),
+        None => dot.border_color(cx.theme().muted_foreground),
     }
 }

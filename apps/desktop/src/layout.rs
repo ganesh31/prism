@@ -4,6 +4,7 @@ use std::path::Path;
 use std::{fs, io};
 
 use gpui_kit::component::dock::DockAreaState;
+use prism_core::InstrumentKey;
 use serde::{Deserialize, Serialize};
 
 use crate::kind::LinkColour;
@@ -31,6 +32,8 @@ pub struct Frame {
 #[serde(default)]
 pub struct WidgetState {
     pub link: Option<LinkColour>,
+    /// The symbol it shows, its colour's or its own.
+    pub symbol: Option<InstrumentKey>,
     /// Set while the widget is popped out: its own window's place.
     pub window: Option<Frame>,
     /// The kind's own settings.

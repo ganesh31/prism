@@ -66,6 +66,29 @@ pub enum LinkColour {
     Purple,
 }
 
+impl LinkColour {
+    pub const ALL: [Self; 4] = [Self::Blue, Self::Orange, Self::Green, Self::Purple];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Blue => "Blue",
+            Self::Orange => "Orange",
+            Self::Green => "Green",
+            Self::Purple => "Purple",
+        }
+    }
+
+    /// Middle tones, to be seen on a light and on a dark background.
+    pub fn rgb(self) -> u32 {
+        match self {
+            Self::Blue => 0x3b82f6,
+            Self::Orange => 0xf97316,
+            Self::Green => 0x22a55b,
+            Self::Purple => 0xa855f7,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::WidgetKind::*;
