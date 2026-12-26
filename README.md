@@ -118,10 +118,13 @@ It uses the engine that is running on port 5005, or starts the one given (withou
 shows how the engine stands; the output of an engine the app started is in
 `engine.log`, next to `prism.db`. `--port <n>` looks on another port.
 
-The bar also shows each broker's session, with **Log in** for Nuvama: it opens
-your browser, waits, and asks first if the account is not the one you used last
-time. Nuvama sends you back to port 5005, so log in with the engine on that port.
-The menu at the right says where orders go, paper or a broker, and switches it.
+Each time it opens, the app asks where orders go: **Paper trading**, or a broker
+(the Dhan sandbox for now). That is what it shows until you press **Switch** in
+the bar; if orders are open, it asks before it changes. Live prices come from
+Nuvama either way. If you are not logged in there, the app offers **Log in**: it
+opens your browser, waits, and asks first if the account is not the one you used
+last time. Nuvama sends you back to port 5005, so log in with the engine on that
+port. You can also go on without live prices and log in later from the bar.
 
 **Kill switch** blocks new orders and changes; cancels still work. One click, or
 Cmd-Shift-K (Ctrl-Shift-K on Windows and Linux) in any of the app's windows, turns
