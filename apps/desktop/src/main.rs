@@ -62,7 +62,10 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            engine::connect(config, cx).expect("a thread for the engine connection");
+            if let Err(e) = engine::connect(config, cx) {
+                eprintln!("cannot start the engine connection: {e}");
+                std::process::exit(1);
+            }
             widget::register(cx);
             keys::register(cx);
             workspace::open(dir, cx).detach_and_log_err(cx);
