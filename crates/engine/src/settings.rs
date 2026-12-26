@@ -62,7 +62,8 @@ fn refused(e: &ActiveError) -> Answer {
             None,
             format!("{e}; send confirm to switch without counting them"),
         ),
-        ActiveError::Save(_) => not_saved(e),
+        // Unlike the others: the switch is made, for this run.
+        ActiveError::Save(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "not_saved", e),
     }
 }
 
@@ -309,11 +310,34 @@ mod tests {
             .with_saver(move |s| saver.save_settings(s).map_err(|e| e.to_string()));
         let st = AppState {
             oms,
+            choice: active.choices(),
             active: tokio::sync::Mutex::new(active),
             store,
             ..state("key")
         };
         (Arc::new(st), sandbox, other)
+    }
+
+    #[tokio::test]
+    async fn a_choice_that_cannot_be_saved_has_its_own_code() {
+        let paper = paper();
+        let registry = Registry::new(vec![
+            Arc::new(PaperPlugin::new(paper.clone())),
+            Arc::new(Sandbox::new("sandbox")),
+        ]);
+        let oms = Oms::new(paper, RiskLimits::default());
+        let active = ActiveBroker::restore(registry, BrokerSettings::default(), &oms)
+            .with_saver(|_| Err("the disk is full".into()));
+        let st = Arc::new(AppState {
+            oms,
+            choice: active.choices(),
+            active: tokio::sync::Mutex::new(active),
+            ..state("key")
+        });
+        let (status, body) = put(&st, json!({ "broker": { "active": "sandbox" } })).await;
+        // It is made all the same, so the app must not call it refused.
+        assert_eq!((status, &body["code"]), (500, &json!("not_saved")));
+        assert_eq!(get(&st).await["broker"]["orders_to"], "sandbox");
     }
 
     async fn get(st: &Shared) -> Value {
@@ -546,6 +570,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_late_resume_leaves_a_newer_halt() {
+        let (st, _) = engine(None);
+        let post = async |body: serde_json::Value| {
+            let body = serde_json::from_value(body).unwrap();
+            let answer = crate::kill_switch(State(st.clone()), keyed("key"), Ok(Json(body)));
+            answered(answer.await).await
+        };
+        let seen = post(json!({ "halt": true })).await.1["halts"].clone();
+        // Two that were sent one after the other, and came the wrong way round.
+        post(json!({ "halt": true })).await;
+        let (status, body) = post(json!({ "halt": false, "halts": seen })).await;
+        assert_eq!((status, &body["code"]), (409, &json!("halted_again")));
+        assert!(st.oms.is_halted());
+        let (status, body) = post(json!({ "halt": false, "halts": 2 })).await;
+        assert_eq!((status, &body["halted"]), (200, &json!(false)));
+        // Without the number it is as before.
+        post(json!({ "halt": true })).await;
+        assert_eq!(post(json!({ "halt": false })).await.0, 200);
+        assert!(!st.oms.is_halted());
+    }
+
+    #[tokio::test]
     async fn the_kill_switch_can_be_read() {
         let (st, _) = engine(None);
         for halted in [false, true] {
@@ -553,7 +599,8 @@ mod tests {
                 st.oms.halt();
             }
             let answer = crate::kill_switch_state(State(st.clone()), keyed("key")).await;
-            let expected = json!({ "status": "success", "halted": halted });
+            let expected =
+                json!({ "status": "success", "halted": halted, "halts": u64::from(halted) });
             assert_eq!(answered(answer).await, (200, expected));
         }
         let answer = crate::kill_switch_state(State(st.clone()), keyed("wrong")).await;

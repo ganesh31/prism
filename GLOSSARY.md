@@ -24,8 +24,12 @@ _Avoid_: Default broker, real broker
 The setting that sends orders to the paper broker instead of the active broker.
 _Avoid_: Analyze mode, simulation mode
 
+**Start screen**:
+Where you choose, each time the app opens, where orders go: Paper trading (paper mode) or an order broker. Switch in the bar leads back to it.
+_Avoid_: Login page, broker picker, home
+
 **Data source**:
-The broker that supplies live ticks and history; Nuvama in the MVP, whichever broker is active.
+The broker that supplies live ticks and history; Nuvama in the MVP, whichever broker is active. The app speaks of live prices, and does not list it as a broker.
 _Avoid_: Data slot, feed broker
 
 **Broker session**:
@@ -88,11 +92,19 @@ _Avoid_: Auto-close, expiry square-off
 The day paper's order book and realised P&L cover, starting at 09:00 IST.
 _Avoid_: Session, calendar day
 
+**Kill switch**:
+The control that blocks every new order and modify, at the active broker and in paper, until it is turned off; cancels still go through.
+_Avoid_: Panic button, halt
+
 **Sandbox**:
 A broker's test environment that accepts orders with test credentials and never trades real money.
 _Avoid_: Test mode, demo account
 
 ## App
+
+**Bar**:
+The strip at the top of the main window that always shows the engine and the kill switch and, past the start screen, live prices and where orders go. It is not a widget.
+_Avoid_: Toolbar, header, status bar
 
 **Workspace**:
 Everything the app shows below the bar: the widgets, how they are arranged, and the windows they are popped out into.

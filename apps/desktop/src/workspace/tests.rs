@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::{PanelInfo, PanelState};
 use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, Window};
@@ -11,10 +13,16 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use super::*;
+use crate::engine::{self, EngineEvent};
 use crate::kind::LinkColour;
 use crate::kind::WidgetKind::*;
 use crate::layout::WindowState;
-use crate::link::{self, Command, Wanted};
+use crate::link::{self, Answered, Ask, Command, Reply, Report, Status, Wanted};
+use crate::state::{BrokerRow, EngineState, Session};
+
+mod kill_switch;
+mod prices;
+mod start;
 
 const DEFAULT: &str = "h[(watchlist*) v[(chart*) (orders* positions trades)]]";
 
@@ -28,23 +36,44 @@ struct TestApp {
 /// The other end of the app's link to the engine.
 struct Link {
     commands: mpsc::UnboundedReceiver<Command>,
+    asks: mpsc::UnboundedReceiver<Ask>,
     wanted: watch::Receiver<Wanted>,
-    status: mpsc::UnboundedSender<Status>,
+    reports: mpsc::UnboundedSender<Report>,
+}
+
+impl Link {
+    fn tell(&self, status: Status) {
+        self.reports.send(Report::Status(status)).unwrap();
+    }
+
+    /// The next request, which the test answers.
+    fn asked(&mut self) -> Option<Ask> {
+        self.asks.try_recv().ok()
+    }
 }
 
 fn link(cx: &mut TestAppContext) -> Link {
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let (wanted_tx, wanted) = watch::channel(Wanted::new());
-    let (status, status_rx) = mpsc::unbounded_channel();
-    cx.update(|cx| engine::attach(commands_tx, wanted_tx, status_rx, cx));
+    let (asks_tx, asks) = mpsc::unbounded_channel();
+    let (reports, reports_rx) = mpsc::unbounded_channel();
+    cx.update(|cx| engine::attach(commands_tx, asks_tx, wanted_tx, reports_rx, cx));
     Link {
         commands,
+        asks,
         wanted,
-        status,
+        reports,
     }
 }
 
+/// The app past its start screen, without a choice or an engine.
 async fn open_app(dir: &Path, cx: &mut TestAppContext) -> TestApp {
+    let app = open_at_start(dir, cx).await;
+    app.act(cx, |w, _, cx| w.go_in(cx));
+    app
+}
+
+async fn open_at_start(dir: &Path, cx: &mut TestAppContext) -> TestApp {
     let engine = link(cx);
     open_linked(dir, engine, cx).await
 }
@@ -862,15 +891,12 @@ async fn the_bar_shows_the_engine(cx: &mut TestAppContext) {
         (Status::Connected, "Engine connected"),
         (Status::Reconnecting, "Reconnecting"),
     ] {
-        app.engine.status.send(status).unwrap();
+        app.engine.tell(status);
         assert_eq!(bar(&app, cx), (said.into(), false));
     }
     let why = "the disk is full, and this reason is so long that it does not fit the bar ";
     let why = why.repeat(5);
-    app.engine
-        .status
-        .send(Status::NotRunning(why.clone()))
-        .unwrap();
+    app.engine.tell(Status::NotRunning(why.clone()));
     assert_eq!(bar(&app, cx), (format!("Engine not running: {why}"), true));
     // However long the reason is, both buttons stay in the window.
     cx.update_window(app.window, |_, window, cx| {
@@ -882,6 +908,376 @@ async fn the_bar_shows_the_engine(cx: &mut TestAppContext) {
     })
     .unwrap();
     assert!(matches!(app.engine.commands.try_recv(), Ok(Command::Start)));
+}
+
+fn reply(status: u16, body: serde_json::Value) -> Answered {
+    Ok(Reply { status, body })
+}
+
+/// The brokers as the engine lists them.
+fn brokers() -> serde_json::Value {
+    let row = |id: &str, name: &str, browser: bool, orders: bool| {
+        json!({
+            "broker": id,
+            "name": name,
+            "browser_login": browser,
+            "capabilities": { "orders": orders, "sandbox": id == "dhan_sandbox" },
+        })
+    };
+    json!({ "data": [
+        row("paper", "Paper", false, true),
+        row("dhan_sandbox", "Dhan sandbox", false, true),
+        row("nuvama", "Nuvama", true, false),
+    ] })
+}
+
+/// Paper mode, everyone logged in, nothing special.
+fn calm() -> EngineState {
+    EngineState {
+        orders_to: "paper".into(),
+        active: None,
+        paper_mode: false,
+        halted: false,
+        halts: 0,
+        replaying: false,
+        sessions: ["paper", "dhan_sandbox", "nuvama"]
+            .map(|id| (id.into(), Session::LoggedIn))
+            .into(),
+    }
+}
+
+fn with_session(mut state: EngineState, broker: &str, session: Session) -> EngineState {
+    let of = state.sessions.iter_mut().find(|(id, _)| id == broker);
+    of.unwrap().1 = session;
+    state
+}
+
+impl TestApp {
+    /// Connects, and answers the app's question about the brokers.
+    fn connect(&mut self, state: EngineState, cx: &mut TestAppContext) {
+        self.engine.tell(Status::Connected);
+        self.draw(cx);
+        let ask = self.engine.asked().expect("a question about the brokers");
+        assert_eq!(
+            (ask.method.as_str(), &*ask.path),
+            ("GET", "/api/v1/brokers")
+        );
+        ask.answer.send(reply(200, brokers())).unwrap();
+        self.say(state, cx);
+    }
+
+    fn say(&self, state: EngineState, cx: &mut TestAppContext) {
+        self.engine.reports.send(Report::State(state)).unwrap();
+        self.draw(cx);
+    }
+
+    /// Every event of the engine from now on.
+    fn events(&self, cx: &mut TestAppContext) -> std::rc::Rc<std::cell::RefCell<Vec<EngineEvent>>> {
+        let events = std::rc::Rc::<std::cell::RefCell<Vec<_>>>::default();
+        let heard = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&engine::the(cx), move |_, event: &EngineEvent, _| {
+                heard.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        events
+    }
+}
+
+#[gpui_kit::test]
+async fn the_engines_state_is_only_known_while_connected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    let state = |cx: &mut TestAppContext| cx.update(|cx| engine::the(cx).read(cx).state().cloned());
+    assert_eq!(state(cx), None);
+    app.connect(calm(), cx);
+    assert_eq!(state(cx), Some(calm()));
+    let names = cx.update(|cx| {
+        let engine = engine::the(cx);
+        let names = |row: &BrokerRow| row.name.clone();
+        engine
+            .read(cx)
+            .brokers()
+            .iter()
+            .map(names)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(names, ["Paper", "Dhan sandbox", "Nuvama"]);
+    // The switch is told before the status that has it.
+    app.engine
+        .reports
+        .send(Report::KillSwitch {
+            halted: true,
+            halts: 1,
+        })
+        .unwrap();
+    app.draw(cx);
+    assert!(state(cx).unwrap().halted);
+    app.engine.tell(Status::Reconnecting);
+    app.draw(cx);
+    assert_eq!(state(cx), None);
+}
+
+#[gpui_kit::test]
+async fn the_brokers_are_asked_for_again_if_that_failed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    app.engine.tell(Status::Connected);
+    app.draw(cx);
+    let ask = app.engine.asked().unwrap();
+    app.say(calm(), cx);
+    assert!(app.engine.asked().is_none(), "one question at a time");
+    ask.answer.send(Err(link::AskError::NoAnswer)).unwrap();
+    app.draw(cx);
+    // The engine may have nothing more to say for hours.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    app.draw(cx);
+    let ask = app.engine.asked().unwrap();
+    ask.answer.send(reply(200, brokers())).unwrap();
+    app.draw(cx);
+    app.say(calm(), cx);
+    assert!(app.engine.asked().is_none());
+}
+
+#[gpui_kit::test]
+async fn a_kill_switch_lost_with_the_connection_is_an_event(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    let events = app.events(cx);
+    let on = EngineState {
+        halted: true,
+        ..calm()
+    };
+    app.connect(on.clone(), cx);
+    // Turned off while connected: that is no surprise.
+    app.say(calm(), cx);
+    app.say(on.clone(), cx);
+    app.engine.tell(Status::Reconnecting);
+    app.connect(on, cx);
+    assert_eq!(*events.borrow(), []);
+    app.engine.tell(Status::Reconnecting);
+    app.connect(calm(), cx);
+    app.say(calm(), cx);
+    assert_eq!(events.take(), [EngineEvent::KillSwitchLost]);
+}
+
+#[gpui_kit::test]
+async fn a_session_that_ends_is_an_event(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    let events = app.events(cx);
+    let expired = with_session(calm(), "nuvama", Session::Expired);
+    let ended = EngineEvent::SessionEnded {
+        id: "nuvama".into(),
+    };
+    app.connect(expired.clone(), cx);
+    assert_eq!(*events.borrow(), [], "it was so before the app started");
+    app.say(calm(), cx);
+    app.say(expired.clone(), cx);
+    app.say(expired.clone(), cx);
+    assert_eq!(events.take(), std::slice::from_ref(&ended));
+    app.say(calm(), cx);
+    app.engine.tell(Status::Reconnecting);
+    app.connect(expired, cx);
+    assert_eq!(events.take(), [ended]);
+}
+
+impl TestApp {
+    /// The label of an element of the main window, if it is there.
+    fn label(&self, id: &'static str, cx: &mut TestAppContext) -> Option<String> {
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, _| {
+            Some(window.try_find(id)?.label()?.to_owned())
+        })
+        .unwrap()
+    }
+
+    /// Clicks what has this label in the main window.
+    fn click(&self, label: &str, cx: &mut TestAppContext) {
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, cx| {
+            let at = window.find_by_label(label).bounds();
+            click(window, at.center(), cx);
+        })
+        .unwrap();
+        self.draw(cx);
+    }
+
+    fn sees(&self, label: &str, cx: &mut TestAppContext) -> bool {
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, _| {
+            !window.find_all_by_label(label).is_empty()
+        })
+        .unwrap()
+    }
+
+    fn press(&self, key: &str, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| window.press(key, cx))
+            .unwrap();
+        self.draw(cx);
+    }
+
+    /// What the notifications say, oldest first. Closes them.
+    fn notes(&self, cx: &mut TestAppContext) -> Vec<String> {
+        notes(self.window, cx)
+    }
+
+    /// The next request, which must be this one. Answers it.
+    fn answers(
+        &mut self,
+        (method, path, body): (&str, &str, Option<serde_json::Value>),
+        answer: Answered,
+        cx: &mut TestAppContext,
+    ) {
+        self.draw(cx);
+        let ask = self.engine.asked().expect("a request");
+        assert_eq!(
+            (ask.method.as_str(), &*ask.path, ask.body),
+            (method, path, body)
+        );
+        ask.answer.send(answer).unwrap();
+        self.draw(cx);
+    }
+
+    fn asks_nothing(&mut self, cx: &mut TestAppContext) {
+        self.draw(cx);
+        let ask = self.engine.asked().map(|ask| (ask.method, ask.path));
+        assert_eq!(ask, None);
+    }
+}
+
+fn notes(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<String> {
+    cx.run_until_parked();
+    let said = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let notes = window.find_all("note");
+            let said = notes.iter().map(|note| note.label().unwrap().to_owned());
+            let said = said.collect();
+            window.clear_notifications(cx);
+            said
+        })
+        .unwrap();
+    // They take a moment to leave, shorter than between two polls.
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    said
+}
+
+/// Dhan sandbox chosen, and orders go there.
+fn at_dhan() -> EngineState {
+    EngineState {
+        orders_to: "dhan_sandbox".into(),
+        active: Some("dhan_sandbox".into()),
+        ..calm()
+    }
+}
+
+fn settings(broker: serde_json::Value) -> (&'static str, &'static str, Option<serde_json::Value>) {
+    ("PUT", "/api/v1/settings", Some(json!({ "broker": broker })))
+}
+
+#[gpui_kit::test]
+async fn only_a_session_you_use_is_reported(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(calm(), cx);
+    // At paper, Dhan's token is no business of yours.
+    app.say(with_session(calm(), "dhan_sandbox", Session::Expired), cx);
+    assert_eq!(app.notes(cx), [""; 0]);
+    app.say(at_dhan(), cx);
+    let nuvama = with_session(at_dhan(), "nuvama", Session::Expired);
+    app.say(nuvama.clone(), cx);
+    let said = "Nuvama has logged you out: log in again from the bar";
+    assert_eq!(app.notes(cx), [said]);
+    app.say(with_session(nuvama, "dhan_sandbox", Session::Expired), cx);
+    let said = "Dhan sandbox's token has expired: orders to it are refused";
+    assert_eq!(app.notes(cx), [said]);
+    // An engine that starts with it expired sends orders to paper.
+    app.say(at_dhan(), cx);
+    app.engine.tell(Status::Reconnecting);
+    let mut fallen = with_session(at_dhan(), "dhan_sandbox", Session::Expired);
+    fallen.orders_to = "paper".into();
+    app.connect(fallen, cx);
+    let said = "Dhan sandbox's token has expired: orders go to paper trading";
+    assert_eq!(app.notes(cx), [said]);
+}
+
+impl TestApp {
+    fn resize(&self, width: f32, cx: &mut TestAppContext) {
+        let size = size(px(width), px(320.));
+        gpui_kit::VisualTestContext::from_window(self.window, cx).simulate_resize(size);
+        self.draw(cx);
+    }
+
+    /// These are all in the window, and none covers another.
+    fn all_fit(&self, ids: &[&'static str], cx: &mut TestAppContext) {
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, _| {
+            let right = window.viewport_size().width;
+            let at: Vec<_> = ids
+                .iter()
+                .map(|&id| (id, window.find(id).bounds()))
+                .collect();
+            for (i, (id, one)) in at.iter().enumerate() {
+                assert!(
+                    one.left() >= px(0.) && one.right() <= right,
+                    "{id}: {one:?}"
+                );
+                assert!(one.size.width > px(8.), "{id}: {one:?}");
+                for (other, two) in &at[i + 1..] {
+                    assert!(!one.intersects(two), "{id} {one:?} covers {other} {two:?}");
+                }
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    let mut long = with_session(at_dhan(), "dhan_sandbox", Session::NotSetUp);
+    long.orders_to = "paper".into();
+    long.halted = true;
+    app.connect(with_session(long, "nuvama", Session::Expired), cx);
+    for width in [480., 700., 900., 1200., 1600.] {
+        app.resize(width, cx);
+        app.all_fit(
+            &["mode", "switch", "prices", "kill-switch", "add-widget"],
+            cx,
+        );
+        assert_eq!(app.label("prices", cx).unwrap(), "No live prices");
+    }
+    for shown in [&["log-in"][..], &["open-login", "cancel-login"]] {
+        for width in [480., 700., 900., 1200., 1600.] {
+            app.resize(width, cx);
+            app.all_fit(
+                &[&["mode", "switch", "kill-switch", "add-widget"], shown].concat(),
+                cx,
+            );
+        }
+        if shown == ["log-in"] {
+            app.logs_in(cx);
+        }
+    }
+    app.engine
+        .tell(Status::NotRunning("the disk is full ".repeat(9)));
+    for width in [480., 700., 900., 1200., 1600.] {
+        app.resize(width, cx);
+        app.all_fit(
+            &[
+                "mode",
+                "switch",
+                "kill-switch",
+                "start-engine",
+                "add-widget",
+            ],
+            cx,
+        );
+    }
 }
 
 #[gpui_kit::test]
