@@ -86,8 +86,8 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | --- | --- | --- | --- | --- |
 | P-22 | Workspace of widgets (ADR-0006): move, split, tab, resize, close, add, pop out and back, link colours, saved layout; placeholder widgets; app tests in CI | Desktop app and watchlists | P-01 | Done |
 | P-43 | Engine connection: use a running engine or start the bundled one, stop it on close, status in the bar with a Start button, one `/ws` connection for all widgets; `scripts/` signs the app `prism` on macOS as it does the engine | Desktop app and watchlists | P-22, P-20 | Done |
-| P-23 | The bar: broker status and the Nuvama login (start, wait, confirm the account), a menu to switch the mode with the open-orders warning, the kill switch with its shortcut and a strip in every window; the `/ws` `status` says the saved `active` broker and `paper_mode` | Desktop app and watchlists | P-43 | Done |
-| P-39 | Feed status shown: Nuvama's feed state (idle, connected, reconnecting), which the `/ws` `status` message already has, reaches `/health`, and the app shows "Feed reconnecting" while the feed is down | Nuvama data; Engine API | P-08, P-20, P-23 | To do |
+| P-23 | The start screen: choose paper trading or an order broker each time the app opens, with the open-orders warning, then the Nuvama login (start, wait, confirm the account) or no live prices. The bar: where orders go with a Switch button, live prices, the kill switch with its shortcut and a strip in every window. The `/ws` `status` says the saved `active` broker and `paper_mode` | Desktop app and watchlists | P-43 | To do |
+| P-39 | Feed status shown: Nuvama's feed state (idle, connected, reconnecting), which the `/ws` `status` message already has, reaches `/health`, and the app shows "Feed reconnecting" in place of "Live prices" while the feed is down | Nuvama data; Engine API | P-08, P-20, P-23 | To do |
 | P-24 | Watchlist widget: named lists, 50-symbol cap, search to add, reorder; several at once, each with its list and link colour; asks again for symbols the engine refused while it had no symbol master, and shows a symbol download that failed (`symbols.error` in the `/ws` `status`) | Desktop app and watchlists | P-43, P-06 | To do |
 | P-25 | Chart widget: candles, axes, crosshair, pan and zoom, live updates, load more history; several at once, each with its symbol and link colour | Chart | P-43, P-20 | To do |
 | P-26 | Timeframe picker with custom minutes | Chart | P-25, P-11 | To do |
@@ -96,7 +96,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-29 | Click to order: side rules, modifiers, mini ticket (one in the whole app), one-click mode with its toggle in the bar, its first-time warning and where it is saved (moved from P-23), market buttons | Chart trading | P-28 | To do |
 | P-30 | Drag to modify, × to cancel, exit position | Chart trading | P-28 | To do |
 | P-31 | Orders, positions with P&L, and trades: three widgets, one of each | Desktop app and watchlists | P-43, P-18 | To do |
-| P-32 | Settings: default quantity, SL offset, risk limits (the active broker and paper mode moved to P-23) | Desktop app; Broker plugins | P-43, P-37 | To do |
+| P-32 | Settings: default quantity, SL offset, risk limits (the active broker and paper mode moved to P-23's start screen) | Desktop app; Broker plugins | P-43, P-37 | To do |
 | P-42 | Set broker keys and tokens from the app: Nuvama's API key and secret and the Dhan sandbox client id and token go from the settings screen to the engine, which stores them in the keychain and uses them without a restart. Design first: how a secret gets from the app to the engine | Broker login and secrets | P-21, P-32 | To do |
 | P-33 | Replay controls and REPLAY banner; warns about open orders before a replay starts | Feed bus, candles and replay | P-12, P-25 | To do |
 
