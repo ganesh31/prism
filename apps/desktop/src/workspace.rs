@@ -7,15 +7,15 @@ use std::time::Duration;
 use gpui_kit::base::{Placement, h_flex};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::{
-    BasePanelView as _, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, PaneRef,
-    PanelHandle, PanelId, PanelStyle,
+    BasePanelView as _, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, NodeId, PaneRef,
+    PanelHandle, PanelId, PanelInfo, PanelStyle,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, Theme};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, IntoElement,
-    ParentElement as _, Render, Result, Styled as _, Subscription, Task, Window, WindowOptions,
-    div, px, size,
+    ParentElement as _, Pixels, Render, Result, Styled as _, Subscription, Task, Window,
+    WindowOptions, div, px, size,
 };
 
 use crate::kind::WidgetKind;
@@ -153,6 +153,7 @@ impl Workspace {
         let widget = Widget::fresh(kind, cx);
         self.dock.update(cx, |dock, cx| {
             let front = first_front(dock);
+            let columns = columns(dock, cx);
             let id = PanelId::from(widget.entity_id());
             dock.add_panel_view(
                 widget::handle(widget),
@@ -163,12 +164,22 @@ impl Workspace {
             );
             // The dock adds to its first tabs. From there the widget moves to
             // the edge, and the tab it covered comes back to the front.
-            if let Some(front) = front {
-                if let Some(tree) = dock.layout(DockPlacement::Center) {
-                    let root = tree.root().id();
-                    dock.split_at(root, id, Placement::Right, window, cx);
-                }
-                dock.select_panel(front, window, cx);
+            let Some(front) = front else { return };
+            if let Some(root) = root(dock) {
+                dock.split_at(root, id, Placement::Right, window, cx);
+            }
+            dock.select_panel(front, window, cx);
+            // The new column gets as much as the others have on average; they
+            // make room for it in proportion.
+            if let Some(root) = root(dock) {
+                let all: Pixels = columns.iter().copied().sum();
+                let count = columns.len() as f32;
+                let mut sizes: Vec<_> = columns
+                    .iter()
+                    .map(|&column| column * (count / (count + 1.)))
+                    .collect();
+                sizes.push(all / (count + 1.));
+                dock.set_split_sizes(root, sizes, window, cx);
             }
         });
     }
@@ -371,6 +382,18 @@ impl Render for Workspace {
             .text_color(cx.theme().foreground)
             .child(self.bar(cx))
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
+    }
+}
+
+fn root(dock: &DockArea) -> Option<NodeId> {
+    Some(dock.layout(DockPlacement::Center)?.root().id())
+}
+
+/// How wide each column of the dock is. One, when it is split in rows.
+fn columns(dock: &DockArea, cx: &App) -> Vec<Pixels> {
+    match dock.dump(cx).center.info {
+        PanelInfo::Stack { sizes, axis: 0 } => sizes,
+        _ => vec![dock.bounds().size.width],
     }
 }
 

@@ -137,6 +137,16 @@ fn shape(state: &PanelState) -> String {
     }
 }
 
+/// Sizes to a tenth of a point: the dock measures them again as it draws.
+fn round(state: &mut PanelState) {
+    if let PanelInfo::Stack { sizes, .. } = &mut state.info {
+        for size in sizes {
+            *size = px((size.as_f32() * 10.).round() / 10.);
+        }
+    }
+    state.children.iter_mut().for_each(round);
+}
+
 #[gpui_kit::test]
 async fn the_default_layout_opens(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -170,6 +180,47 @@ async fn a_second_chart_opens_and_a_second_orders_does_not(cx: &mut TestAppConte
         app.shape(cx),
         "h[(watchlist*) v[(chart*) (orders positions trades*)] (chart*)]"
     );
+}
+
+#[gpui_kit::test]
+async fn an_added_widget_gets_a_fair_width(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    // A third column gets a third, a fourth one a quarter.
+    for columns in [3., 4.] {
+        app.add(Chart, cx);
+        let (all, charts) = cx
+            .update_window(app.window, |_, window, _| {
+                let charts = window.find_all("chart");
+                let widths = charts.iter().map(|c| c.bounds().size.width.as_f32());
+                (
+                    window.bounds().size.width.as_f32(),
+                    widths.collect::<Vec<_>>(),
+                )
+            })
+            .unwrap();
+        let added = charts.last().unwrap() * columns / all;
+        assert!((0.9..1.1).contains(&added), "{charts:?} of {all}");
+        assert!(charts[0] > all / 5., "{charts:?} of {all}");
+    }
+}
+
+#[gpui_kit::test]
+async fn a_widget_added_beside_rows_gets_half(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    app.act(cx, |w, window, cx| w.close(Watchlist, window, cx));
+    app.add(Watchlist, cx);
+    assert_eq!(
+        app.shape(cx),
+        "h[v[(chart*) (orders* positions trades)] (watchlist*)]"
+    );
+    let [chart, watchlist] = [Chart, Watchlist].map(|kind| {
+        cx.update_window(app.window, |_, window, _| window.find(kind.name()).bounds())
+            .unwrap()
+    });
+    assert!((chart.size.width - watchlist.size.width).abs() < px(4.));
+    assert!(chart.right() <= watchlist.left());
 }
 
 #[gpui_kit::test]
@@ -232,12 +283,16 @@ async fn a_layout_comes_back_after_a_restart(cx: &mut TestAppContext) {
     let app = open_app(dir.path(), cx).await;
     app.add(Chart, cx);
     app.add(Positions, cx);
-    let before = app.workspace.read_with(cx, |w, cx| w.layout(cx));
+    let layout = |app: &TestApp, cx: &TestAppContext| {
+        let mut layout = app.workspace.read_with(cx, |w, cx| w.layout(cx));
+        round(&mut layout.dock.center);
+        layout
+    };
+    let before = layout(&app, cx);
     app.quit(cx);
 
     let app = open_app(dir.path(), cx).await;
-    let after = app.workspace.read_with(cx, |w, cx| w.layout(cx));
-    assert_eq!(after, before);
+    assert_eq!(layout(&app, cx), before);
     assert_eq!(app.kinds(cx).len(), 6);
 }
 

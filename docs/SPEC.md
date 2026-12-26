@@ -406,12 +406,12 @@ The app is a workspace of widgets: every part of the screen except one thin bar 
 
 - **Default layout:** a watchlist on the left, a chart on the right, and orders, positions and trades as tabs below the chart.
 - **Arrange:** drag a widget by its title to the edge of another to split, or onto it to make tabs; drag a divider to resize.
-- **Add:** a new widget opens at the right edge. Adding one that may only be open once, and is, brings it to the front instead.
+- **Add:** a new widget opens at the right edge, as wide as the other columns on average. Adding one that may only be open once, and is, brings it to the front instead.
 - **Pop out:** a button on the title moves the widget into its own window, with its state kept. Closing that window puts it back where it was. Closing the main window closes the app.
-- **Link colours:** a watchlist or chart may carry one of four colours. Choosing a symbol in one changes every widget of that colour, in any window, and no other. A new one starts blue; a widget without a colour keeps its own symbol.
+- **Link colours:** a watchlist or chart may carry one of four colours. Choosing a symbol in one changes every widget of that colour, in any window, and no other. A new one starts blue; a widget without a colour keeps its own symbol. Joining a colour takes its symbol, or gives it the widget’s when it has none; leaving keeps the symbol.
 - **Order pad:** at most one is open in the whole app, across all windows and charts, as in OpenAlgo; opening it again moves it to the new order. In the MVP it is the mini ticket, a pop-up and not a widget.
 - **One engine connection** serves every widget and window.
-- **Saved:** the layout, each widget’s colour and settings, and the pop-out windows are kept in `layout.json` in the OS data directory, so the workspace opens before the engine answers. A window whose screen is gone opens on the main one. A file that can’t be read is kept as `layout.old.json` and the default layout opens. A widget this version doesn’t know keeps its place and its settings.
+- **Saved:** the layout, each widget’s colour and settings, and the pop-out windows are kept in `layout.json` in the OS data directory, so the workspace opens before the engine answers. Each window’s screen is saved with its place, because macOS counts positions from the corner of each screen; one whose screen is gone opens in the middle of the main one. A file that can’t be read is kept as `layout.old.json` and the default layout opens. A widget this version doesn’t know keeps its place and its settings.
 - Later: named layouts, a lock against accidental moves, and dragging a widget straight out of the window. Market depth and option chain widgets come after the MVP; many of each may be open.
 
 **Watchlists**

@@ -9,13 +9,16 @@ use crate::layout::{self, Frame};
 
 /// Where a window is now.
 pub fn of(window: &Window, cx: &App) -> Frame {
-    let bounds = window.bounds();
+    let origin = window.bounds().origin;
+    // Its contents only: on macOS the bounds count the title bar and opening a
+    // window doesn't, so it would grow by that much at every start.
+    let size = window.viewport_size();
     Frame {
         screen: window.display(cx).and_then(|screen| id(screen.as_ref())),
-        x: bounds.origin.x.as_f32(),
-        y: bounds.origin.y.as_f32(),
-        width: bounds.size.width.as_f32(),
-        height: bounds.size.height.as_f32(),
+        x: origin.x.as_f32(),
+        y: origin.y.as_f32(),
+        width: size.width.as_f32(),
+        height: size.height.as_f32(),
     }
 }
 
