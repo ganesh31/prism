@@ -1,6 +1,6 @@
 # Prism MVP tickets
 
-41 tickets in six milestones, in build order, P-16 since moved to Phase 2 and P-17 dropped; each names the spec section it implements and the tickets it waits on.
+42 tickets in six milestones, in build order, P-16 since moved to Phase 2 and P-17 dropped; each names the spec section it implements and the tickets it waits on.
 
 ## M1 · Foundations
 
@@ -78,7 +78,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | --- | --- | --- | --- | --- |
 | P-19 | REST endpoints and error codes (search and history come from P-06 and P-09), including `broker_not_active` and switching the active broker with the open-orders warning; a changed risk limit applies without a restart; modify checks the kill switch again after reading the order book; `placeorder` takes OpenAlgo's JSON numbers and refuses part quantities | Engine API | P-37, P-13, P-15 | Done |
 | P-20 | WebSocket `/ws`: tick, candle, order, position, risk, status; subscribing changes the live feed's symbols at once | Engine API | P-10, P-13 | Done |
-| P-21 | Login API for the app: read each broker's login status (starting a login, following it and confirming its account, `/api/v1/login/{broker}`, and the Nuvama callback are built in P-07) | Broker login and secrets | P-07 | To do |
+| P-21 | Login API for the app: list the brokers with their login state (`GET /api/v1/brokers`); the callback page sends you back to the app (starting a login, following it and confirming its account, `/api/v1/login/{broker}`, and the Nuvama callback are built in P-07) | Broker login and secrets | P-07 | Done |
 
 ## M5 · Desktop app
 
@@ -96,6 +96,7 @@ Criteria 3 and 5 describe M1 as built (P-05). P-37 (ADR-0004, ADR-0005) replaces
 | P-30 | Drag to modify, × to cancel, exit position | Chart trading | P-28 | To do |
 | P-31 | Bottom panel: open orders, positions with P&L, trades | Desktop app and watchlists | P-22, P-18 | To do |
 | P-32 | Settings: default quantity, SL offset, risk limits, active broker and paper mode | Desktop app; Broker plugins | P-22, P-37 | To do |
+| P-42 | Set broker keys and tokens from the app: Nuvama's API key and secret and the Dhan sandbox client id and token go from the settings screen to the engine, which stores them in the keychain and uses them without a restart. Design first: how a secret gets from the app to the engine | Broker login and secrets | P-21, P-32 | To do |
 | P-33 | Replay controls and REPLAY banner; warns about open orders before a replay starts | Feed bus, candles and replay | P-12, P-25 | To do |
 
 ## M6 · Release

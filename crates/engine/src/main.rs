@@ -7,6 +7,7 @@
 //! Risk limits come from the `risk` settings row in SQLite; the API key and
 //! broker credentials come from the OS keychain.
 
+mod brokers;
 mod feed;
 mod follow;
 mod history;
@@ -356,6 +357,7 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/settings",
             get(settings::read).put(settings::change),
         )
+        .route("/api/v1/brokers", get(brokers::list))
         .route(
             "/api/v1/login/{broker}",
             post(login::start).get(login::progress),
