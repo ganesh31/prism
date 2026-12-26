@@ -118,6 +118,17 @@ It uses the engine that is running on port 5005, or starts the one given (withou
 shows how the engine stands; the output of an engine the app started is in
 `engine.log`, next to `prism.db`. `--port <n>` looks on another port.
 
+The bar also shows each broker's session, with **Log in** for Nuvama: it opens
+your browser, waits, and asks first if the account is not the one you used last
+time. Nuvama sends you back to port 5005, so log in with the engine on that port.
+The menu at the right says where orders go, paper or a broker, and switches it.
+
+**Kill switch** blocks new orders and changes; cancels still work. One click, or
+Cmd-Shift-K (Ctrl-Shift-K on Windows and Linux) in any of the app's windows, turns
+it on, and every window shows a red strip while it is. Only the button turns it off
+again, after a question. An engine that starts again starts with it off; the app
+tells you if it was on before.
+
 It is a workspace of widgets: drag them by their titles, pop them out into their
 own windows, add more from the menu at the top right. The arrangement is saved
 in `layout.json`, next to `prism.db`; `--data-dir <dir>` puts it elsewhere. The

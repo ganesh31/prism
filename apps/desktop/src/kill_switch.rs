@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div,
+    AnyElement, AnyWindowHandle, App, Hsla, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, black, div,
 };
 use reqwest::Method;
 use serde_json::json;
@@ -62,16 +62,57 @@ pub fn strip(cx: &App) -> Option<AnyElement> {
     let strip = halted.then(|| div().id("kill-switch-strip"))?;
     #[cfg(test)]
     let strip = gpui_kit::TestSupportExt::test_support(strip);
-    let theme = cx.theme();
+    let (red, text) = colors(cx);
     let strip = strip
         .flex_none()
         .w_full()
         .px_3()
         .py_1()
         .text_sm()
-        .bg(theme.danger)
-        .text_color(theme.danger_foreground)
+        .bg(red)
+        .text_color(text)
         .aria_label(TEXT)
         .child(TEXT);
     Some(strip.into_any_element())
+}
+
+/// The strip's red and its text. The theme's own text for danger is made for
+/// a faint red behind it, and can't be read on this one.
+fn colors(cx: &App) -> (Hsla, Hsla) {
+    (cx.theme().danger, black())
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::{Theme, ThemeMode};
+    use gpui_kit::{Rgba, TestAppContext};
+
+    use super::*;
+
+    fn luminance(color: Hsla) -> f32 {
+        let color = Rgba::from(color);
+        let part = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
+    }
+
+    /// 4.5 is what WCAG AA asks of small text.
+    #[gpui_kit::test]
+    fn the_strip_can_be_read(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                Theme::change(mode, None, cx);
+                let (red, text) = colors(cx);
+                let (a, b) = (luminance(red), luminance(text));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(contrast >= 4.5, "{mode:?}: {contrast}");
+            }
+        });
+    }
 }
