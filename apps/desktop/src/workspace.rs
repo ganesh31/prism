@@ -1,4 +1,5 @@
-//! The main window: the bar on top, and the dock that holds every widget.
+//! The main window: the bar on top, and below it the start screen or the dock
+//! that holds every widget.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ use gpui_kit::component::dock::{
     PanelHandle, PanelId, PanelInfo, PanelStyle,
 };
 use gpui_kit::component::{ActiveTheme as _, Theme};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, EntityId, IntoElement,
     ParentElement as _, Pixels, Render, Result, Styled as _, Subscription, Task, Window,
@@ -20,6 +22,7 @@ use crate::bar::Bar;
 use crate::kind::WidgetKind;
 use crate::layout::{self, Frame, Layout, WindowState};
 use crate::prices::Prices;
+use crate::start::{Start, StartEvent};
 use crate::widget::{self, Widget, WidgetEvent};
 use crate::{engine, kill_switch, place, popout};
 
@@ -35,6 +38,11 @@ pub struct Workspace {
     dir: Option<PathBuf>,
     dock: Entity<DockArea>,
     bar: Entity<Bar>,
+    start: Entity<Start>,
+    /// The widgets are shown, and not the start screen;
+    inside: bool,
+    /// and they were at some time, so the popped-out ones have windows.
+    been_in: bool,
     /// The main window's place.
     frame: Frame,
     /// The windows of the widgets that are popped out, by widget; `None`
@@ -81,7 +89,9 @@ impl Workspace {
         skin.set_panel_style(PanelStyle::TabBar, cx);
         skin.set_close_button_visible(true, cx);
 
+        let start = cx.new(Start::new);
         let subscriptions = vec![
+            cx.subscribe(&start, |this, _, StartEvent::GoIn, cx| this.go_in(cx)),
             // For the strip.
             cx.observe(&engine::the(cx), |_, _, cx| cx.notify()),
             cx.subscribe(&dock, |this, _, event, cx| {
@@ -118,6 +128,9 @@ impl Workspace {
             dir,
             dock,
             bar: cx.new(|cx| Bar::new(weak, prices, window, cx)),
+            start,
+            inside: false,
+            been_in: false,
             frame: place::of(window, before, cx),
             popouts: HashMap::new(),
             followed: HashMap::new(),
@@ -136,6 +149,22 @@ impl Workspace {
             this.reset(window, cx);
         }
         this
+    }
+
+    /// Shows the widgets in place of the start screen. The first time, the
+    /// popped-out ones get their windows.
+    pub fn go_in(&mut self, cx: &mut Context<Self>) {
+        (self.inside, self.been_in) = (true, true);
+        self.bar.update(cx, |bar, cx| bar.set_inside(true, cx));
+        self.follow(cx);
+    }
+
+    /// Back to the start screen, to send orders elsewhere.
+    pub fn switch(&mut self, cx: &mut Context<Self>) {
+        self.inside = false;
+        self.bar.update(cx, |bar, cx| bar.set_inside(false, cx));
+        self.start.update(cx, |start, cx| start.again(cx));
+        cx.notify();
     }
 
     /// Every widget, in the order of the layout.
@@ -250,7 +279,8 @@ impl Workspace {
                     WidgetEvent::Changed => this.save_soon(cx),
                 })
             });
-            if let Some(frame) = widget.read(cx).window().cloned()
+            if self.been_in
+                && let Some(frame) = widget.read(cx).window().cloned()
                 && !self.popouts.contains_key(&id)
             {
                 self.popouts.insert(id, None);
@@ -365,7 +395,10 @@ impl Render for Workspace {
             .text_color(cx.theme().foreground)
             .child(self.bar.clone())
             .children(kill_switch::strip(cx))
-            .child(div().flex_1().min_h_0().child(self.dock.clone()))
+            .child(div().flex_1().min_h_0().map(|rest| match self.inside {
+                true => rest.child(self.dock.clone()),
+                false => rest.child(self.start.clone()),
+            }))
     }
 }
 

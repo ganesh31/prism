@@ -203,3 +203,17 @@ async fn a_lost_switch_is_reported(cx: &mut TestAppContext) {
     let said = "The kill switch is off now; it was on before the connection was lost";
     assert_eq!(app.notes(cx), [said]);
 }
+
+#[gpui_kit::test]
+async fn it_works_on_the_start_screen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    app.connect(calm(), cx);
+    app.click("Kill switch", cx);
+    app.answers(halt(true), done(), cx);
+    press_in(app.window, &app, cx);
+    app.answers(halt(true), done(), cx);
+    app.say(on(), cx);
+    assert!(sees_strip(app.window, cx));
+    assert!(app.sees("Where should orders go?", cx));
+}

@@ -53,6 +53,12 @@ impl EngineState {
         }
     }
 
+    /// Whether you chose this broker or paper, and orders go there. A replay
+    /// takes them only while it runs.
+    pub fn uses(&self, id: &str) -> bool {
+        self.choice() == Some(id) && (self.replaying || self.orders_to == id)
+    }
+
     pub fn session(&self, broker: &str) -> Option<Session> {
         let of = |(id, session): &(String, Session)| (id == broker).then_some(*session);
         self.sessions.iter().find_map(of)
@@ -92,7 +98,7 @@ pub struct Mode {
 pub fn mode(state: Option<&EngineState>, brokers: &[BrokerRow]) -> Mode {
     let mode = |text: String, tone, locked| Mode { text, tone, locked };
     let Some(state) = state else {
-        return mode("Mode unknown".into(), Tone::Unknown, true);
+        return mode("Orders unknown".into(), Tone::Unknown, true);
     };
     if state.replaying {
         return mode("Replay".into(), Tone::Normal, true);
@@ -101,11 +107,11 @@ pub fn mode(state: Option<&EngineState>, brokers: &[BrokerRow]) -> Mode {
         let session = state.session(id);
         session.filter(|&session| session != Session::LoggedIn)
     };
-    let to = name(&state.orders_to, brokers);
+    let to = title(&state.orders_to, brokers);
     if state.orders_to != PAPER {
         return match out(&state.orders_to) {
             Some(session) => mode(format!("{to}: {}", session.said()), Tone::Danger, false),
-            None => mode(to.to_owned(), Tone::Normal, false),
+            None => mode(to, Tone::Normal, false),
         };
     }
     // At paper, though you chose another broker.
@@ -115,7 +121,15 @@ pub fn mode(state: Option<&EngineState>, brokers: &[BrokerRow]) -> Mode {
         let why = format!("{to}: {} {}", name(active, brokers), session.said());
         return mode(why, Tone::Warning, false);
     }
-    mode(to.to_owned(), Tone::Normal, false)
+    mode(to, Tone::Normal, false)
+}
+
+/// A choice of where orders go, as the app says it.
+pub fn title(id: &str, brokers: &[BrokerRow]) -> String {
+    match id {
+        PAPER => "Paper trading".into(),
+        _ => name(id, brokers).to_owned(),
+    }
 }
 
 /// A broker's name, or its id until the engine has named it.
@@ -133,6 +147,8 @@ pub struct BrokerRow {
     pub browser_login: bool,
     /// It takes orders.
     pub orders: bool,
+    /// Its orders are not real ones.
+    pub sandbox: bool,
 }
 
 /// The broker that prices come from. It takes no orders yet.
@@ -148,6 +164,7 @@ impl BrokerRow {
                 name: row["name"].as_str()?.to_owned(),
                 browser_login: row["browser_login"].as_bool()?,
                 orders: row["capabilities"]["orders"].as_bool()?,
+                sandbox: row["capabilities"]["sandbox"].as_bool()?,
             })
         });
         rows.collect()
@@ -235,6 +252,7 @@ mod tests {
             name: name.into(),
             browser_login: false,
             orders: true,
+            sandbox: id != "paper",
         };
         vec![row("paper", "Paper"), row("dhan_sandbox", "Dhan sandbox")]
     }
@@ -259,7 +277,7 @@ mod tests {
         };
         use Session::{Expired, NotSetUp};
         for (state, text, tone, locked) in [
-            (None, "Mode unknown", Tone::Unknown, true),
+            (None, "Orders unknown", Tone::Unknown, true),
             (Some(replay), "Replay", Tone::Normal, true),
             (
                 Some(state("dhan_sandbox", dhan, false, on)),
@@ -275,25 +293,25 @@ mod tests {
             ),
             (
                 Some(state("paper", dhan, false, NotSetUp)),
-                "Paper: Dhan sandbox not set up",
+                "Paper trading: Dhan sandbox not set up",
                 Tone::Warning,
                 false,
             ),
             (
                 Some(state("paper", dhan, false, Expired)),
-                "Paper: Dhan sandbox expired",
+                "Paper trading: Dhan sandbox expired",
                 Tone::Warning,
                 false,
             ),
             (
                 Some(state("paper", dhan, true, Expired)),
-                "Paper",
+                "Paper trading",
                 Tone::Normal,
                 false,
             ),
             (
                 Some(state("paper", None, false, on)),
-                "Paper",
+                "Paper trading",
                 Tone::Normal,
                 false,
             ),
@@ -310,13 +328,14 @@ mod tests {
             "name": "Nuvama",
             "session": "expired",
             "browser_login": true,
-            "capabilities": { "live_data": true, "orders": false },
+            "capabilities": { "live_data": true, "orders": false, "sandbox": false },
         }] });
         let nuvama = BrokerRow {
             id: "nuvama".into(),
             name: "Nuvama".into(),
             browser_login: true,
             orders: false,
+            sandbox: false,
         };
         assert_eq!(BrokerRow::read_all(&body), Some(vec![nuvama]));
         assert_eq!(BrokerRow::read_all(&json!({ "data": [{}] })), None);

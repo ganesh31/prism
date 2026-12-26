@@ -1,0 +1,374 @@
+//! The start screen, and going back to it with Switch.
+
+use super::*;
+
+const TITLE: &str = "Where should orders go?";
+const PAPER: &str = "Paper trading";
+const DHAN: &str = "Dhan sandbox";
+
+fn to_dhan() -> (&'static str, &'static str, Option<serde_json::Value>) {
+    settings(json!({ "active": "dhan_sandbox", "paper_mode": false }))
+}
+
+fn to_paper() -> (&'static str, &'static str, Option<serde_json::Value>) {
+    settings(json!({ "paper_mode": true }))
+}
+
+fn ok() -> Answered {
+    reply(200, json!({}))
+}
+
+/// Paper trading, chosen on the start screen some time.
+fn at_paper() -> EngineState {
+    EngineState {
+        paper_mode: true,
+        ..calm()
+    }
+}
+
+/// Dhan was chosen, but can't take orders since the engine started.
+fn fallen(session: Session) -> EngineState {
+    EngineState {
+        orders_to: "paper".into(),
+        ..with_session(at_dhan(), "dhan_sandbox", session)
+    }
+}
+
+impl TestApp {
+    /// Whether the start screen is shown, and not the workspace.
+    fn at_start(&self, cx: &mut TestAppContext) -> bool {
+        let start = self.sees(TITLE, cx);
+        assert_eq!(self.sees("Pop out Watchlist", cx), !start);
+        assert_eq!(self.label("switch", cx).is_some(), !start);
+        assert_eq!(self.label("add-widget", cx).is_some(), !start);
+        start
+    }
+}
+
+#[gpui_kit::test]
+async fn the_app_opens_with_a_choice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    assert!(app.at_start(cx));
+    assert!(!app.sees(PAPER, cx), "the engine has not named its brokers");
+    app.connect(calm(), cx);
+    assert!(app.at_start(cx));
+    assert!(app.sees(PAPER, cx) && app.sees(DHAN, cx));
+    assert!(app.sees("Simulated orders, no broker involved", cx));
+    assert!(app.sees("The broker's test system, no real money", cx));
+    // It takes no orders. And there is nothing to go back to yet.
+    assert!(!app.sees("Nuvama", cx));
+    assert!(!app.sees("Back", cx));
+    // Known from before, but not to be chosen now.
+    app.engine.tell(Status::Reconnecting);
+    app.click(PAPER, cx);
+    app.asks_nothing(cx);
+    assert!(app.at_start(cx));
+}
+
+#[gpui_kit::test]
+async fn the_last_choice_is_marked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    app.connect(calm(), cx);
+    let marked = |app: &TestApp, cx: &mut TestAppContext| {
+        ["mark-paper", "mark-dhan_sandbox"].map(|id| app.label(id, cx))
+    };
+    assert_eq!(marked(&app, cx), [None, None], "nothing was ever chosen");
+    let last = || Some("Last time".to_owned());
+    app.say(at_paper(), cx);
+    assert_eq!(marked(&app, cx), [last(), None]);
+    app.say(fallen(Session::Expired), cx);
+    assert_eq!(marked(&app, cx), [None, last()]);
+    app.say(at_dhan(), cx);
+    // It is a mark, not a preselection.
+    for key in ["enter", "space"] {
+        app.press(key, cx);
+        app.asks_nothing(cx);
+        assert!(app.at_start(cx));
+    }
+}
+
+#[gpui_kit::test]
+async fn choosing_the_last_one_goes_straight_in(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for (state, choice) in [(at_paper(), PAPER), (at_dhan(), DHAN)] {
+        let mut app = open_at_start(dir.path(), cx).await;
+        app.connect(state, cx);
+        app.click(choice, cx);
+        app.asks_nothing(cx);
+        assert!(!app.at_start(cx));
+        assert_eq!(app.label("mode", cx).unwrap(), choice);
+        app.quit(cx);
+    }
+}
+
+#[gpui_kit::test]
+async fn another_choice_goes_in_when_the_engine_says_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for (before, choice, request, after) in [
+        (at_paper(), DHAN, to_dhan(), at_dhan()),
+        (at_dhan(), PAPER, to_paper(), at_paper()),
+        // The first choice of all is saved, though orders go to paper already.
+        (calm(), PAPER, to_paper(), at_paper()),
+    ] {
+        let mut app = open_at_start(dir.path(), cx).await;
+        app.connect(before.clone(), cx);
+        app.click(choice, cx);
+        // Not again, and not another, while the first request is open.
+        app.click(PAPER, cx);
+        app.click(DHAN, cx);
+        app.answers(request, ok(), cx);
+        app.asks_nothing(cx);
+        app.say(before, cx);
+        assert!(app.at_start(cx), "until the engine says so");
+        app.say(after, cx);
+        assert!(!app.at_start(cx));
+        assert_eq!(app.notes(cx), [""; 0]);
+        app.quit(cx);
+    }
+}
+
+#[gpui_kit::test]
+async fn a_broker_that_is_not_logged_in_cannot_be_chosen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for (session, title, fix) in [
+        (
+            Session::Expired,
+            "Dhan sandbox: expired",
+            "Run `prism-engine secrets set dhan_sandbox.access_token`, then start the engine again",
+        ),
+        (
+            Session::NotSetUp,
+            "Dhan sandbox: not set up",
+            "Run `prism-engine secrets set dhan_sandbox.client_id` and `prism-engine secrets set dhan_sandbox.access_token`, then start the engine again",
+        ),
+    ] {
+        let mut app = open_at_start(dir.path(), cx).await;
+        app.connect(fallen(session), cx);
+        assert!(app.at_start(cx), "paper is not what you chose");
+        assert!(app.sees(fix, cx));
+        app.click(title, cx);
+        app.asks_nothing(cx);
+        app.click(PAPER, cx);
+        app.answers(to_paper(), ok(), cx);
+        app.say(with_session(at_paper(), "dhan_sandbox", session), cx);
+        assert!(!app.at_start(cx));
+        app.quit(cx);
+    }
+}
+
+#[gpui_kit::test]
+async fn open_orders_are_asked_about(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    app.connect(at_paper(), cx);
+    let refused = |open| {
+        let body = json!({ "code": "open_orders", "message": "no", "open_orders": open });
+        reply(409, body)
+    };
+    for (open, question) in [
+        (
+            json!(3),
+            "3 orders are open at Paper. They keep running there, but you won't see them here. Switch anyway?",
+        ),
+        (
+            json!(1),
+            "1 order is open at Paper. It keeps running there, but you won't see it here. Switch anyway?",
+        ),
+        (
+            json!(null),
+            "Prism can't tell whether orders are open at Paper. Any that are keep running there, but you won't see them here. Switch anyway?",
+        ),
+    ] {
+        app.click(DHAN, cx);
+        app.answers(to_dhan(), refused(open.clone()), cx);
+        assert_eq!(app.label("question", cx).unwrap(), question);
+        // A key meant for something else is no yes.
+        match open.is_null() {
+            true => app.press("enter", cx),
+            false => app.click("Don't switch", cx),
+        }
+        app.asks_nothing(cx);
+        cx.executor().advance_clock(Duration::from_millis(400));
+        assert_eq!(app.label("question", cx), None);
+        assert!(app.at_start(cx));
+    }
+    app.click(DHAN, cx);
+    app.answers(to_dhan(), refused(json!(3)), cx);
+    app.click("Switch", cx);
+    let mut sure = to_dhan();
+    sure.2.as_mut().unwrap()["confirm"] = json!(true);
+    app.answers(sure, ok(), cx);
+    app.say(at_dhan(), cx);
+    assert!(!app.at_start(cx));
+    assert_eq!(app.notes(cx), [""; 0]);
+}
+
+#[gpui_kit::test]
+async fn a_choice_that_failed_says_why(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    app.connect(at_paper(), cx);
+    let refused = json!({ "code": "not_logged_in", "message": "log in first" });
+    let silent = "No answer from the engine: choose again";
+    for (answer, said) in [
+        (reply(409, refused), "Not changed: log in first"),
+        (Err(link::AskError::NoAnswer), silent),
+        (
+            Err(link::AskError::NotConnected),
+            "Not changed: the engine is not connected",
+        ),
+    ] {
+        app.click(DHAN, cx);
+        app.answers(to_dhan(), answer, cx);
+        assert_eq!(app.notes(cx), [said]);
+        assert!(app.at_start(cx));
+    }
+    // It said yes, and then nothing.
+    app.click(DHAN, cx);
+    app.answers(to_dhan(), ok(), cx);
+    cx.executor().advance_clock(Duration::from_secs(6));
+    assert_eq!(app.notes(cx), [silent]);
+    // It said yes, but Dhan's session ended meanwhile.
+    app.click(DHAN, cx);
+    app.answers(to_dhan(), ok(), cx);
+    app.say(fallen(Session::Expired), cx);
+    assert!(app.at_start(cx));
+    app.click(PAPER, cx);
+    app.answers(to_paper(), ok(), cx);
+}
+
+#[gpui_kit::test]
+async fn a_lost_connection_ends_the_choice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    app.connect(at_paper(), cx);
+    app.click(DHAN, cx);
+    // Whether it was heard is not known. The next status tells.
+    let _unanswered = app.engine.asked().expect("a request");
+    app.engine.tell(Status::Reconnecting);
+    app.draw(cx);
+    app.connect(at_paper(), cx);
+    app.asks_nothing(cx);
+    assert!(app.at_start(cx));
+    app.say(at_dhan(), cx);
+    assert!(app.at_start(cx), "you were not asked again");
+    app.click(DHAN, cx);
+    app.asks_nothing(cx);
+    assert!(!app.at_start(cx));
+    assert_eq!(app.notes(cx), [""; 0]);
+}
+
+#[gpui_kit::test]
+async fn popped_out_windows_wait_for_the_choice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    app.pop_out(Chart, cx);
+    app.quit(cx);
+    // Closed again without a choice.
+    let app = open_at_start(dir.path(), cx).await;
+    assert_eq!(app.popped(Chart, cx), None);
+    app.quit(cx);
+    let mut app = open_at_start(dir.path(), cx).await;
+    assert_eq!(app.shape(cx), DEFAULT);
+    app.connect(at_paper(), cx);
+    assert_eq!(app.popped(Chart, cx), None);
+    app.click(PAPER, cx);
+    assert!(app.popped(Chart, cx).is_some());
+}
+
+#[gpui_kit::test]
+async fn switch_goes_back_to_the_choice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(at_paper(), cx);
+    let chart = app.pop_out(Chart, cx);
+    for back in ["Back", PAPER] {
+        app.click("Switch", cx);
+        assert!(app.at_start(cx));
+        assert_eq!(app.label("mark-paper", cx).unwrap(), "Now");
+        assert_eq!(app.popped(Chart, cx), Some(chart));
+        app.click(back, cx);
+        app.asks_nothing(cx);
+        assert!(!app.at_start(cx));
+    }
+    app.click("Switch", cx);
+    app.click(DHAN, cx);
+    app.answers(to_dhan(), ok(), cx);
+    app.say(at_dhan(), cx);
+    assert!(!app.at_start(cx));
+    assert_eq!(app.label("mode", cx).unwrap(), DHAN);
+    assert_eq!(app.popped(Chart, cx), Some(chart));
+}
+
+#[gpui_kit::test]
+async fn a_replay_locks_switch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    let replay = |state: EngineState| EngineState {
+        orders_to: "replay".into(),
+        replaying: true,
+        ..state
+    };
+    // The choice counts once the replay ends.
+    app.connect(replay(at_paper()), cx);
+    app.click(DHAN, cx);
+    app.answers(to_dhan(), ok(), cx);
+    app.say(replay(at_dhan()), cx);
+    assert!(!app.at_start(cx));
+    assert_eq!(app.label("mode", cx).unwrap(), "Replay");
+    app.click("Switch", cx);
+    assert!(!app.at_start(cx));
+}
+
+#[gpui_kit::test]
+async fn the_bar_says_where_orders_go(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    assert_eq!(app.label("mode", cx).unwrap(), "Orders unknown");
+    app.click("Switch", cx);
+    assert!(!app.at_start(cx), "not while nothing can be chosen");
+    app.connect(at_paper(), cx);
+    assert_eq!(app.label("mode", cx).unwrap(), PAPER);
+    app.say(fallen(Session::NotSetUp), cx);
+    let said = "Paper trading: Dhan sandbox not set up";
+    assert_eq!(app.label("mode", cx).unwrap(), said);
+}
+
+#[gpui_kit::test]
+async fn the_start_screen_reports_no_session(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_at_start(dir.path(), cx).await;
+    app.connect(at_dhan(), cx);
+    app.say(with_session(at_dhan(), "nuvama", Session::Expired), cx);
+    app.say(
+        with_session(at_dhan(), "dhan_sandbox", Session::Expired),
+        cx,
+    );
+    assert_eq!(app.notes(cx), [""; 0], "the choices say it");
+}
+
+#[gpui_kit::test]
+async fn the_start_screen_fits_a_small_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(at_paper(), cx);
+    app.click("Switch", cx);
+    for width in [480., 1200.] {
+        app.resize(width, cx);
+        let ids = [
+            "engine-status",
+            "kill-switch",
+            "choose-paper",
+            "choose-dhan_sandbox",
+            "back",
+        ];
+        app.all_fit(&ids, cx);
+        cx.update_window(app.window, |_, window, _| {
+            let bottom = window.viewport_size().height;
+            assert!(window.find("back").bounds().bottom() <= bottom);
+        })
+        .unwrap();
+    }
+}

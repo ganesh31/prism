@@ -1,11 +1,11 @@
 //! The bar at the top of the main window (docs/SPEC.md, Desktop app): the
-//! engine, live prices, the mode and the menu that adds widgets.
+//! engine, live prices, where orders go, the kill switch and the menu that adds
+//! widgets.
 //!
 //! It shows only what the engine said. A click sends a request, and the bar
 //! changes when the engine reports the change.
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui_kit::base::h_flex;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -20,21 +20,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, WeakEntity, Window, div, px,
+    Subscription, WeakEntity, Window, div, px,
 };
-use reqwest::Method;
-use serde_json::{Value, json};
 
 use crate::engine::{self, Engine, EngineEvent};
 use crate::kill_switch;
 use crate::kind::WidgetKind;
-use crate::link::{AskError, Status};
+use crate::link::Status;
 use crate::prices::Prices;
 use crate::state::{self, BrokerRow, Session, Tone};
 use crate::workspace::Workspace;
 
-/// The engine may hold a switch back for over 10 s.
-const SWITCH_WAIT: Duration = Duration::from_secs(20);
 /// Below this width the engine's status is its dot,
 const ENGINE_TEXT: Pixels = px(1000.);
 /// and below this "Add widget" is its icon.
@@ -42,8 +38,9 @@ pub const WIDGET_TEXT: Pixels = px(800.);
 
 pub struct Bar {
     workspace: WeakEntity<Workspace>,
-    /// A change of mode the engine has not answered.
-    switching: Option<Task<()>>,
+    /// You are past the start screen. On it, the bar has only the engine and
+    /// the kill switch.
+    inside: bool,
     prices: Entity<Prices>,
     _subscriptions: Vec<Subscription>,
 }
@@ -58,12 +55,15 @@ impl Bar {
         let engine = engine::the(cx);
         Self {
             workspace,
-            switching: None,
+            inside: false,
             prices,
             _subscriptions: vec![
                 cx.observe(&engine, |_, _, cx| cx.notify()),
-                cx.subscribe_in(&engine, window, |_, engine, event, window, cx| {
-                    if let Some(said) = told(engine.read(cx), event) {
+                cx.subscribe_in(&engine, window, |this, engine, event, window, cx| {
+                    let said = told(engine.read(cx), event);
+                    // The start screen shows the sessions itself.
+                    let shown = *event == EngineEvent::KillSwitchLost || this.inside;
+                    if let Some(said) = said.filter(|_| shown) {
                         notify(window, cx, said);
                     }
                 }),
@@ -71,52 +71,8 @@ impl Bar {
         }
     }
 
-    /// Asks the engine to send orders elsewhere. It refuses while orders are
-    /// open, and then you are asked.
-    fn switch(&mut self, to: Value, sure: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let engine = engine::the(cx);
-        let engine = engine.read(cx);
-        let Some(from) = engine.state().map(|state| state.orders_to.clone()) else {
-            return notify(window, cx, "Mode not changed: the engine is not connected");
-        };
-        let from = state::name(&from, engine.brokers()).to_owned();
-        let mut body = json!({ "broker": to });
-        if sure {
-            body["confirm"] = json!(true);
-        }
-        let answered = engine.ask(Method::PUT, "/api/v1/settings", Some(body), SWITCH_WAIT);
-        self.switching = Some(cx.spawn_in(window, async move |this, cx| {
-            let answered = answered.await;
-            this.update_in(cx, |this, window, cx| {
-                this.switching = None;
-                cx.notify();
-                match answered {
-                    Ok(reply) if reply.status == 200 => {}
-                    Ok(reply) if reply.body["code"] == "open_orders" && !sure => {
-                        let text = open_orders(reply.body["open_orders"].as_u64(), &from);
-                        let this = cx.entity();
-                        let switch = move |window: &mut Window, cx: &mut App| {
-                            this.update(cx, |this, cx| this.switch(to.clone(), true, window, cx));
-                        };
-                        let no = Answer::new("Don't switch", |_, _| {});
-                        ask(text, no, Answer::new("Switch", switch), window, cx);
-                    }
-                    Ok(reply) => {
-                        let why = reply.body["message"]
-                            .as_str()
-                            .unwrap_or("the engine refused");
-                        notify(window, cx, format!("Mode not changed: {why}"));
-                    }
-                    Err(AskError::NoAnswer) => {
-                        notify(window, cx, "No answer from the engine: check the mode");
-                    }
-                    Err(AskError::NotConnected) => {
-                        notify(window, cx, "Mode not changed: the engine is not connected");
-                    }
-                }
-            })
-            .ok();
-        }));
+    pub fn set_inside(&mut self, inside: bool, cx: &mut Context<Self>) {
+        self.inside = inside;
         cx.notify();
     }
 
@@ -158,62 +114,32 @@ impl Bar {
             .into_any_element()
     }
 
-    /// Where orders go, and the menu to change it.
-    fn mode(&self, engine: &Engine, cx: &Context<Self>) -> impl IntoElement + use<> {
+    /// Where orders go, and the way back to the start screen.
+    fn mode(&self, engine: &Engine, cx: &App) -> impl IntoElement + use<> {
         let mode = state::mode(engine.state(), engine.brokers());
-        let this = cx.weak_entity();
-        Button::new("mode")
-            .label(mode.text.clone())
-            .accessibility_label(mode.text)
-            .small()
+        let theme = cx.theme();
+        let colour = match mode.tone {
+            Tone::Normal => theme.foreground,
+            Tone::Unknown => theme.muted_foreground,
+            Tone::Warning => theme.warning,
+            Tone::Danger => theme.danger,
+        };
+        let workspace = self.workspace.clone();
+        let switch = Button::new("switch")
+            .label("Switch")
+            .xsmall()
             .flex_none()
-            .dropdown_caret(!mode.locked)
-            .map(|button| match mode.tone {
-                Tone::Normal | Tone::Unknown => button,
-                Tone::Warning => button.warning(),
-                Tone::Danger => button.danger(),
-            })
+            .disabled(mode.locked)
             .when(engine.state().is_some_and(|state| state.replaying), |b| {
                 b.tooltip("Stop the replay to change this")
             })
-            .disabled(mode.locked || self.switching.is_some())
-            .dropdown_menu(move |menu, _, cx| {
-                let engine = engine::the(cx);
-                let engine = engine.read(cx);
-                let Some(state) = engine.state() else {
-                    return menu;
-                };
-                let brokers = engine.brokers().iter().filter(|row| row.orders);
-                brokers.fold(menu, |menu, row| {
-                    let paper = row.id == state::PAPER;
-                    // At paper for want of a broker, paper is not yet chosen.
-                    let chosen = state.orders_to == row.id
-                        && (!paper || state.paper_mode || state.active.is_none());
-                    let session = state.session(&row.id);
-                    let text = match session {
-                        Some(Session::LoggedIn) => row.name.clone(),
-                        Some(session) => format!("{}: {}", row.name, session.said()),
-                        None => format!("{}: unknown", row.name),
-                    };
-                    let to = match paper {
-                        true => json!({ "paper_mode": true }),
-                        false => json!({ "active": row.id, "paper_mode": false }),
-                    };
-                    let this = this.clone();
-                    menu.item(
-                        PopupMenuItem::new(text)
-                            .checked(chosen)
-                            .disabled(session != Some(Session::LoggedIn))
-                            .on_click(move |_, window, cx| {
-                                if !chosen {
-                                    let to = to.clone();
-                                    this.update(cx, |this, cx| this.switch(to, false, window, cx))
-                                        .ok();
-                                }
-                            }),
-                    )
-                })
-            })
+            .on_click(move |_, _, cx| {
+                workspace.update(cx, |this, cx| this.switch(cx)).ok();
+            });
+        let text = div()
+            .text_color(colour)
+            .child(said_plain("mode", mode.text));
+        h_flex().flex_none().gap_2().child(text).child(switch)
     }
 
     fn add_widget(&self, wide: bool) -> impl IntoElement {
@@ -254,9 +180,10 @@ impl Render for Bar {
         let width = window.viewport_size().width;
         let (engine_text, widget_text) = (width >= ENGINE_TEXT, width >= WIDGET_TEXT);
         let the = engine::the(cx);
-        let engine_part = self.engine(engine_text, &the, cx);
+        // Without the rest there is always room.
+        let engine_part = self.engine(engine_text || !self.inside, &the, cx);
         let engine = the.read(cx);
-        let mode = self.mode(engine, cx);
+        let mode = self.inside.then(|| self.mode(engine, cx));
         let kill_switch = kill_switch_button(engine);
         h_flex()
             .w_full()
@@ -269,11 +196,11 @@ impl Render for Bar {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(engine_part)
-            .child(self.prices.clone())
+            .when(self.inside, |bar| bar.child(self.prices.clone()))
             .child(div().flex_1())
-            .child(mode)
+            .children(mode)
             .child(kill_switch)
-            .child(self.add_widget(widget_text))
+            .when(self.inside, |bar| bar.child(self.add_widget(widget_text)))
     }
 }
 
@@ -339,29 +266,30 @@ pub fn said(
 }
 
 /// A text that tests can find.
-pub fn said_plain(id: &'static str, text: &'static str) -> AnyElement {
+pub fn said_plain(id: impl Into<gpui_kit::ElementId>, text: impl Into<SharedString>) -> AnyElement {
+    let text = text.into();
     let part = div().id(id);
     #[cfg(test)]
     let part = gpui_kit::TestSupportExt::test_support(part);
     part.text_sm()
-        .aria_label(text)
+        .aria_label(text.clone())
         .child(text)
         .into_any_element()
 }
 
-/// How to set up a broker. The app can't take its keys yet (P-42).
+/// How to get a broker logged in that has no login page, or no keys. The app
+/// can't take them yet (P-42).
 pub fn set_up(row: &BrokerRow, session: Session) -> Option<String> {
-    let (one, two) = match row.id.as_str() {
-        "nuvama" => ("api_key", "api_secret"),
-        "dhan_sandbox" => ("client_id", "access_token"),
+    let secrets: &[&str] = match (row.id.as_str(), session) {
+        ("nuvama", Session::NotSetUp) => &["api_key", "api_secret"],
+        ("dhan_sandbox", Session::NotSetUp) => &["client_id", "access_token"],
+        ("dhan_sandbox", Session::Expired) => &["access_token"],
         _ => return None,
     };
-    let id = &row.id;
-    (session == Session::NotSetUp).then(|| {
-        format!(
-            "Run `prism-engine secrets set {id}.{one}` and `prism-engine secrets set {id}.{two}`, then start the engine again"
-        )
-    })
+    let secrets = secrets.iter();
+    let commands = secrets.map(|name| format!("`prism-engine secrets set {}.{name}`", row.id));
+    let commands = commands.collect::<Vec<_>>().join(" and ");
+    Some(format!("Run {commands}, then start the engine again"))
 }
 
 /// What to say about an event, if it is about something you use.
@@ -383,17 +311,6 @@ fn told(engine: &Engine, event: &EngineEvent) -> Option<String> {
         }
     };
     Some(said)
-}
-
-fn open_orders(open: Option<u64>, at: &str) -> String {
-    let them = "keep running there, but you won't see them here. Switch anyway?";
-    match open {
-        Some(1) => format!(
-            "1 order is open at {at}. It keeps running there, but you won't see it here. Switch anyway?"
-        ),
-        Some(open) => format!("{open} orders are open at {at}. They {them}"),
-        None => format!("Prism can't tell whether orders are open at {at}. Any that are {them}"),
-    }
 }
 
 /// Says that something needs a look. Stays until it is closed.

@@ -22,6 +22,7 @@ use crate::state::{BrokerRow, EngineState, Session};
 
 mod kill_switch;
 mod prices;
+mod start;
 
 const DEFAULT: &str = "h[(watchlist*) v[(chart*) (orders* positions trades)]]";
 
@@ -65,7 +66,14 @@ fn link(cx: &mut TestAppContext) -> Link {
     }
 }
 
+/// The app past its start screen, without a choice or an engine.
 async fn open_app(dir: &Path, cx: &mut TestAppContext) -> TestApp {
+    let app = open_at_start(dir, cx).await;
+    app.act(cx, |w, _, cx| w.go_in(cx));
+    app
+}
+
+async fn open_at_start(dir: &Path, cx: &mut TestAppContext) -> TestApp {
     let engine = link(cx);
     open_linked(dir, engine, cx).await
 }
@@ -913,7 +921,7 @@ fn brokers() -> serde_json::Value {
             "broker": id,
             "name": name,
             "browser_login": browser,
-            "capabilities": { "orders": orders },
+            "capabilities": { "orders": orders, "sandbox": id == "dhan_sandbox" },
         })
     };
     json!({ "data": [
@@ -1162,173 +1170,6 @@ fn settings(broker: serde_json::Value) -> (&'static str, &'static str, Option<se
 }
 
 #[gpui_kit::test]
-async fn the_menu_switches_the_mode(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = open_app(dir.path(), cx).await;
-    assert_eq!(app.label("mode", cx).unwrap(), "Mode unknown");
-    app.connect(calm(), cx);
-    app.click("Paper", cx);
-    app.click("Dhan sandbox", cx);
-    // Not again while the first request is open.
-    app.click("Paper", cx);
-    assert!(!app.sees("Dhan sandbox", cx));
-    let dhan = settings(json!({ "active": "dhan_sandbox", "paper_mode": false }));
-    app.answers(dhan, reply(200, json!({})), cx);
-    assert_eq!(
-        app.label("mode", cx).unwrap(),
-        "Paper",
-        "until the engine says so"
-    );
-    app.say(at_dhan(), cx);
-    assert_eq!(app.label("mode", cx).unwrap(), "Dhan sandbox");
-
-    app.click("Dhan sandbox", cx);
-    app.click("Paper", cx);
-    app.answers(
-        settings(json!({ "paper_mode": true })),
-        reply(200, json!({})),
-        cx,
-    );
-    assert_eq!(app.notes(cx), [""; 0]);
-}
-
-#[gpui_kit::test]
-async fn the_choice_already_made_sends_nothing(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = open_app(dir.path(), cx).await;
-    app.connect(calm(), cx);
-    app.click("Paper", cx);
-    let choose_paper = |app: &TestApp, cx: &mut TestAppContext| {
-        cx.update_window(app.window, |_, window, cx| {
-            // The button of the same name comes first.
-            let paper = window.find_all_by_label("Paper").pop().unwrap();
-            click(window, paper.bounds().center(), cx);
-        })
-        .unwrap();
-        app.draw(cx);
-    };
-    choose_paper(&app, cx);
-    app.asks_nothing(cx);
-
-    // At paper only because Dhan can't take orders: paper is still a choice.
-    let mut fallen = with_session(at_dhan(), "dhan_sandbox", Session::NotSetUp);
-    fallen.orders_to = "paper".into();
-    app.say(fallen, cx);
-    app.click("Paper: Dhan sandbox not set up", cx);
-    app.click("Paper", cx);
-    app.answers(
-        settings(json!({ "paper_mode": true })),
-        reply(200, json!({})),
-        cx,
-    );
-}
-
-#[gpui_kit::test]
-async fn a_broker_that_is_not_logged_in_cannot_be_chosen(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = open_app(dir.path(), cx).await;
-    app.connect(with_session(calm(), "dhan_sandbox", Session::Expired), cx);
-    app.click("Paper", cx);
-    cx.update_window(app.window, |_, window, cx| {
-        let same = window.find_all_by_label("Dhan sandbox: expired");
-        // The other one is its status in the bar.
-        let item = same.last().unwrap().bounds();
-        click(window, item.center(), cx);
-    })
-    .unwrap();
-    app.asks_nothing(cx);
-    // Nuvama takes no orders, so it is only in the bar.
-    assert!(!app.sees("Nuvama", cx));
-}
-
-#[gpui_kit::test]
-async fn a_replay_locks_the_mode(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = open_app(dir.path(), cx).await;
-    let replay = EngineState {
-        orders_to: "replay".into(),
-        replaying: true,
-        ..calm()
-    };
-    app.connect(replay, cx);
-    app.click("Replay", cx);
-    assert!(!app.sees("Paper", cx));
-}
-
-#[gpui_kit::test]
-async fn open_orders_are_asked_about(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = open_app(dir.path(), cx).await;
-    app.connect(calm(), cx);
-    let refused = |open| {
-        reply(
-            409,
-            json!({ "code": "open_orders", "message": "no", "open_orders": open }),
-        )
-    };
-    let dhan = json!({ "active": "dhan_sandbox", "paper_mode": false });
-    for (open, question) in [
-        (
-            json!(3),
-            "3 orders are open at Paper. They keep running there, but you won't see them here. Switch anyway?",
-        ),
-        (
-            json!(1),
-            "1 order is open at Paper. It keeps running there, but you won't see it here. Switch anyway?",
-        ),
-        (
-            json!(null),
-            "Prism can't tell whether orders are open at Paper. Any that are keep running there, but you won't see them here. Switch anyway?",
-        ),
-    ] {
-        app.click("Paper", cx);
-        app.click("Dhan sandbox", cx);
-        app.answers(settings(dhan.clone()), refused(open.clone()), cx);
-        assert_eq!(app.label("question", cx).unwrap(), question);
-        // A key meant for something else is no yes.
-        match open.is_null() {
-            true => app.press("enter", cx),
-            false => app.click("Don't switch", cx),
-        }
-        app.asks_nothing(cx);
-        assert_eq!(app.label("question", cx), None);
-    }
-    app.click("Paper", cx);
-    app.click("Dhan sandbox", cx);
-    app.answers(settings(dhan.clone()), refused(json!(3)), cx);
-    app.click("Switch", cx);
-    let mut sure = settings(dhan);
-    sure.2.as_mut().unwrap()["confirm"] = json!(true);
-    app.answers(sure, reply(200, json!({})), cx);
-    assert_eq!(app.notes(cx), [""; 0]);
-}
-
-#[gpui_kit::test]
-async fn a_refused_switch_says_why(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = open_app(dir.path(), cx).await;
-    app.connect(calm(), cx);
-    let refused = json!({ "code": "not_logged_in", "message": "log in first" });
-    for (answer, said) in [
-        (reply(409, refused), "Mode not changed: log in first"),
-        (
-            Err(link::AskError::NoAnswer),
-            "No answer from the engine: check the mode",
-        ),
-        (
-            Err(link::AskError::NotConnected),
-            "Mode not changed: the engine is not connected",
-        ),
-    ] {
-        app.click("Paper", cx);
-        app.click("Dhan sandbox", cx);
-        let dhan = settings(json!({ "active": "dhan_sandbox", "paper_mode": false }));
-        app.answers(dhan, answer, cx);
-        assert_eq!(app.notes(cx), [said]);
-    }
-}
-
-#[gpui_kit::test]
 async fn only_a_session_you_use_is_reported(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path(), cx).await;
@@ -1387,14 +1228,17 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
     app.connect(with_session(long, "nuvama", Session::Expired), cx);
     for width in [480., 700., 900., 1200., 1600.] {
         app.resize(width, cx);
-        app.all_fit(&["mode", "prices", "kill-switch", "add-widget"], cx);
+        app.all_fit(
+            &["mode", "switch", "prices", "kill-switch", "add-widget"],
+            cx,
+        );
         assert_eq!(app.label("prices", cx).unwrap(), "No live prices");
     }
     for shown in [&["log-in"][..], &["open-login", "cancel-login"]] {
         for width in [480., 700., 900., 1200., 1600.] {
             app.resize(width, cx);
             app.all_fit(
-                &[&["mode", "kill-switch", "add-widget"], shown].concat(),
+                &[&["mode", "switch", "kill-switch", "add-widget"], shown].concat(),
                 cx,
             );
         }
@@ -1406,7 +1250,16 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
         .tell(Status::NotRunning("the disk is full ".repeat(9)));
     for width in [480., 700., 900., 1200., 1600.] {
         app.resize(width, cx);
-        app.all_fit(&["mode", "kill-switch", "start-engine", "add-widget"], cx);
+        app.all_fit(
+            &[
+                "mode",
+                "switch",
+                "kill-switch",
+                "start-engine",
+                "add-widget",
+            ],
+            cx,
+        );
     }
 }
 
