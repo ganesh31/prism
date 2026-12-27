@@ -40,6 +40,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop
@@ -47,3 +49,9 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libx11-xcb-dev
       - run: cargo build
+      - run: cargo test
+      # The same code everywhere but for a few lines, so one system is enough.
+      - if: runner.os == 'Linux'
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings

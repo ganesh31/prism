@@ -91,3 +91,25 @@ _Avoid_: Session, calendar day
 **Sandbox**:
 A broker's test environment that accepts orders with test credentials and never trades real money.
 _Avoid_: Test mode, demo account
+
+## App
+
+**Workspace**:
+Everything the app shows below the bar: the widgets, how they are arranged, and the windows they are popped out into.
+_Avoid_: Fixed layout, dashboard
+
+**Widget**:
+One self-contained part of the workspace, such as a chart or the positions, which can be moved, popped out and set up on its own.
+_Avoid_: Panel, pane, view
+
+**Pop out**:
+Moving a widget into a window of its own; closing that window puts it back.
+_Avoid_: Detach, undock, float
+
+**Link colour**:
+The colour that ties widgets together, so that choosing a symbol in one changes the others of that colour.
+_Avoid_: Channel, group, sync
+
+**Order pad**:
+The one form in the app where an order is filled in and sent; the mini ticket is the MVP's.
+_Avoid_: Order window, order entry

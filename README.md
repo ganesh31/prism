@@ -53,8 +53,8 @@ cargo run -p prism-engine
 The engine needs the OS keychain (macOS Keychain, Windows Credential
 Manager, or a Secret Service keyring such as GNOME Keyring on Linux) and
 refuses to start without one. On first run it creates a random local API key
-there, under service `prism`, account `engine.api_key`; the desktop app reads
-the same entry. To call the API by hand on Linux:
+there, under service `prism`, account `engine.api_key`; the desktop app will
+read the same entry. To call the API by hand on Linux:
 
 ```sh
 KEY=$(secret-tool lookup service prism username engine.api_key)
@@ -111,7 +111,10 @@ cd apps/desktop
 cargo run
 ```
 
-It connects to `http://127.0.0.1:5005`; set `PRISM_ENGINE_URL` to change that.
+It is a workspace of widgets: drag them by their titles, pop them out into their
+own windows, add more from the menu at the top right. The arrangement is saved
+in `layout.json`, next to `prism.db`; `--data-dir <dir>` puts it elsewhere. The
+widgets are still placeholders and the app does not talk to the engine yet.
 
 Installers arrive with the first release.
 
@@ -121,7 +124,7 @@ Installers arrive with the first release.
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-(cd apps/desktop && cargo build)
+(cd apps/desktop && cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test && cargo build)
 ```
 
 ## License

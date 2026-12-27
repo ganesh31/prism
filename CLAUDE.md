@@ -33,7 +33,7 @@ to build) and `docs/TICKETS.md` (in what order) before changing anything.
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-(cd apps/desktop && cargo build)
+(cd apps/desktop && cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test && cargo build)
 ```
 
 Tests are unit tests only (per the spec). Broker adapters are tested against
