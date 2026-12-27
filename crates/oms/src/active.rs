@@ -14,6 +14,7 @@ use prism_broker::{BrokerPlugin, ExecutionBroker, Registry, SessionStatus};
 use prism_core::SettingsSection;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio::sync::watch;
 
 /// The `broker` settings row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +70,8 @@ pub struct ActiveBroker {
     /// broker is logged out; that fallback is never saved.
     saved: BrokerSettings,
     save: Option<SaveFn>,
+    /// `saved`, for those that cannot wait while a switch is made.
+    choices: watch::Sender<BrokerSettings>,
 }
 
 impl ActiveBroker {
@@ -77,6 +80,7 @@ impl ActiveBroker {
     pub fn restore(registry: Registry, saved: BrokerSettings, oms: &Oms) -> Self {
         let me = Self {
             registry,
+            choices: watch::Sender::new(saved.clone()),
             saved,
             save: None,
         };
@@ -91,6 +95,11 @@ impl ActiveBroker {
     ) -> Self {
         self.save = Some(Box::new(save));
         self
+    }
+
+    /// The choice now and from now on, also one that could not be saved.
+    pub fn choices(&self) -> watch::Receiver<BrokerSettings> {
+        self.choices.subscribe()
     }
 
     /// The choice as saved.
@@ -161,6 +170,7 @@ impl ActiveBroker {
     pub fn set(&mut self, next: BrokerSettings, oms: &Oms) -> Result<Switch, ActiveError> {
         self.saved = next;
         let switch = self.apply(oms);
+        self.choices.send_replace(self.saved.clone());
         self.persist()?;
         Ok(switch)
     }
@@ -471,6 +481,28 @@ mod tests {
 
         set(&mut active, &paper_mode(false), &w.oms).unwrap();
         assert_eq!(w.oms.broker().id(), "other");
+    }
+
+    #[test]
+    fn a_choice_is_announced() {
+        let w = world();
+        let saved = BrokerSettings {
+            active: Some("sandbox".into()),
+            paper_mode: false,
+        };
+        let mut active = ActiveBroker::restore(w.registry.clone(), saved.clone(), &w.oms)
+            .with_saver(|_| Err("the disk is full".into()));
+        let choices = active.choices();
+        assert_eq!(*choices.borrow(), saved);
+
+        // In force although it is not saved.
+        let next = active.check(&paper_mode(true)).unwrap();
+        assert!(matches!(
+            active.set(next, &w.oms),
+            Err(ActiveError::Save(_))
+        ));
+        assert!(choices.borrow().paper_mode);
+        assert_eq!(choices.borrow().active.as_deref(), Some("sandbox"));
     }
 
     #[test]

@@ -7,13 +7,13 @@ use gpui_kit::{
 };
 
 use crate::layout::Frame;
-use crate::place;
 use crate::widget::Widget;
 use crate::workspace::Workspace;
+use crate::{engine, kill_switch, place};
 
 struct PopOut {
     widget: Entity<Widget>,
-    _moved: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 /// Opens the window. Closing it puts the widget back in the workspace.
@@ -57,7 +57,8 @@ impl PopOut {
         });
         Self {
             widget,
-            _moved: moved,
+            // For the strip.
+            _subscriptions: [moved, cx.observe(&engine::the(cx), |_, _, cx| cx.notify())],
         }
     }
 }
@@ -66,8 +67,11 @@ impl Render for PopOut {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .flex()
+            .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.widget.clone())
+            .children(kill_switch::strip(cx))
+            .child(div().flex_1().min_h_0().child(self.widget.clone()))
     }
 }

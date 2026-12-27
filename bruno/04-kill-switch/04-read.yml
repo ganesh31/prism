@@ -20,6 +20,8 @@ runtime:
     - expression: res.body.halted
       operator: eq
       value: "false"
+    - expression: res.body.halts
+      operator: isNumber
 
 settings:
   encodeUrl: true

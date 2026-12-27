@@ -6,6 +6,12 @@ Prism is logged in to one **active broker** at a time, as OpenAlgo is: changing 
 
 The Dhan sandbox has no market data and Nuvama may not take orders in the MVP, so Nuvama is the data source in every mode and runs alongside the active broker. In Phase 2 the active broker supplies its own data, and Nuvama becomes an active broker like any other.
 
+The app does not show Nuvama as a second broker meanwhile: it says only whether there are live prices, with Nuvama's login beside it.
+
+## Choosing at the start
+
+You choose where orders go on a start screen each time the app opens, paper trading or an order broker, and go back there to change it (26 Dec 2026). OpenAlgo asks for a broker in the same way, but keeps paper as a switch in its top bar, since paper there needs a broker's login for its prices. We offer paper as one of the choices because Prism has no live orders yet and paper's prices come from Nuvama whatever you choose. A first version had a list of brokers and a mode menu in the bar; it made one choice look like several. When live brokers arrive and bring their own data (Phase 2), look at this again.
+
 ## Session isolation
 
 Nothing from one broker session is read, written or counted by another; a session is one plugin's login and account, and paper, Dhan sandbox and live Dhan are each a separate session.

@@ -48,6 +48,8 @@ struct AppState {
     /// Read and changed through the settings API; async because a switch
     /// first counts the orders it would leave behind.
     active: tokio::sync::Mutex<ActiveBroker>,
+    /// The choice in `active`, without waiting for a switch.
+    choice: tokio::sync::watch::Receiver<BrokerSettings>,
     /// Saves the risk limits.
     store: prism_store::Store,
     api_key: SecretString,
@@ -320,6 +322,7 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         oms,
         symbols,
+        choice: active.choices(),
         active: tokio::sync::Mutex::new(active),
         store,
         api_key,
@@ -662,13 +665,16 @@ async fn kill_switch_state(State(st): State<Shared>, headers: HeaderMap) -> impl
 }
 
 fn halted(st: &AppState) -> orders::Answer {
-    let body = json!({ "status": "success", "halted": st.oms.is_halted() });
+    let switch = st.oms.kill_switch();
+    let body = json!({ "status": "success", "halted": switch.halted, "halts": switch.halts });
     (StatusCode::OK, Json(body))
 }
 
 #[derive(Deserialize)]
 struct KillBody {
     halt: bool,
+    /// With `halt` false: the `halts` of the status that was looked at.
+    halts: Option<u64>,
 }
 
 async fn kill_switch(
@@ -680,10 +686,18 @@ async fn kill_switch(
         Ok(b) => b,
         Err(refused) => return refused,
     };
-    if b.halt {
-        st.oms.halt()
-    } else {
-        st.oms.resume()
+    match (b.halt, b.halts) {
+        (true, _) => st.oms.halt(),
+        (false, None) => st.oms.resume(),
+        (false, Some(seen)) => {
+            if !st.oms.resume_after(seen) {
+                return error(
+                    StatusCode::CONFLICT,
+                    "halted_again",
+                    "it was turned on again since",
+                );
+            }
+        }
     }
     halted(&st)
 }
@@ -726,15 +740,12 @@ mod tests {
         let paper = replay::tests::paper();
         let oms = Oms::new(paper.clone(), RiskLimits::default());
         let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
-        let active = tokio::sync::Mutex::new(ActiveBroker::restore(
-            registry.clone(),
-            BrokerSettings::default(),
-            &oms,
-        ));
+        let active = ActiveBroker::restore(registry.clone(), BrokerSettings::default(), &oms);
         AppState {
             oms,
             symbols: Symbols::default(),
-            active,
+            choice: active.choices(),
+            active: tokio::sync::Mutex::new(active),
             store: prism_store::Store::open_in_memory().unwrap(),
             api_key: SecretString::from(key),
             secrets: Arc::new(MemoryStore::default()),
