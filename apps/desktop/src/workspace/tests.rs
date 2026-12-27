@@ -8,11 +8,13 @@ use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, Window};
 use prism_core::{Exchange, InstrumentKey};
 use serde_json::json;
+use tokio::sync::{mpsc, watch};
 
 use super::*;
 use crate::kind::LinkColour;
 use crate::kind::WidgetKind::*;
 use crate::layout::WindowState;
+use crate::link::{self, Command, Wanted};
 
 const DEFAULT: &str = "h[(watchlist*) v[(chart*) (orders* positions trades)]]";
 
@@ -20,9 +22,34 @@ const DEFAULT: &str = "h[(watchlist*) v[(chart*) (orders* positions trades)]]";
 struct TestApp {
     window: AnyWindowHandle,
     workspace: Entity<Workspace>,
+    engine: Link,
+}
+
+/// The other end of the app's link to the engine.
+struct Link {
+    commands: mpsc::UnboundedReceiver<Command>,
+    wanted: watch::Receiver<Wanted>,
+    status: mpsc::UnboundedSender<Status>,
+}
+
+fn link(cx: &mut TestAppContext) -> Link {
+    let (commands_tx, commands) = mpsc::unbounded_channel();
+    let (wanted_tx, wanted) = watch::channel(Wanted::new());
+    let (status, status_rx) = mpsc::unbounded_channel();
+    cx.update(|cx| engine::attach(commands_tx, wanted_tx, status_rx, cx));
+    Link {
+        commands,
+        wanted,
+        status,
+    }
 }
 
 async fn open_app(dir: &Path, cx: &mut TestAppContext) -> TestApp {
+    let engine = link(cx);
+    open_linked(dir, engine, cx).await
+}
+
+async fn open_linked(dir: &Path, engine: Link, cx: &mut TestAppContext) -> TestApp {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::widget::register(cx);
@@ -30,7 +57,11 @@ async fn open_app(dir: &Path, cx: &mut TestAppContext) -> TestApp {
     });
     let task = cx.update(|cx| open(dir.to_path_buf(), cx));
     let (window, workspace) = task.await.unwrap();
-    let app = TestApp { window, workspace };
+    let app = TestApp {
+        window,
+        workspace,
+        engine,
+    };
     app.draw(cx);
     app
 }
@@ -653,7 +684,7 @@ fn symbol(widget: &Entity<Widget>, cx: &TestAppContext) -> Option<InstrumentKey>
     widget.read_with(cx, |w, cx| w.symbol(cx))
 }
 
-fn link(widget: &Entity<Widget>, colour: Option<LinkColour>, cx: &mut TestAppContext) {
+fn link_to(widget: &Entity<Widget>, colour: Option<LinkColour>, cx: &mut TestAppContext) {
     widget.update(cx, |w, cx| w.set_link(colour, cx));
     cx.run_until_parked();
 }
@@ -665,7 +696,7 @@ impl TestApp {
         let chart = self
             .workspace
             .read_with(cx, |w, cx| w.widgets(cx).pop().unwrap());
-        link(&chart, colour, cx);
+        link_to(&chart, colour, cx);
         chart
     }
 
@@ -728,11 +759,11 @@ async fn joining_a_colour_takes_its_symbol(cx: &mut TestAppContext) {
     app.choose("TCS", cx);
     let own = app.chart(None, cx);
     own.update(cx, |w, cx| w.choose(key("INFY"), cx));
-    link(&own, Some(LinkColour::Blue), cx);
+    link_to(&own, Some(LinkColour::Blue), cx);
     assert_eq!(symbol(&own, cx), Some(key("TCS")));
 
     // A colour nobody has chosen a symbol for takes the widget's.
-    link(&own, Some(LinkColour::Green), cx);
+    link_to(&own, Some(LinkColour::Green), cx);
     assert_eq!(symbol(&own, cx), Some(key("TCS")));
     let other = app.chart(Some(LinkColour::Green), cx);
     assert_eq!(symbol(&other, cx), Some(key("TCS")));
@@ -744,7 +775,7 @@ async fn leaving_a_colour_keeps_the_symbol(cx: &mut TestAppContext) {
     let app = open_app(dir.path(), cx).await;
     let chart = app.widget(Chart, cx);
     app.choose("TCS", cx);
-    link(&chart, None, cx);
+    link_to(&chart, None, cx);
     app.choose("INFY", cx);
     assert_eq!(symbol(&chart, cx), Some(key("TCS")));
 }
@@ -810,4 +841,145 @@ async fn orders_have_no_colour(cx: &mut TestAppContext) {
         assert!(window.try_find("link-colour").is_none());
     })
     .unwrap();
+}
+
+/// What the bar says of the engine, and whether it offers to start it.
+fn bar(app: &TestApp, cx: &mut TestAppContext) -> (String, bool) {
+    app.draw(cx);
+    cx.update_window(app.window, |_, window, _| {
+        let said = window.find("engine-status").label().unwrap().to_string();
+        (said, window.try_find("start-engine").is_some())
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn the_bar_shows_the_engine(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    assert_eq!(bar(&app, cx), ("Engine starting".into(), false));
+    for (status, said) in [
+        (Status::Connected, "Engine connected"),
+        (Status::Reconnecting, "Reconnecting"),
+    ] {
+        app.engine.status.send(status).unwrap();
+        assert_eq!(bar(&app, cx), (said.into(), false));
+    }
+    let why = "the disk is full, and this reason is so long that it does not fit the bar ";
+    let why = why.repeat(5);
+    app.engine
+        .status
+        .send(Status::NotRunning(why.clone()))
+        .unwrap();
+    assert_eq!(bar(&app, cx), (format!("Engine not running: {why}"), true));
+    // However long the reason is, both buttons stay in the window.
+    cx.update_window(app.window, |_, window, cx| {
+        let right = window.bounds().size.width;
+        assert!(window.find("add-widget").bounds().right() <= right);
+        let start = window.find("start-engine").bounds();
+        assert!(start.right() <= window.find("add-widget").bounds().left());
+        click(window, start.center(), cx);
+    })
+    .unwrap();
+    assert!(matches!(app.engine.commands.try_recv(), Ok(Command::Start)));
+}
+
+#[gpui_kit::test]
+async fn charts_need_their_symbols(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let needed = |app: &TestApp| {
+        let wanted = app.engine.wanted.borrow().clone();
+        let mut needed: Vec<_> = wanted.iter().map(|(k, n)| (k.symbol.clone(), *n)).collect();
+        needed.sort();
+        needed
+    };
+    assert_eq!(needed(&app), []);
+    let choose = |widget: &Entity<Widget>, symbol: &str, cx: &mut TestAppContext| {
+        widget.update(cx, |w, cx| w.choose(key(symbol), cx));
+        cx.run_until_parked();
+    };
+    // The watchlist's choice reaches the chart of its colour.
+    choose(&app.widget(Watchlist, cx), "INFY", cx);
+    assert_eq!(needed(&app), [("INFY".into(), 1)]);
+    app.add(Chart, cx);
+    assert_eq!(needed(&app), [("INFY".into(), 2)]);
+
+    let first = app.widget(Chart, cx);
+    link_to(&first, None, cx);
+    choose(&first, "TCS", cx);
+    assert_eq!(needed(&app), [("INFY".into(), 1), ("TCS".into(), 1)]);
+    // Popped out it still needs it; closed it doesn't.
+    app.act(cx, |w, _, cx| w.pop_out(&first, cx));
+    assert!(app.popped(Chart, cx).is_some());
+    assert_eq!(needed(&app), [("INFY".into(), 1), ("TCS".into(), 1)]);
+    app.act(cx, |w, window, cx| w.reset(window, cx));
+    drop(first);
+    app.draw(cx);
+    assert_eq!(needed(&app), [("INFY".into(), 1)]);
+}
+
+#[gpui_kit::test]
+async fn quitting_waits_for_the_engine(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let mut commands = app.engine.commands;
+    let saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saving = saved.clone();
+    let engine = std::thread::spawn(move || {
+        let Some(Command::Stop(done)) = commands.blocking_recv() else {
+            panic!("not told to stop");
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        saving.store(true, std::sync::atomic::Ordering::SeqCst);
+        done.send(()).unwrap();
+    });
+    cx.update(|cx| cx.shutdown());
+    assert!(saved.load(std::sync::atomic::Ordering::SeqCst));
+    engine.join().unwrap();
+}
+
+#[gpui_kit::test]
+async fn the_app_connects_to_a_stand_in_engine(cx: &mut TestAppContext) {
+    // The link has a thread of its own, which wakes this one.
+    cx.executor().allow_parking();
+    let (tell_port, port) = std::sync::mpsc::channel();
+    let (tell_heard, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut engine = link::tests::stand_in(0, "prism-engine").await;
+            tell_port.send(engine.port).unwrap();
+            let message = engine.hears().await;
+            tell_heard.send(link::tests::asked(&message)).unwrap();
+            std::future::pending::<()>().await;
+        });
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = link::Config {
+        port: port.recv().unwrap(),
+        key: std::sync::Arc::new(|| Ok("right".to_owned().into())),
+        launch: std::sync::Arc::new(|| Err("one is running".into())),
+        log: dir.path().join("engine.log"),
+        times: Default::default(),
+    };
+    let nobody = link(cx);
+    cx.update(|cx| engine::connect(config, cx)).unwrap();
+    let app = open_linked(dir.path(), nobody, cx).await;
+    app.widget(Watchlist, cx)
+        .update(cx, |w, cx| w.choose(key("INFY"), cx));
+    let since = std::time::Instant::now();
+    while bar(&app, cx).0 != "Engine connected" {
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            bar(&app, cx)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let asked = heard.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(asked, ("subscribe".into(), vec!["INFY".into()]));
 }

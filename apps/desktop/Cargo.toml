@@ -15,11 +15,18 @@ clap = { version = "4", features = ["derive"] }
 directories = "6"
 # GPUI Kit pins the matching GPUI release; GPUI API changes only arrive in
 # Kit minor releases, so a caret on 1.x is safe. Commit Cargo.lock.
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 gpui-kit = { version = "1", features = ["decimal"] }
 prism-core = { path = "../../crates/core" }
+prism-secrets = { path = "../../crates/secrets" }
+# Only to 127.0.0.1, so neither needs TLS. The versions are the engine's.
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = "0.29"
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
 gpui-kit = { version = "1", features = ["decimal", "test-support"] }
 tempfile = "3"
