@@ -2,13 +2,13 @@
 //! connection to prism-engine.
 
 mod bar;
+mod charts;
 mod engine;
 mod keys;
 mod kill_switch;
 mod kind;
 mod layout;
 mod link;
-mod links;
 mod login;
 mod place;
 mod placeholder;

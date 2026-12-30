@@ -24,7 +24,7 @@ use crate::layout::{self, Frame, Layout, WindowState};
 use crate::prices::Prices;
 use crate::start::{Start, StartEvent};
 use crate::widget::{self, Widget, WidgetEvent};
-use crate::{engine, kill_switch, place, popout};
+use crate::{charts, engine, kill_switch, place, popout};
 
 #[cfg(test)]
 mod tests;
@@ -145,6 +145,7 @@ impl Workspace {
             dock.set_center_emptiable(true, window, cx);
         });
         let loaded = saved.is_some_and(|layout| {
+            charts::set_sync_symbol(layout.sync_symbol, cx);
             this.dock
                 .update(cx, |dock, cx| dock.load(layout.dock, window, cx))
                 .is_ok()
@@ -199,6 +200,7 @@ impl Workspace {
             return self.show(&open, window, cx);
         }
         let widget = Widget::fresh(kind, cx);
+        let added = widget.clone();
         self.dock.update(cx, |dock, cx| {
             let front = first_front(dock);
             let columns = columns(dock, cx);
@@ -230,6 +232,14 @@ impl Workspace {
                 dock.set_split_sizes(root, sizes, window, cx);
             }
         });
+        added.update(cx, |widget, cx| widget.activate(cx));
+    }
+
+    /// Shows one symbol in every chart, or lets each have its own.
+    pub fn set_sync_symbol(&mut self, on: bool, cx: &mut Context<Self>) {
+        charts::set_sync_symbol(on, cx);
+        self.save_soon(cx);
+        self.bar.update(cx, |_, cx| cx.notify());
     }
 
     fn show(&mut self, widget: &Entity<Widget>, window: &mut Window, cx: &mut Context<Self>) {
@@ -268,11 +278,14 @@ impl Workspace {
         self.follow(cx);
     }
 
-    /// Brings the windows and subscriptions in line with the widgets: one
-    /// that is popped out has a window, one that is gone has neither.
+    /// Brings the windows, the charts and the subscriptions in line with the
+    /// widgets: one that is popped out has a window, one that is gone has none.
     fn follow(&mut self, cx: &mut Context<Self>) {
-        let widgets: HashMap<_, _> = self
-            .widgets(cx)
+        let widgets = self.widgets(cx);
+        let mut open = widgets.clone();
+        open.retain(|widget| widget.read(cx).kind() == WidgetKind::Chart);
+        charts::set_open(&open, cx);
+        let widgets: HashMap<_, _> = widgets
             .into_iter()
             .map(|widget| (widget.entity_id(), widget))
             .collect();
@@ -362,6 +375,7 @@ impl Workspace {
         Layout {
             version: layout::VERSION,
             window: Some(self.frame.clone()),
+            sync_symbol: charts::sync_symbol(cx),
             dock: self.dock.read(cx).dump(cx),
         }
     }
