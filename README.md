@@ -113,6 +113,9 @@ cd apps/desktop
 cargo run -- --engine ../../target/debug/prism-engine      # .exe on Windows
 ```
 
+On Linux (x86-64), `scripts/prism-linux.sh` does all of this in one step and passes
+its arguments on to the app.
+
 It uses the engine that is running on port 5005, or starts the one given (without
 `--engine`, the one next to the app) and stops it again when it closes. The bar
 shows how the engine stands; the output of an engine the app started is in
