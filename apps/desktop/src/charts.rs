@@ -13,17 +13,23 @@ use crate::widget::Widget;
 pub struct Charts {
     /// The open charts, in the order of the layout.
     open: Vec<WeakEntity<Widget>>,
-    /// The one last clicked. It may be closed by now.
+    /// The one last clicked. It may have closed since `open` was set.
     active: Option<EntityId>,
     sync_symbol: bool,
 }
 
 impl Global for Charts {}
 
-/// Says which charts are open.
+/// Says which charts are open. When the active one is not, the first takes
+/// over, and stays active wherever it is moved.
 pub fn set_open(charts: &[Entity<Widget>], cx: &mut App) {
     let open = charts.iter().map(Entity::downgrade).collect();
-    cx.update_global::<Charts, _>(|charts, _| charts.open = open);
+    cx.update_global::<Charts, _>(|now, _| {
+        now.open = open;
+        if !charts.iter().any(|c| Some(c.entity_id()) == now.active) {
+            now.active = charts.first().map(Entity::entity_id);
+        }
+    });
 }
 
 fn open(cx: &App) -> impl Iterator<Item = Entity<Widget>> {

@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use prism_core::InstrumentKey;
 use std::sync::Arc;
@@ -180,9 +180,14 @@ impl BasePanel for Widget {
 
 impl dock::Panel for Widget {
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.activate(cx)))
-            .child(self.kind.title())
+        // A click beside the text selects the tab too. This reaches past the
+        // text; the tab cuts it off before its close button and a few points
+        // from its left edge.
+        let around = div()
+            .absolute()
+            .inset(px(-16.))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.activate(cx)));
+        div().relative().child(self.kind.title()).child(around)
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -194,7 +199,10 @@ impl dock::Panel for Widget {
             .icon(IconName::ExternalLink)
             .accessibility_label(format!("Pop out {}", self.kind.title()))
             .tooltip("Pop out")
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(WidgetEvent::PopOut)));
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.activate(cx);
+                cx.emit(WidgetEvent::PopOut);
+            }));
         Some(vec![pop_out])
     }
 }

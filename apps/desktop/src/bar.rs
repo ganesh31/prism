@@ -30,7 +30,7 @@ use crate::link::Status;
 use crate::prices::Prices;
 use crate::state::{self, BrokerRow, PAPER, Session, Tone};
 use crate::workspace::Workspace;
-use crate::{charts, kill_switch};
+use crate::{charts, icons, kill_switch};
 
 /// Below this width the engine's status is its dot,
 const ENGINE_TEXT: Pixels = px(1000.);
@@ -153,7 +153,7 @@ impl Bar {
         };
         let workspace = self.workspace.clone();
         Button::new("chart-sync")
-            .icon(Icon::empty().path("icons/link.svg"))
+            .icon(Icon::empty().path(icons::LINK))
             .accessibility_label("Chart sync")
             .tooltip(tip)
             .small()

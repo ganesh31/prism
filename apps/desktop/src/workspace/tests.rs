@@ -786,19 +786,82 @@ async fn a_symbol_goes_to_the_active_chart_only(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_click_on_its_title_makes_a_chart_active(cx: &mut TestAppContext) {
+async fn a_click_anywhere_on_its_title_makes_a_chart_active(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    app.add(Chart, cx);
+    // The text starts 17 points in.
+    for (from_left, from_top) in [(6., 4.), (24., 14.), (64., 28.)] {
+        for chart in [0, 1] {
+            cx.update_window(app.window, |_, window, cx| {
+                // The first tabs are the watchlist's, the charts' and the orders'.
+                let title = window.find_all(0usize)[chart + 1].bounds().origin;
+                let spot = title + gpui_kit::point(px(from_left), px(from_top));
+                click(window, spot, cx);
+            })
+            .unwrap();
+            app.draw(cx);
+            assert_eq!(app.active(cx), Some(chart), "{from_left}, {from_top}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+async fn closing_another_chart_leaves_the_active_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    for _ in 0..2 {
+        app.add(Chart, cx);
+    }
+    app.click_chart(1, cx);
+    cx.update_window(app.window, |_, window, cx| {
+        // After the watchlist's and the other charts'.
+        let close = window.find_all_by_label("Close")[3].bounds();
+        click(window, close.center(), cx);
+    })
+    .unwrap();
+    app.draw(cx);
+    assert_eq!(app.charts(cx).len(), 2);
+    assert_eq!(app.active(cx), Some(1));
+}
+
+#[gpui_kit::test]
+async fn popping_a_chart_out_makes_it_active(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let app = open_app(dir.path(), cx).await;
     app.add(Chart, cx);
     cx.update_window(app.window, |_, window, cx| {
-        // Its close button is on the right of its title.
-        let close = window.find_all_by_label("Close")[1].bounds();
-        let title = gpui_kit::point(close.left() - px(20.), close.center().y);
-        click(window, title, cx);
+        let button = window.find_all_by_label("Pop out Chart")[0].bounds();
+        click(window, button.center(), cx);
     })
     .unwrap();
     app.draw(cx);
     assert_eq!(app.active(cx), Some(0));
+}
+
+#[gpui_kit::test]
+async fn a_chart_that_took_over_stays_active_when_moved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    for _ in 0..2 {
+        app.add(Chart, cx);
+    }
+    let [first, _, last] = app.charts(cx).try_into().unwrap();
+    app.act(cx, |w, window, cx| {
+        w.dock
+            .update(cx, |dock, cx| dock.remove_panel(last, window, cx));
+    });
+    assert_eq!(app.active(cx), Some(0));
+    // To the right edge, behind the other one.
+    app.act(cx, |w, window, cx| {
+        let id = PanelId::from(first.entity_id());
+        w.dock.update(cx, |dock, cx| {
+            let root = root(dock).unwrap();
+            dock.split_at(root, id, Placement::Right, window, cx);
+        });
+    });
+    assert_eq!(app.charts(cx)[1], first);
+    assert_eq!(app.active(cx), Some(1));
 }
 
 #[gpui_kit::test]
