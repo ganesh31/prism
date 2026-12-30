@@ -1,7 +1,7 @@
 //! The last prices the engine sent, for every widget. They are apart from
 //! the rest of the engine's news, so a price draws only what shows prices.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global};
 use prism_core::{InstrumentKey, Tick};
@@ -12,6 +12,8 @@ use crate::link::Refused;
 #[derive(Default)]
 pub struct Quotes {
     last: HashMap<InstrumentKey, Tick>,
+    /// Those whose last price is a replay's.
+    replayed: HashSet<InstrumentKey>,
     refused: Refused,
 }
 
@@ -38,9 +40,25 @@ impl Quotes {
         self.refused.get(symbol).map(String::as_str)
     }
 
-    pub fn set(&mut self, tick: Tick, cx: &mut Context<Self>) {
-        self.last.insert(tick.instrument.clone(), tick);
+    pub fn set(&mut self, tick: Tick, replay: bool, cx: &mut Context<Self>) {
+        let symbol = tick.instrument.clone();
+        match replay {
+            true => self.replayed.insert(symbol.clone()),
+            false => self.replayed.remove(&symbol),
+        };
+        self.last.insert(symbol, tick);
         cx.notify();
+    }
+
+    /// Forgets replayed prices but those of `replay`, the symbol being
+    /// replayed now. The engine sends the live price after a replay only if
+    /// it has one, and an old price must not pass for it.
+    pub fn end_replays(&mut self, replay: Option<&InstrumentKey>, cx: &mut Context<Self>) {
+        let ended = |symbol: &InstrumentKey| Some(symbol) != replay;
+        for symbol in self.replayed.extract_if(ended) {
+            self.last.remove(&symbol);
+            cx.notify();
+        }
     }
 
     pub fn set_refused(&mut self, refused: Refused, cx: &mut Context<Self>) {

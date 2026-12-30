@@ -110,6 +110,7 @@ fn status(st: &AppState, (broker, books): Followed) -> Value {
         "brokers": st.brokers.all().iter().map(session).collect::<Vec<_>>(),
         "symbols": {
             "count": st.symbols.current().len(),
+            "downloaded_at": st.symbol_health.downloaded_at(),
             "error": st.symbol_health.error(),
         },
         "watchlists": st.watchlists.get(),
@@ -737,7 +738,7 @@ mod tests {
             "halts": 0,
             "replay": { "state": "off" },
             "brokers": [{ "broker": "login", "session": "logged_in" }],
-            "symbols": { "count": 0, "error": null },
+            "symbols": { "count": 0, "downloaded_at": null, "error": null },
             "watchlists": 0,
         });
         // Exactly these, so no session or key can slip in.
@@ -750,8 +751,7 @@ mod tests {
         assert_eq!(next().await.unwrap()["halts"], 2);
         session.set(SessionStatus::Expired);
         assert_eq!(next().await.unwrap()["brokers"][0]["session"], "expired");
-        st.symbol_health
-            .note::<()>(&Err(anyhow::anyhow!("no answer")));
+        st.symbol_health.note(&Err(anyhow::anyhow!("no answer")));
         assert_eq!(next().await.unwrap()["symbols"]["error"], "no answer");
 
         let infy = open("INFY").request.instrument;

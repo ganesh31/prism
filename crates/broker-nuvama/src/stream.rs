@@ -111,13 +111,13 @@ impl StreamLogin {
 
 /// One quote message, by Nuvama's streaming symbol (`1594_NSE`, `-29`).
 #[derive(Debug, Clone, PartialEq)]
-struct Quote {
-    symbol: String,
-    ltp: Decimal,
-    volume: Option<u64>,
+pub(crate) struct Quote {
+    pub symbol: String,
+    pub ltp: Decimal,
+    pub volume: Option<u64>,
     /// When the exchange says it traded; `None` if missing or unreadable.
-    time: Option<DateTime<Utc>>,
-    previous_close: Option<Decimal>,
+    pub time: Option<DateTime<Utc>>,
+    pub previous_close: Option<Decimal>,
 }
 
 /// A number sent as a JSON number or as text, with or without commas.
@@ -133,9 +133,15 @@ pub(crate) fn number(v: Option<&Value>) -> Option<Decimal> {
         .or_else(|| Decimal::from_scientific(text).ok())
 }
 
-/// `21 Jul 2023, 12:44:55 PM` or `21/07/2023 12:35:39`, in IST.
+/// `21 Jul 2023, 12:44:55 PM`, the same without a comma (index groups), or
+/// `21/07/2023 12:35:39`, in IST.
 fn ist_time(text: &str) -> Option<DateTime<Utc>> {
-    ["%d %b %Y, %I:%M:%S %p", "%d/%m/%Y %H:%M:%S"]
+    let forms = [
+        "%d %b %Y, %I:%M:%S %p",
+        "%d %b %Y %I:%M:%S %p",
+        "%d/%m/%Y %H:%M:%S",
+    ];
+    forms
         .iter()
         .find_map(|f| NaiveDateTime::parse_from_str(text.trim(), f).ok())
         .and_then(|t| t.and_local_timezone(ist()).single())
@@ -150,7 +156,11 @@ fn decode(line: &[u8]) -> Option<Quote> {
     if response.get("streaming_type")?.as_str()? != "quote" {
         return None;
     }
-    let data = response.get("data")?;
+    quote_of(response.get("data")?)
+}
+
+/// The quote in `data`, whose fields the feed and an index group share.
+pub(crate) fn quote_of(data: &Value) -> Option<Quote> {
     let symbol = data.get("sym").or_else(|| data.get("symbol"))?.as_str()?;
     let ltp = number(data.get("ltp")).filter(|p| *p > Decimal::ZERO)?;
     let time = ["altt", "ltt"]

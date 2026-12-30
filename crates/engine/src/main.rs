@@ -13,6 +13,7 @@ mod follow;
 mod history;
 mod live;
 mod login;
+mod opening;
 mod orders;
 mod replay;
 mod secrets_cmd;
@@ -29,9 +30,9 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use prism_broker::{BrokerPlugin, PendingLogins, Registry};
+use prism_broker::{BrokerPlugin, PendingLogins, Registry, SymbolMap};
 use prism_broker_dhan::{DhanConfig, DhanPlugin};
-use prism_broker_nuvama::NuvamaPlugin;
+use prism_broker_nuvama::{NIFTY_500, NuvamaPlugin};
 use prism_core::*;
 use prism_oms::{
     ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperHours, PaperPlugin, Placed,
@@ -221,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
     // orders and search work from the start.
     let (symbols, mut downloaded_at) = symbol_master::load(&store)?;
     let http = reqwest::Client::new();
-    let symbol_health = symbol_master::Health::default();
+    let symbol_health = symbol_master::Health::new(downloaded_at);
     let mut startup_failed = false;
     if downloaded_at.is_none() {
         let download = symbol_master::download(&store, &symbols, &http, &symbol_health);
@@ -350,6 +351,22 @@ async fn main() -> anyhow::Result<()> {
             feed::order_brokers(st.oms.usual_broker(), paper_book.clone()),
         )
     }));
+
+    let (login, st) = (state.clone(), state.clone());
+    tokio::spawn(opening::run(
+        state.live.clone(),
+        move || login.nuvama.session_id(),
+        move |keys| {
+            let st = st.clone();
+            async move {
+                st.history.wait_for_slot().await;
+                let tokens = st.symbols.nuvama_tokens();
+                let wanted = keys.into_iter();
+                let wanted = wanted.filter_map(|key| Some((tokens.broker_symbol(&key)?, key)));
+                st.nuvama.index_quotes(NIFTY_500, &wanted.collect()).await
+            }
+        },
+    ));
 
     tokio::spawn(follow::run(state.clone()));
     tokio::spawn(watchlists::add_starters(state.clone()));

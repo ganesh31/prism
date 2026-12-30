@@ -16,7 +16,7 @@ mod plugin;
 mod session;
 mod stream;
 
-pub use groups::NIFTY_50;
+pub use groups::{NIFTY_50, NIFTY_500};
 pub use history::{HistoryRecorder, NuvamaHistory};
 pub use login::{Answer, Credentials, LoginError, RequestId};
 pub use plugin::{NuvamaPlugin, SessionId, read_response};

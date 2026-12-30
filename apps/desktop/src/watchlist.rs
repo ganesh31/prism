@@ -185,6 +185,10 @@ impl Watchlist {
         if !delete || event.is_held || event.keystroke.modifiers.modified() {
             return;
         }
+        // What was found covers the rows: the clicked one can't be seen.
+        if self.found.is_some() {
+            return;
+        }
         let Some(List {
             id: Some(id),
             symbols,

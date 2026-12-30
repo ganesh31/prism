@@ -55,7 +55,11 @@ pub enum Report {
         halts: u64,
     },
     /// A price of a symbol the widgets need.
-    Tick(Tick),
+    Tick {
+        tick: Tick,
+        /// It is a replay's.
+        replay: bool,
+    },
     /// All symbols the engine gives no prices for, with its reason's code.
     Refused(Refused),
     /// A status this app can't read, of an engine older or newer than it.
@@ -472,7 +476,7 @@ impl Link {
         // Asked for, refused ones too.
         let mut have = HashSet::new();
         let mut refused = Refused::new();
-        // How many instruments the engine knew when it said so last.
+        // When the engine's symbol list was downloaded, as it said last.
         let mut listed = None;
         loop {
             let need: HashSet<_> = wanted.borrow_and_update().keys().cloned().collect();
@@ -507,11 +511,15 @@ impl Link {
                             }
                             let Some(report) = report(&message) else { continue };
                             let known = match &report {
-                                Report::State(state) => Some(state.symbols),
-                                _ => listed,
+                                Report::State(state) => Some(state.symbols_at.clone()),
+                                _ => listed.clone(),
                             };
                             self.reports.send(report).ok();
-                            if std::mem::replace(&mut listed, known) != known && !refused.is_empty() {
+                            if listed != known {
+                                listed = known;
+                                if refused.is_empty() {
+                                    continue;
+                                }
                                 // The symbol list is another one.
                                 have.retain(|key| !refused.contains_key(key));
                                 break;
@@ -618,7 +626,10 @@ fn report(message: &Value) -> Option<Report> {
             Some(state) => Report::State(state),
             None => Report::Unreadable,
         }),
-        ("tick", _) => Tick::deserialize(message).ok().map(Report::Tick),
+        ("tick", _) => Some(Report::Tick {
+            tick: Tick::deserialize(message).ok()?,
+            replay: message["replay"].as_bool()?,
+        }),
         ("risk", Some("kill_switch")) => {
             match (message["halted"].as_bool(), message["halts"].as_u64()) {
                 (Some(halted), Some(halts)) => Some(Report::KillSwitch { halted, halts }),

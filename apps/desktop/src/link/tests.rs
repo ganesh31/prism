@@ -387,15 +387,16 @@ fn answered(symbols: &[&str], refused: &[(&str, &str)]) -> String {
 async fn refused_symbols_are_asked_for_again_with_a_new_symbol_list() {
     let mut engine = stand_in(0, "prism-engine").await;
     let mut link = link(engine.port, Ok("right"), None);
-    let said = |count: u64| {
+    // As many symbols each time: only the download tells the lists apart.
+    let said = |downloaded_at: Option<&str>| {
         let mut status = a_status(false);
-        status["symbols"]["count"] = json!(count);
+        status["symbols"]["downloaded_at"] = json!(downloaded_at);
         status.to_string()
     };
     link.want(&["INFY", "TCS"]);
     engine.hears().await;
     while link.next().await != Status::Connected {}
-    engine.say.send(said(0)).unwrap();
+    engine.say.send(said(None)).unwrap();
     assert!(matches!(link.report().await, Report::State(_)));
     let both = [("INFY", "unknown_symbol"), ("TCS", "unknown_symbol")];
     engine.say.send(answered(&[], &both)).unwrap();
@@ -405,12 +406,13 @@ async fn refused_symbols_are_asked_for_again_with_a_new_symbol_list() {
     };
     assert_eq!(link.report().await, refused(&["INFY", "TCS"]));
     // The same list: asking would change nothing.
-    engine.say.send(said(0)).unwrap();
+    engine.say.send(said(None)).unwrap();
     assert!(matches!(link.report().await, Report::State(_)));
     link.stays().await;
     assert!(engine.heard.try_recv().is_err());
 
-    engine.say.send(said(9)).unwrap();
+    let today = Some("2026-12-30T02:30:05Z");
+    engine.say.send(said(today)).unwrap();
     assert!(matches!(link.report().await, Report::State(_)));
     let both = ("subscribe".into(), vec!["INFY".into(), "TCS".into()]);
     assert_eq!(asked(&engine.hears().await), both);
@@ -451,7 +453,11 @@ async fn a_price_reaches_the_app() {
         "replay": false,
     });
     engine.say.send(tick.to_string()).unwrap();
-    let Report::Tick(heard) = link.report().await else {
+    let Report::Tick {
+        tick: heard,
+        replay: false,
+    } = link.report().await
+    else {
         panic!("not a tick");
     };
     assert_eq!(heard.instrument, key_of("INFY"));
@@ -513,7 +519,7 @@ fn a_status(halted: bool) -> Value {
         "halts": 0,
         "replay": { "state": "off" },
         "brokers": [{ "broker": "paper", "session": "logged_in" }],
-        "symbols": { "count": 0, "error": null },
+        "symbols": { "count": 0, "downloaded_at": null, "error": null },
         "watchlists": 0,
     })
 }

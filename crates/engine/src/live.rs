@@ -46,6 +46,9 @@ struct Inner {
     account: broadcast::Sender<Arc<Message>>,
     lost: watch::Sender<()>,
     status: watch::Sender<Option<Utf8Bytes>>,
+    /// First prices, asked for because the bus had none or an old one.
+    /// Apart from the bus: they are for the app to show, nothing else.
+    openings: Mutex<HashMap<InstrumentKey, Tick>>,
     /// How many connections want each symbol.
     wanted: Mutex<HashMap<InstrumentKey, usize>>,
     /// Raised when a symbol gets its first connection or loses its last.
@@ -79,6 +82,7 @@ impl Live {
             account: broadcast::channel(ACCOUNT_HELD).0,
             lost: watch::channel(()).0,
             status: watch::channel(None).0,
+            openings: Mutex::default(),
             wanted: Mutex::default(),
             changed: watch::channel(()).0,
             replay: Mutex::default(),
@@ -116,6 +120,27 @@ impl Live {
         if playing.as_ref().is_none_or(|p| p.key != tick.instrument) {
             self.send_tick(tick, false);
         }
+    }
+
+    /// A price asked for, to show until the next live tick. One no newer
+    /// than the last live tick is dropped.
+    pub fn opening(&self, tick: Tick) {
+        // Held, so that a newer live tick is sent after this one.
+        let playing = self.playing();
+        let newest = self.last_live(&tick.instrument);
+        if newest.is_some_and(|last| last.time >= tick.time) {
+            return;
+        }
+        self.openings()
+            .insert(tick.instrument.clone(), tick.clone());
+        if playing.as_ref().is_none_or(|p| p.key != tick.instrument) {
+            self.send_tick(&tick, false);
+        }
+    }
+
+    fn openings(&self) -> MutexGuard<'_, HashMap<InstrumentKey, Tick>> {
+        let openings = self.0.openings.lock();
+        openings.unwrap_or_else(PoisonError::into_inner)
     }
 
     fn send_tick(&self, tick: &Tick, replay: bool) {
@@ -186,16 +211,22 @@ impl Live {
         }
     }
 
-    /// The bus keeps no volume.
+    /// The newer of the last live tick and the price asked for. The bus
+    /// keeps no volume.
     fn last_live(&self, key: &InstrumentKey) -> Option<Tick> {
-        let last = self.0.bus.latest(key)?;
-        Some(Tick {
+        let ticked = self.0.bus.latest(key).map(|last| Tick {
             instrument: key.clone(),
             ltp: last.price,
             volume: None,
             time: last.time,
             previous_close: last.previous_close,
-        })
+        });
+        let opening = self.openings().get(key).cloned();
+        // The live one if both are of the same time.
+        [opening, ticked]
+            .into_iter()
+            .flatten()
+            .max_by_key(|tick| tick.time)
     }
 
     /// A finished 1m candle built from live ticks.
@@ -456,6 +487,48 @@ pub(crate) mod tests {
                 heard("INFY", "6", false),
             ]
         );
+    }
+
+    #[test]
+    fn a_price_asked_for_shows_until_a_newer_live_one() {
+        let bus = Arc::new(FeedBus::default());
+        let live = Live::new(bus.clone());
+        let mut feeds = live.subscribe();
+        let at = |ltp, seconds| {
+            let mut tick = tick("INFY", ltp);
+            tick.time += chrono::Duration::seconds(seconds);
+            tick
+        };
+        let last = || {
+            let text = live.last(&nse("INFY")).unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            v["ltp"].as_str().unwrap().to_owned()
+        };
+        live.opening(at(dec!(1), 0));
+        assert_eq!(last(), "1", "for a connection that comes later");
+        assert!(bus.latest(&nse("INFY")).is_none(), "it can fill no order");
+
+        bus.publish(at(dec!(2), 10));
+        live.opening(at(dec!(3), 5));
+        live.opening(at(dec!(4), 10));
+        assert_eq!(last(), "2");
+        // The feed was away from it for a while.
+        live.opening(at(dec!(5), 20));
+        assert_eq!(last(), "5");
+        let sent = [heard("INFY", "1", false), heard("INFY", "5", false)];
+        assert_eq!(ticks(&mut feeds), sent);
+    }
+
+    #[test]
+    fn a_price_asked_for_is_not_heard_in_a_replay() {
+        let live = Live::new(Arc::default());
+        let mut feeds = live.subscribe();
+        let replay = live.replayed(nse("INFY"));
+        replay.start();
+        live.opening(tick("INFY", dec!(1)));
+        assert!(ticks(&mut feeds).is_empty());
+        replay.end();
+        assert_eq!(ticks(&mut feeds), [heard("INFY", "1", false)]);
     }
 
     #[test]
