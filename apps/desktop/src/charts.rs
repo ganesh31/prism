@@ -82,10 +82,12 @@ pub fn sync_symbol(cx: &App) -> bool {
     cx.global::<Charts>().sync_symbol
 }
 
-/// Turned on, every chart takes the active one's symbol.
+/// Turned on, every chart takes the active one's symbol. A blank one has none
+/// to give, and takes the first there is.
 pub fn set_sync_symbol(on: bool, cx: &mut App) {
     cx.update_global::<Charts, _>(|charts, _| charts.sync_symbol = on);
-    if on && let Some(symbol) = symbol(cx) {
+    let first = || open(cx).find_map(|chart| chart.read(cx).symbol().cloned());
+    if on && let Some(symbol) = symbol(cx).or_else(first) {
         choose(&symbol, cx);
     }
 }

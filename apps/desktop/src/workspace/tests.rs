@@ -959,6 +959,18 @@ async fn symbol_sync_shows_one_symbol_in_every_chart(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn symbol_sync_from_a_blank_chart_keeps_the_symbol_there_is(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    app.add(Chart, cx);
+    app.choose("TCS", cx);
+    app.click_chart(0, cx);
+    assert_eq!(app.symbols(cx), [None, Some(key("TCS"))]);
+    app.toggle_sync(cx);
+    assert_eq!(app.symbols(cx), [Some(key("TCS")), Some(key("TCS"))]);
+}
+
+#[gpui_kit::test]
 async fn charts_come_back_after_a_restart(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let app = open_app(dir.path(), cx).await;
