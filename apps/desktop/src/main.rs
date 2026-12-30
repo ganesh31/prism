@@ -2,13 +2,14 @@
 //! connection to prism-engine.
 
 mod bar;
+mod charts;
 mod engine;
+mod icons;
 mod keys;
 mod kill_switch;
 mod kind;
 mod layout;
 mod link;
-mod links;
 mod login;
 mod place;
 mod placeholder;
@@ -59,7 +60,7 @@ fn main() {
         times: link::Times::default(),
     };
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(icons::Icons)
         .run(move |cx| {
             gpui_kit::init(cx);
             if let Err(e) = engine::connect(config, cx) {

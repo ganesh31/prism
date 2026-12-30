@@ -118,9 +118,13 @@ _Avoid_: Panel, pane, view
 Moving a widget into a window of its own; closing that window puts it back.
 _Avoid_: Detach, undock, float
 
-**Link colour**:
-The colour that ties widgets together, so that choosing a symbol in one changes the others of that colour.
-_Avoid_: Channel, group, sync
+**Active chart**:
+The chart last clicked, in any window; a symbol chosen in a watchlist shows there.
+_Avoid_: Focused chart, current chart, link colour
+
+**Chart sync**:
+The setting that makes every chart in the workspace follow the active one, for example in its symbol.
+_Avoid_: Link, group, channel
 
 **Order pad**:
 The one form in the app where an order is filled in and sent; the mini ticket is the MVP's.

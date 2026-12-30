@@ -14,7 +14,6 @@ use tokio::sync::{mpsc, watch};
 
 use super::*;
 use crate::engine::{self, EngineEvent};
-use crate::kind::LinkColour;
 use crate::kind::WidgetKind::*;
 use crate::layout::WindowState;
 use crate::link::{self, Answered, Ask, Command, Reply, Report, Status, Wanted};
@@ -400,7 +399,7 @@ async fn a_widget_that_is_partly_unreadable_keeps_the_rest(cx: &mut TestAppConte
     let chart = &mut layout.dock.center.children[1].children[0].children[0];
     assert_eq!(chart.panel_name, "chart");
     chart.info = PanelInfo::panel(json!({
-        "link": "red",
+        "window": "red",
         "symbol": key("INFY"),
         "settings": { "interval": "5m" },
     }));
@@ -710,23 +709,48 @@ fn key(symbol: &str) -> InstrumentKey {
 }
 
 fn symbol(widget: &Entity<Widget>, cx: &TestAppContext) -> Option<InstrumentKey> {
-    widget.read_with(cx, |w, cx| w.symbol(cx))
-}
-
-fn link_to(widget: &Entity<Widget>, colour: Option<LinkColour>, cx: &mut TestAppContext) {
-    widget.update(cx, |w, cx| w.set_link(colour, cx));
-    cx.run_until_parked();
+    widget.read_with(cx, |w, _| w.symbol().cloned())
 }
 
 impl TestApp {
-    /// A second chart, with this colour.
-    fn chart(&self, colour: Option<LinkColour>, cx: &mut TestAppContext) -> Entity<Widget> {
-        self.add(Chart, cx);
-        let chart = self
-            .workspace
-            .read_with(cx, |w, cx| w.widgets(cx).pop().unwrap());
-        link_to(&chart, colour, cx);
-        chart
+    fn charts(&self, cx: &TestAppContext) -> Vec<Entity<Widget>> {
+        let mut widgets = self.workspace.read_with(cx, |w, cx| w.widgets(cx));
+        widgets.retain(|w| w.read_with(cx, |w, _| w.kind() == Chart));
+        widgets
+    }
+
+    /// The symbol in each chart, in the order of the layout.
+    fn symbols(&self, cx: &TestAppContext) -> Vec<Option<InstrumentKey>> {
+        self.charts(cx).iter().map(|w| symbol(w, cx)).collect()
+    }
+
+    /// Which chart is active, in the order of the layout.
+    fn active(&self, cx: &mut TestAppContext) -> Option<usize> {
+        let active = cx.update(|cx| charts::active(cx))?;
+        self.charts(cx).iter().position(|chart| *chart == active)
+    }
+
+    /// Clicks in the middle of a chart in the main window.
+    fn click_chart(&self, at: usize, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| {
+            let chart = window.find_all("chart")[at].bounds();
+            click(window, chart.center(), cx);
+        })
+        .unwrap();
+        self.draw(cx);
+    }
+
+    /// Opens the bar's sync menu and clicks Symbol.
+    fn toggle_sync(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| window.click("chart-sync", cx))
+            .unwrap();
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, cx| {
+            let item = window.find_by_label("Symbol").bounds();
+            click(window, item.center(), cx);
+        })
+        .unwrap();
+        self.draw(cx);
     }
 
     /// Clicks a sample symbol in the watchlist.
@@ -744,24 +768,140 @@ impl TestApp {
 }
 
 #[gpui_kit::test]
-async fn a_symbol_reaches_its_own_colour_only(cx: &mut TestAppContext) {
+async fn a_symbol_goes_to_the_active_chart_only(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let app = open_app(dir.path(), cx).await;
-    let blue = app.widget(Chart, cx);
-    let orange = app.chart(Some(LinkColour::Orange), cx);
-    assert_eq!(symbol(&blue, cx), None);
     app.choose("TCS", cx);
-    assert_eq!(symbol(&blue, cx), Some(key("TCS")));
-    assert_eq!(symbol(&app.widget(Watchlist, cx), cx), Some(key("TCS")));
-    assert_eq!(symbol(&orange, cx), None);
+    // A new chart starts with that symbol and is the active one.
+    app.add(Chart, cx);
+    assert_eq!(app.symbols(cx), [Some(key("TCS")), Some(key("TCS"))]);
+    assert_eq!(app.active(cx), Some(1));
+    app.choose("INFY", cx);
+    assert_eq!(app.symbols(cx), [Some(key("TCS")), Some(key("INFY"))]);
+
+    app.click_chart(0, cx);
+    assert_eq!(app.active(cx), Some(0));
+    app.choose("SBIN", cx);
+    assert_eq!(app.symbols(cx), [Some(key("SBIN")), Some(key("INFY"))]);
 }
 
 #[gpui_kit::test]
-async fn a_link_crosses_windows(cx: &mut TestAppContext) {
+async fn a_click_anywhere_on_its_title_makes_a_chart_active(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    app.add(Chart, cx);
+    // The text starts 17 points in.
+    for (from_left, from_top) in [(6., 4.), (24., 14.), (64., 28.)] {
+        for chart in [0, 1] {
+            cx.update_window(app.window, |_, window, cx| {
+                // The first tabs are the watchlist's, the charts' and the orders'.
+                let title = window.find_all(0usize)[chart + 1].bounds().origin;
+                let spot = title + gpui_kit::point(px(from_left), px(from_top));
+                click(window, spot, cx);
+            })
+            .unwrap();
+            app.draw(cx);
+            assert_eq!(app.active(cx), Some(chart), "{from_left}, {from_top}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+async fn closing_another_chart_leaves_the_active_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    for _ in 0..2 {
+        app.add(Chart, cx);
+    }
+    app.click_chart(1, cx);
+    cx.update_window(app.window, |_, window, cx| {
+        // After the watchlist's and the other charts'.
+        let close = window.find_all_by_label("Close")[3].bounds();
+        click(window, close.center(), cx);
+    })
+    .unwrap();
+    app.draw(cx);
+    assert_eq!(app.charts(cx).len(), 2);
+    assert_eq!(app.active(cx), Some(1));
+}
+
+#[gpui_kit::test]
+async fn popping_a_chart_out_makes_it_active(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    app.add(Chart, cx);
+    cx.update_window(app.window, |_, window, cx| {
+        let button = window.find_all_by_label("Pop out Chart")[0].bounds();
+        click(window, button.center(), cx);
+    })
+    .unwrap();
+    app.draw(cx);
+    assert_eq!(app.active(cx), Some(0));
+}
+
+#[gpui_kit::test]
+async fn a_chart_that_took_over_stays_active_when_moved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    for _ in 0..2 {
+        app.add(Chart, cx);
+    }
+    let [first, _, last] = app.charts(cx).try_into().unwrap();
+    app.act(cx, |w, window, cx| {
+        w.dock
+            .update(cx, |dock, cx| dock.remove_panel(last, window, cx));
+    });
+    assert_eq!(app.active(cx), Some(0));
+    // To the right edge, behind the other one.
+    app.act(cx, |w, window, cx| {
+        let id = PanelId::from(first.entity_id());
+        w.dock.update(cx, |dock, cx| {
+            let root = root(dock).unwrap();
+            dock.split_at(root, id, Placement::Right, window, cx);
+        });
+    });
+    assert_eq!(app.charts(cx)[1], first);
+    assert_eq!(app.active(cx), Some(1));
+}
+
+#[gpui_kit::test]
+async fn other_widgets_leave_the_active_chart_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    app.add(Chart, cx);
+    cx.update_window(app.window, |_, window, cx| {
+        let orders = window.find("orders").bounds();
+        click(window, orders.center(), cx);
+    })
+    .unwrap();
+    app.add(Watchlist, cx);
+    assert_eq!(app.active(cx), Some(1));
+}
+
+#[gpui_kit::test]
+async fn a_popped_out_chart_can_be_the_active_one(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let app = open_app(dir.path(), cx).await;
     let window = app.pop_out(Chart, cx);
+    app.add(Chart, cx);
+    // The chart in the main window has the focus there.
+    app.click_chart(0, cx);
+    assert_eq!(app.active(cx), Some(1));
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+        let chart = window.find("chart").bounds();
+        click(window, chart.center(), cx);
+    })
+    .unwrap();
+    assert_eq!(app.active(cx), Some(0));
+
+    // Going back to the main window for the watchlist changes nothing.
+    cx.update_window(app.window, |_, window, _| window.activate_window())
+        .unwrap();
+    app.draw(cx);
     app.choose("SBIN", cx);
+    assert_eq!(app.symbols(cx), [Some(key("SBIN")), None]);
     // Drawn there, not only known: no frame is asked for here.
     cx.update_window(window, |_, window, _| {
         assert_eq!(window.find("symbol").label(), Some("NSE:SBIN"));
@@ -770,54 +910,77 @@ async fn a_link_crosses_windows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_widget_without_a_colour_keeps_its_symbol(cx: &mut TestAppContext) {
+async fn closing_the_active_chart_makes_the_first_active(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let app = open_app(dir.path(), cx).await;
-    let blue = app.widget(Chart, cx);
-    let own = app.chart(None, cx);
-    own.update(cx, |w, cx| w.choose(key("INFY"), cx));
+    for _ in 0..2 {
+        app.add(Chart, cx);
+    }
+    // Kept alive here, it is still closed.
+    let last = app.charts(cx).pop().unwrap();
+    app.act(cx, |w, window, cx| {
+        let last = last.clone();
+        w.dock
+            .update(cx, |dock, cx| dock.remove_panel(last, window, cx));
+    });
+    assert_eq!(app.active(cx), Some(0));
     app.choose("TCS", cx);
-    assert_eq!(symbol(&own, cx), Some(key("INFY")));
-    assert_eq!(symbol(&blue, cx), Some(key("TCS")));
+    assert_eq!(app.symbols(cx), [Some(key("TCS")), None]);
+    assert_eq!(symbol(&last, cx), None);
 }
 
 #[gpui_kit::test]
-async fn joining_a_colour_takes_its_symbol(cx: &mut TestAppContext) {
+async fn without_a_chart_no_symbol_can_be_chosen(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let app = open_app(dir.path(), cx).await;
+    app.act(cx, |w, window, cx| w.close(Chart, window, cx));
     app.choose("TCS", cx);
-    let own = app.chart(None, cx);
-    own.update(cx, |w, cx| w.choose(key("INFY"), cx));
-    link_to(&own, Some(LinkColour::Blue), cx);
-    assert_eq!(symbol(&own, cx), Some(key("TCS")));
-
-    // A colour nobody has chosen a symbol for takes the widget's.
-    link_to(&own, Some(LinkColour::Green), cx);
-    assert_eq!(symbol(&own, cx), Some(key("TCS")));
-    let other = app.chart(Some(LinkColour::Green), cx);
-    assert_eq!(symbol(&other, cx), Some(key("TCS")));
+    app.add(Chart, cx);
+    assert_eq!(app.symbols(cx), [None]);
+    app.choose("TCS", cx);
+    assert_eq!(app.symbols(cx), [Some(key("TCS"))]);
 }
 
 #[gpui_kit::test]
-async fn leaving_a_colour_keeps_the_symbol(cx: &mut TestAppContext) {
+async fn symbol_sync_shows_one_symbol_in_every_chart(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let app = open_app(dir.path(), cx).await;
-    let chart = app.widget(Chart, cx);
     app.choose("TCS", cx);
-    link_to(&chart, None, cx);
+    app.add(Chart, cx);
     app.choose("INFY", cx);
-    assert_eq!(symbol(&chart, cx), Some(key("TCS")));
+    app.toggle_sync(cx);
+    assert_eq!(app.symbols(cx), [Some(key("INFY")), Some(key("INFY"))]);
+    app.choose("SBIN", cx);
+    assert_eq!(app.symbols(cx), [Some(key("SBIN")), Some(key("SBIN"))]);
+
+    app.toggle_sync(cx);
+    app.choose("TCS", cx);
+    assert_eq!(app.symbols(cx), [Some(key("SBIN")), Some(key("TCS"))]);
 }
 
 #[gpui_kit::test]
-async fn linked_symbols_come_back_after_a_restart(cx: &mut TestAppContext) {
+async fn symbol_sync_from_a_blank_chart_keeps_the_symbol_there_is(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let app = open_app(dir.path(), cx).await;
-    let orange = app.chart(Some(LinkColour::Orange), cx);
-    orange.update(cx, |w, cx| w.choose(key("SBIN"), cx));
-    let own = app.chart(None, cx);
-    own.update(cx, |w, cx| w.choose(key("INFY"), cx));
+    app.add(Chart, cx);
     app.choose("TCS", cx);
+    app.click_chart(0, cx);
+    assert_eq!(app.symbols(cx), [None, Some(key("TCS"))]);
+    app.toggle_sync(cx);
+    assert_eq!(app.symbols(cx), [Some(key("TCS")), Some(key("TCS"))]);
+}
+
+#[gpui_kit::test]
+async fn charts_come_back_after_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    for symbol in ["TCS", "SBIN", "INFY"] {
+        if symbol != "TCS" {
+            app.add(Chart, cx);
+        }
+        app.choose(symbol, cx);
+    }
+    app.click_chart(1, cx);
     // Saved by itself: a crash loses at most the last half second.
     cx.executor().advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
@@ -826,50 +989,15 @@ async fn linked_symbols_come_back_after_a_restart(cx: &mut TestAppContext) {
     app.quit(cx);
 
     let app = open_app(dir.path(), cx).await;
-    let widgets = app.workspace.read_with(cx, |w, cx| w.widgets(cx));
-    let charts: Vec<_> = widgets
-        .iter()
-        .filter(|w| w.read_with(cx, |w, _| w.kind() == Chart))
-        .map(|w| symbol(w, cx))
-        .collect();
-    assert_eq!(
-        charts,
-        [Some(key("TCS")), Some(key("SBIN")), Some(key("INFY"))]
-    );
-}
+    let symbols = ["TCS", "SBIN", "INFY"].map(|symbol| Some(key(symbol)));
+    assert_eq!(app.symbols(cx), symbols);
+    assert_eq!(app.active(cx), Some(1));
+    app.toggle_sync(cx);
+    app.quit(cx);
 
-#[gpui_kit::test]
-async fn the_colour_is_chosen_from_a_menu(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
     let app = open_app(dir.path(), cx).await;
-    // From a popped-out window, which has no dock around it.
-    let window = app.pop_out(Chart, cx);
-    for label in ["Link colour: Blue", "Orange"] {
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let at = window.find_by_label(label).bounds();
-            click(window, at.center(), cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-    }
-    let colour = app.widget(Chart, cx).read_with(cx, |w, _| w.link());
-    assert_eq!(colour, Some(LinkColour::Orange));
-}
-
-#[gpui_kit::test]
-async fn orders_have_no_colour(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let app = open_app(dir.path(), cx).await;
-    for kind in [Orders, Positions, Trades] {
-        assert_eq!(app.widget(kind, cx).read_with(cx, |w, _| w.link()), None);
-    }
-    let window = app.pop_out(Orders, cx);
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("link-colour").is_none());
-    })
-    .unwrap();
+    assert!(cx.update(|cx| charts::sync_symbol(cx)));
+    assert_eq!(app.symbols(cx), [(); 3].map(|_| Some(key("SBIN"))));
 }
 
 /// What the bar says of the engine, and whether it offers to start it.
@@ -1246,7 +1374,14 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
     for width in [480., 700., 900., 1200., 1600.] {
         app.resize(width, cx);
         app.all_fit(
-            &["mode", "switch", "prices", "kill-switch", "add-widget"],
+            &[
+                "mode",
+                "switch",
+                "prices",
+                "chart-sync",
+                "kill-switch",
+                "add-widget",
+            ],
             cx,
         );
         assert_eq!(app.label("prices", cx).unwrap(), "No live prices");
@@ -1255,7 +1390,11 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
         for width in [480., 700., 900., 1200., 1600.] {
             app.resize(width, cx);
             app.all_fit(
-                &[&["mode", "switch", "kill-switch", "add-widget"], shown].concat(),
+                &[
+                    &["mode", "switch", "chart-sync", "kill-switch", "add-widget"],
+                    shown,
+                ]
+                .concat(),
                 cx,
             );
         }
@@ -1271,6 +1410,7 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
             &[
                 "mode",
                 "switch",
+                "chart-sync",
                 "kill-switch",
                 "start-engine",
                 "add-widget",
@@ -1291,19 +1431,14 @@ async fn charts_need_their_symbols(cx: &mut TestAppContext) {
         needed
     };
     assert_eq!(needed(&app), []);
-    let choose = |widget: &Entity<Widget>, symbol: &str, cx: &mut TestAppContext| {
-        widget.update(cx, |w, cx| w.choose(key(symbol), cx));
-        cx.run_until_parked();
-    };
-    // The watchlist's choice reaches the chart of its colour.
-    choose(&app.widget(Watchlist, cx), "INFY", cx);
+    app.choose("INFY", cx);
     assert_eq!(needed(&app), [("INFY".into(), 1)]);
     app.add(Chart, cx);
     assert_eq!(needed(&app), [("INFY".into(), 2)]);
 
     let first = app.widget(Chart, cx);
-    link_to(&first, None, cx);
-    choose(&first, "TCS", cx);
+    app.click_chart(0, cx);
+    app.choose("TCS", cx);
     assert_eq!(needed(&app), [("INFY".into(), 1), ("TCS".into(), 1)]);
     // Popped out it still needs it; closed it doesn't.
     app.act(cx, |w, _, cx| w.pop_out(&first, cx));
@@ -1312,7 +1447,7 @@ async fn charts_need_their_symbols(cx: &mut TestAppContext) {
     app.act(cx, |w, window, cx| w.reset(window, cx));
     drop(first);
     app.draw(cx);
-    assert_eq!(needed(&app), [("INFY".into(), 1)]);
+    assert_eq!(needed(&app), [("TCS".into(), 1)]);
 }
 
 #[gpui_kit::test]
@@ -1365,8 +1500,7 @@ async fn the_app_connects_to_a_stand_in_engine(cx: &mut TestAppContext) {
     let nobody = link(cx);
     cx.update(|cx| engine::connect(config, cx)).unwrap();
     let app = open_linked(dir.path(), nobody, cx).await;
-    app.widget(Watchlist, cx)
-        .update(cx, |w, cx| w.choose(key("INFY"), cx));
+    cx.update(|cx| charts::choose(&key("INFY"), cx));
     let since = std::time::Instant::now();
     while bar(&app, cx).0 != "Engine connected" {
         assert!(

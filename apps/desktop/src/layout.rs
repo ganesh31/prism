@@ -8,7 +8,7 @@ use prism_core::InstrumentKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::kind::{LinkColour, WidgetKind};
+use crate::kind::WidgetKind;
 
 /// Raise it when an older app could no longer read the file.
 pub const VERSION: u32 = 1;
@@ -45,9 +45,10 @@ pub enum WindowState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WidgetState {
-    pub link: Option<LinkColour>,
-    /// The symbol it shows, its colour's or its own.
+    /// The symbol a chart shows.
     pub symbol: Option<InstrumentKey>,
+    /// This is the chart that watchlists drive.
+    pub active: bool,
     /// Set while the widget is popped out: its own window's place.
     pub window: Option<Frame>,
     /// The kind's own settings.
@@ -82,6 +83,9 @@ pub struct Layout {
     /// The main window's place.
     #[serde(default)]
     pub window: Option<Frame>,
+    /// Every chart shows the same symbol.
+    #[serde(default)]
+    pub sync_symbol: bool,
     pub dock: DockAreaState,
 }
 
@@ -163,6 +167,7 @@ mod tests {
         Layout {
             version: VERSION,
             window: Some(FRAME),
+            sync_symbol: true,
             dock: DockAreaState {
                 center: PanelState::new("chart"),
                 ..Default::default()
@@ -213,8 +218,14 @@ mod tests {
     fn a_widget_state_without_fields_gets_defaults() {
         let state: WidgetState = serde_json::from_value(json!({})).unwrap();
         assert_eq!(state, WidgetState::default());
-        let state: WidgetState = serde_json::from_value(json!({"link": "green"})).unwrap();
-        assert_eq!(state.link, Some(LinkColour::Green));
+    }
+
+    #[test]
+    fn a_widget_saved_with_a_link_colour_is_read_whole() {
+        let saved = json!({"link": "green", "symbol": {"exchange": "NSE", "symbol": "TCS"}});
+        let (state, whole) = WidgetState::read(&saved);
+        assert_eq!(state.symbol.unwrap().to_string(), "NSE:TCS");
+        assert!(whole);
     }
 
     #[test]
