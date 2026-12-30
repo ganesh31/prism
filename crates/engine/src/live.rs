@@ -23,7 +23,8 @@ pub struct Message {
     /// Only for connections subscribed to it; `None` is for all.
     pub key: Option<InstrumentKey>,
     pub text: Utf8Bytes,
-    /// Its place among the ticks and candles, which come by two channels.
+    /// Its place among the ticks, candles and statuses, which come by two
+    /// channels. 0 for a message that has none.
     pub order: u64,
 }
 
@@ -57,7 +58,7 @@ struct Inner {
     /// live one slips in after a replay starts.
     replay: Mutex<Option<Playing>>,
     replays: AtomicU64,
-    /// Ticks and candles sent. Counted while `replay` is held.
+    /// Counts ticks, candles and statuses, while `replay` is held.
     sent: AtomicU64,
 }
 
@@ -87,7 +88,7 @@ impl Live {
             changed: watch::channel(()).0,
             replay: Mutex::default(),
             replays: AtomicU64::new(0),
-            sent: AtomicU64::new(0),
+            sent: AtomicU64::new(1),
         }))
     }
 
@@ -117,6 +118,11 @@ impl Live {
     /// A live tick, for the connections subscribed to it.
     pub fn tick(&self, tick: &Tick) {
         let playing = self.playing();
+        let newer = |opening: &Tick| opening.time > tick.time;
+        if self.openings().get(&tick.instrument).is_some_and(newer) {
+            // The app shows a newer price already.
+            return;
+        }
         if playing.as_ref().is_none_or(|p| p.key != tick.instrument) {
             self.send_tick(tick, false);
         }
@@ -171,13 +177,17 @@ impl Live {
 
     /// A message for every connection.
     pub fn account(&self, message: &Value) {
+        self.send_account(message, 0);
+    }
+
+    fn send_account(&self, message: &Value, order: u64) {
         if self.clients() == 0 {
             return;
         }
         let message = Message {
             key: None,
             text: message.to_string().into(),
-            order: 0,
+            order,
         };
         let _ = self.0.account.send(Arc::new(message));
     }
@@ -186,7 +196,10 @@ impl Live {
     pub fn status(&self, status: &Value) {
         // Kept before it is sent, so a new connection has one or the other.
         self.0.status.send_replace(Some(status.to_string().into()));
-        self.account(status);
+        // In its place: a replayed tick heard after the status that ends the
+        // replay would pass for a live one.
+        let _playing = self.playing();
+        self.send_account(status, self.next_order());
     }
 
     /// What a new connection hears first.
@@ -515,7 +528,13 @@ pub(crate) mod tests {
         // The feed was away from it for a while.
         live.opening(at(dec!(5), 20));
         assert_eq!(last(), "5");
-        let sent = [heard("INFY", "1", false), heard("INFY", "5", false)];
+        // One that was on its way meanwhile.
+        for late in [at(dec!(6), 15), at(dec!(7), 20)] {
+            bus.publish(late.clone());
+            live.tick(&late);
+        }
+        assert_eq!(last(), "7");
+        let sent = ["1", "5", "7"].map(|ltp| heard("INFY", ltp, false));
         assert_eq!(ticks(&mut feeds), sent);
     }
 

@@ -403,6 +403,27 @@ async fn it_says_why_there_are_no_prices(cx: &mut TestAppContext) {
     app.say(said(1), cx);
     assert_eq!(app.label("watchlist-note", cx), None);
 }
+
+#[gpui_kit::test]
+async fn a_failed_save_is_told_after_its_window_closed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with(json!([list(1, "IT", &["INFY", "TCS"])]), dir.path(), cx).await;
+    let popped = app.pop_out(Watchlist, cx);
+    cx.update_window(popped, |_, window, cx| {
+        window.render_frame(cx);
+        let row = window.find(("row", 0usize)).bounds();
+        click(window, row.center(), cx);
+        window.render_frame(cx);
+        window.press("delete", cx);
+    })
+    .unwrap();
+    close(popped, cx);
+    let refused = json!({ "code": "internal_error", "message": "the disk is full" });
+    let after = json!([list(1, "IT", &["TCS"])]);
+    app.answers(save(1, after), reply(500, refused), cx);
+    assert_eq!(app.notes(cx), ["Not saved: the disk is full"]);
+}
+
 #[gpui_kit::test]
 async fn it_works_in_its_own_window_and_back(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

@@ -24,7 +24,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::bar::{Answer, ask, notify, said_plain};
+use crate::bar::{Answer, ask, notify, notify_anywhere, said_plain};
 use crate::charts;
 use crate::engine::{self, Need};
 use crate::link::TOO_MANY;
@@ -163,10 +163,10 @@ impl Watchlist {
     /// Makes a change, and says why if that fails.
     fn edit(&self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
         let done = watchlists::edit(edit, cx);
-        cx.spawn_in(window, async move |this, cx| {
+        let window = window.window_handle();
+        cx.spawn(async move |_, cx| {
             if let Err(why) = done.await {
-                this.update_in(cx, |_, window, cx| notify(window, cx, why))
-                    .ok();
+                cx.update(|cx| notify_anywhere(window, cx, why));
             }
         })
         .detach();

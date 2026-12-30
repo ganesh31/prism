@@ -423,19 +423,49 @@ async fn refused_symbols_are_asked_for_again_with_a_new_symbol_list() {
 
 #[tokio::test]
 async fn a_symbol_without_room_is_asked_for_when_another_goes() {
+    let no_room = answered(&["INFY"], &[("TCS", TOO_MANY)]);
+    let gone = answered(&[], &[]).replace("subscribe", "unsubscribe");
+    // The refusal may still be on its way when the other one goes.
+    for late in [false, true] {
+        let mut engine = stand_in(0, "prism-engine").await;
+        let mut link = link(engine.port, Ok("right"), None);
+        link.want(&["INFY", "TCS"]);
+        engine.hears().await;
+        while link.next().await != Status::Connected {}
+        if !late {
+            engine.say.send(no_room.clone()).unwrap();
+            assert!(matches!(link.report().await, Report::Refused(_)));
+        }
+        link.want(&["TCS"]);
+        let first = asked(&engine.hears().await);
+        assert_eq!(first, ("unsubscribe".into(), vec!["INFY".into()]));
+        if late {
+            engine.say.send(no_room.clone()).unwrap();
+        }
+        engine.say.send(gone.clone()).unwrap();
+        let second = asked(&engine.hears().await);
+        assert_eq!(second, ("subscribe".into(), vec!["TCS".into()]));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_contract_is_asked_for_again_when_it_is_replayed() {
     let mut engine = stand_in(0, "prism-engine").await;
     let mut link = link(engine.port, Ok("right"), None);
-    link.want(&["INFY", "TCS"]);
+    link.want(&["OLDFUT"]);
     engine.hears().await;
     while link.next().await != Status::Connected {}
-    let no_room = [("TCS", TOO_MANY)];
-    engine.say.send(answered(&["INFY"], &no_room)).unwrap();
+    engine.say.send(a_status(false).to_string()).unwrap();
+    assert!(matches!(link.report().await, Report::State(_)));
+    let refused = [("OLDFUT", "unknown_symbol")];
+    engine.say.send(answered(&[], &refused)).unwrap();
     assert!(matches!(link.report().await, Report::Refused(_)));
-    link.want(&["TCS"]);
-    let first = asked(&engine.hears().await);
-    let second = asked(&engine.hears().await);
-    assert_eq!(first, ("unsubscribe".into(), vec!["INFY".into()]));
-    assert_eq!(second, ("subscribe".into(), vec!["TCS".into()]));
+
+    let mut replaying = a_status(false);
+    replaying["replay"] = json!({ "state": "playing", "instrument": key_of("OLDFUT") });
+    engine.say.send(replaying.to_string()).unwrap();
+    let again = ("subscribe".into(), vec!["OLDFUT".into()]);
+    assert_eq!(asked(&engine.hears().await), again);
 }
 
 #[tokio::test]

@@ -17,7 +17,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{MissedTickBehavior, interval, sleep};
 
 /// The lists' revision, without asking the database.
 pub struct Revision(AtomicU64);
@@ -166,15 +166,28 @@ fn by_token(master: &SymbolMaster, tokens: &[String]) -> Vec<InstrumentKey> {
     found
 }
 
-async fn add(st: &AppState, starter: Starter, name: &'static str, symbols: Vec<InstrumentKey>) {
+/// Before a list the database did not take is tried again.
+const RETRY: Duration = Duration::from_secs(60);
+
+/// Whether the list is there now.
+async fn add(
+    st: &AppState,
+    starter: Starter,
+    name: &'static str,
+    symbols: Vec<InstrumentKey>,
+) -> bool {
     match with_store(st, move |store| store.add_starter(starter, name, symbols)).await {
         Ok(Some(revision)) => {
             st.watchlists.note(revision);
             tracing::info!(name, "watchlist made");
         }
         Ok(None) => {}
-        Err(e) => tracing::warn!(name, error = %e, "watchlist not made"),
+        Err(e) => {
+            tracing::warn!(name, error = %e, "watchlist not made; trying again in a minute");
+            return false;
+        }
     }
+    true
 }
 
 /// Makes the starter lists, once in the life of the database: "Futures" as
@@ -201,8 +214,10 @@ pub async fn add_starters(st: Shared) {
         if !futures {
             let symbols = next_futures(&master, ist_date(chrono::Utc::now()));
             if !symbols.is_empty() {
-                add(&st, Starter::Futures, "Futures", symbols).await;
-                futures = true;
+                futures = add(&st, Starter::Futures, "Futures", symbols).await;
+                if !futures {
+                    sleep(RETRY).await;
+                }
             }
         }
         let session = st.nuvama.session_id();
@@ -212,8 +227,11 @@ pub async fn add_starters(st: Shared) {
                 Ok(tokens) => {
                     let symbols = by_token(&master, &tokens);
                     if !symbols.is_empty() {
-                        add(&st, Starter::Nifty50, "NIFTY 50", symbols).await;
-                        nifty = true;
+                        nifty = add(&st, Starter::Nifty50, "NIFTY 50", symbols).await;
+                        if !nifty {
+                            asked = None;
+                            sleep(RETRY).await;
+                        }
                     }
                 }
                 Err(e) => tracing::warn!(
@@ -373,6 +391,29 @@ mod tests {
     fn index_stocks_are_found_by_token() {
         let tokens = ["2_NSE", "1_NSE", "99_NSE"].map(str::to_owned);
         assert_eq!(symbols(by_token(&master(), &tokens)), ["INFY", "TCS"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_starter_the_database_did_not_take_is_tried_again() {
+        let rows = vec![future("NIFTY27JAN99FUT", "2099-01-27")];
+        let st = Arc::new(AppState {
+            symbols: Symbols::new(SymbolMaster::new(rows)),
+            ..state("key")
+        });
+        let sql = |sql: &'static str| st.store.with_conn(|c| Ok(c.execute_batch(sql)?)).unwrap();
+        // Lists can be read, but not written.
+        sql("CREATE TRIGGER full BEFORE INSERT ON watchlists
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END");
+        let task = tokio::spawn(add_starters(st.clone()));
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(st.watchlists.get(), 0);
+        assert!(!st.store.has_starter(Starter::Futures).unwrap());
+        sql("DROP TRIGGER full");
+        while st.watchlists.get() == 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(get(&st).await["lists"][0]["name"], "Futures");
+        task.abort();
     }
 
     #[tokio::test(start_paused = true)]

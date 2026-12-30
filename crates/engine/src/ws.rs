@@ -74,7 +74,7 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
         .collect();
     let mut ping = interval(PING);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // A tick read too early, while looking for those before a candle.
+    // A tick read too early, while looking for those before a message.
     let mut next_tick: Option<Arc<live::Message>> = None;
     loop {
         for message in out {
@@ -96,8 +96,9 @@ pub async fn serve(mut socket: impl Socket, st: &AppState) {
             message = feeds.account.recv() => match message {
                 Ok(m) if hears(&hold, &m) => {
                     let mut out = vec![];
-                    if m.key.is_some() {
-                        // A candle comes after the ticks it is made of.
+                    if m.order > 0 {
+                        // A candle comes after the ticks it is made of, and
+                        // the end of a replay after its ticks.
                         let ticks = ticks_before(m.order, &mut next_tick, &mut feeds.ticks);
                         out.extend(ticks.filter(|t| hears(&hold, t)).map(|t| Message::Text(t.text.clone())));
                     }
@@ -538,6 +539,25 @@ pub(crate) mod tests {
             heard.push(m["ltp"].as_str().unwrap_or("candle").to_owned());
         }
         assert_eq!(heard, ["1", "2", "candle", "3", "4", "candle"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_status_comes_after_the_ticks_before_it() {
+        let st = engine();
+        let mut app = App::connect(&st, 16);
+        app.subscribe(&["INFY"]).await;
+        let replay = st.live.replayed(nse("INFY"));
+        replay.start();
+        replay.tick(&tick("INFY", dec!(1)));
+        replay.end();
+        st.live.status(&json!({ "type": "status" }));
+        st.live.tick(&tick("INFY", dec!(2)));
+        let mut heard = vec![];
+        for _ in 0..3 {
+            let m = app.hear().await;
+            heard.push(m["ltp"].as_str().unwrap_or("status").to_owned());
+        }
+        assert_eq!(heard, ["1", "status", "2"]);
     }
 
     #[tokio::test(start_paused = true)]

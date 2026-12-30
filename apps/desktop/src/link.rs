@@ -476,14 +476,11 @@ impl Link {
         // Asked for, refused ones too.
         let mut have = HashSet::new();
         let mut refused = Refused::new();
-        // When the engine's symbol list was downloaded, as it said last.
+        // When the engine's symbol list was downloaded and what it replays, as
+        // it said last: with either new, it may take a symbol it refused.
         let mut listed = None;
         loop {
             let need: HashSet<_> = wanted.borrow_and_update().keys().cloned().collect();
-            if !have.is_subset(&need) {
-                // There is room for others now.
-                have.retain(|key| refused.get(key).is_none_or(|code| code != TOO_MANY));
-            }
             for (action, symbols) in [
                 ("unsubscribe", have.difference(&need).collect::<Vec<_>>()),
                 ("subscribe", need.difference(&have).collect()),
@@ -509,9 +506,21 @@ impl Link {
                             if note_refused(&message, &mut refused) {
                                 self.reports.send(Report::Refused(refused.clone())).ok();
                             }
+                            // Answers come in order, so every refusal before
+                            // it is known, and now there is room.
+                            if message["type"] == "unsubscribe"
+                                && refused.values().any(|code| code == TOO_MANY)
+                            {
+                                have.retain(|key| {
+                                    refused.get(key).is_none_or(|code| code != TOO_MANY)
+                                });
+                                break;
+                            }
                             let Some(report) = report(&message) else { continue };
                             let known = match &report {
-                                Report::State(state) => Some(state.symbols_at.clone()),
+                                Report::State(state) => {
+                                    Some((state.symbols_at.clone(), state.replayed.clone()))
+                                }
                                 _ => listed.clone(),
                             };
                             self.reports.send(report).ok();
@@ -520,7 +529,6 @@ impl Link {
                                 if refused.is_empty() {
                                     continue;
                                 }
-                                // The symbol list is another one.
                                 have.retain(|key| !refused.contains_key(key));
                                 break;
                             }
