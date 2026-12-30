@@ -372,6 +372,7 @@ pub(crate) mod tests {
             "ltp": "1500",
             "volume": 1200,
             "time": "2027-01-15T08:00:00Z",
+            "previous_close": null,
             "replay": false,
         });
         assert_eq!(infy, expected);

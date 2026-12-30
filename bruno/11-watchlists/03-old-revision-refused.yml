@@ -1,0 +1,38 @@
+info:
+  name: A save over lists it has not seen is refused
+  type: http
+  seq: 3
+
+http:
+  method: PUT
+  url: "{{baseUrl}}/api/v1/watchlists"
+  body:
+    type: json
+    data: |-
+      { "revision": {{watchlistsRevision}}, "lists": [] }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("the message says to read them again", () => {
+          expect(res.body.message).to.include("again");
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "409"
+    - expression: res.body.code
+      operator: eq
+      value: "watchlists_changed"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

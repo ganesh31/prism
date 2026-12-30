@@ -112,6 +112,7 @@ fn status(st: &AppState, (broker, books): Followed) -> Value {
             "count": st.symbols.current().len(),
             "error": st.symbol_health.error(),
         },
+        "watchlists": st.watchlists.get(),
     })
 }
 
@@ -737,6 +738,7 @@ mod tests {
             "replay": { "state": "off" },
             "brokers": [{ "broker": "login", "session": "logged_in" }],
             "symbols": { "count": 0, "error": null },
+            "watchlists": 0,
         });
         // Exactly these, so no session or key can slip in.
         assert_eq!(next().await, Some(expected));

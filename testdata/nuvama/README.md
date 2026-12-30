@@ -53,6 +53,16 @@ listed fields of `data`, never the request or its app id key. New lines go after
 and the index alone sends about 500 a minute, so record to another directory
 and copy a short stretch. Read it before committing it.
 
+### Index groups
+
+`GET accounts/groups/symbols`, recorded on 30 Dec 2026 and cut down to a few
+fields of `data` (no account data):
+
+| File | What |
+|---|---|
+| `group_nifty50.json` | The "Nifty 50" group, asked for by its id `-29` |
+| `group_by_name.json` | The same asked for by name: HTTP 200 without symbols |
+
 ### History
 
 Recorded from a real session on 23 Dec 2026, after the close:

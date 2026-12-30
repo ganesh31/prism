@@ -1340,6 +1340,7 @@ pub(crate) mod tests {
             ltp,
             volume: Some(volume),
             time: utc(at),
+            previous_close: None,
         }
     }
 

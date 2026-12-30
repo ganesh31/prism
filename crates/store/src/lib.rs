@@ -2,7 +2,8 @@
 //!
 //! [`Store`] opens the file, runs the migrations and serves candles behind
 //! the [`CandleStore`] trait, typed settings sections, the symbol master
-//! (`instruments`), and the paper broker's book behind [`PaperStore`]. Other tables arrive with the tickets that first use them, each
+//! (`instruments`), the paper broker's book behind [`PaperStore`], and the
+//! watchlists. Other tables arrive with the tickets that first use them, each
 //! as a new migration.
 //!
 //! Encoding: money and prices are `TEXT` holding the `Decimal` string, never
@@ -21,8 +22,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 mod instruments;
 mod paper;
+mod watchlists;
 
 pub use paper::{PaperOrder, PaperPosition, PaperStore};
+pub use watchlists::{MAX_SYMBOLS, Saved, Starter, Watchlist, Watchlists};
 
 /// The file name inside the data directory.
 pub const DB_FILE: &str = "prism.db";
@@ -55,6 +58,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../migrations/0003_history_coverage.sql")),
         M::up(include_str!("../migrations/0004_coverage_checked.sql")),
         M::up(include_str!("../migrations/0005_paper.sql")),
+        M::up(include_str!("../migrations/0006_watchlists.sql")),
     ])
 }
 
@@ -526,7 +530,11 @@ mod tests {
                 "paper_orders",
                 "paper_positions",
                 "settings",
-                "symbol_master"
+                "sqlite_sequence",
+                "symbol_master",
+                "watchlist_symbols",
+                "watchlists",
+                "watchlists_state"
             ]
         );
         drop(store);

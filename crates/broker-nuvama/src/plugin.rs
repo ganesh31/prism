@@ -121,6 +121,17 @@ impl NuvamaPlugin {
         feed.map_or(FeedStatus::Idle, |f| *f.status().borrow())
     }
 
+    pub(crate) fn account(&self) -> &Account {
+        &self.account
+    }
+
+    /// The login in use, or `None` without a current one.
+    pub fn session_id(&self) -> Option<SessionId> {
+        let current = self.account.read();
+        let ready = self.account.creds.is_some() && current.usable(Utc::now()).is_some();
+        ready.then_some(current.id)
+    }
+
     /// The login page to open, or `None` when Nuvama is not set up.
     pub fn login_page_url(&self) -> Option<String> {
         self.account
@@ -183,6 +194,13 @@ impl NuvamaPlugin {
 }
 
 impl Account {
+    /// The two that go into a request's address.
+    pub(crate) fn account_id_and_type(&self) -> BrokerResult<(String, String)> {
+        let current = self.read();
+        let session = current.session.as_ref().ok_or(BrokerError::Unauthorized)?;
+        Ok((session.account_id.clone(), session.account_type.clone()))
+    }
+
     /// The headers an authenticated call sends, or `Unauthorized` without a
     /// current session. The id goes to [`Account::read_response`] with
     /// the answer.

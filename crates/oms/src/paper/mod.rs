@@ -518,6 +518,7 @@ mod tests {
             ltp,
             volume: None,
             time,
+            previous_close: None,
         }
     }
 

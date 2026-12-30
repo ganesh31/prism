@@ -270,6 +270,7 @@ mod tests {
             ltp,
             volume: Some(volume),
             time,
+            previous_close: None,
         }
     }
 
@@ -320,6 +321,7 @@ mod tests {
                     ltp: field("ltp").parse().unwrap(),
                     volume: Some(field("vol").parse().unwrap()),
                     time: (at.unwrap() - Duration::minutes(330)).and_utc(),
+                    previous_close: None,
                 }
             })
             .collect()

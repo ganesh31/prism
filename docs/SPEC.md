@@ -162,8 +162,8 @@ A `prism-broker-nuvama` crate implements `MarketData` for live ticks and a `Hist
 
 - Nuvama's feed is a plain TCP socket (`ncst.nuvamawealth.com:9443`) carrying one JSON message per line, not a WebSocket.
 - A subscribe replaces the whole symbol set, and requests sent back to back can be dropped, so the engine sends the full set in one batched request whenever it changes, as OpenAlgo does.
-- The set is the union of the open chart's symbol, the visible watchlist tab, and every symbol with an open order or position (so paper fills and P&L keep working). One subscription per symbol, however many views use it. If two wanted instruments share a Nuvama streaming symbol, neither gets live prices, and the log says so. Open orders and positions are read every 15 s from the active broker and paper; if a broker can't be read within 5 s, its last symbols stay subscribed. Until the app sends the chart and watchlist symbols (P-19, P-20), the engine's hidden `--watch EXCHANGE:SYMBOL` flag stands in for them.
-- Each tick carries last price, volume, timestamp, and best bid and ask where Nuvama sends them. A quote without a readable time is skipped, since its price could be hours old. Ticks are kept in memory only; nothing stores raw ticks (the hidden `--record-dir` flag, for test data, is the one exception). The engine subscribes to Nuvama's `quote` type, from which OpenAlgo maps no best bid and ask (it takes those from the `quote2` depth type), so ticks have no bid and ask for now. Real quotes do carry them for a stock (`bPr`, `aPr`, seen 24 Dec 2026; zero for an index), so P-41 can add them without `quote2`.
+- The set is the union of the open charts' symbols, the list each open watchlist shows, and every symbol with an open order or position (so paper fills and P&L keep working). One subscription per symbol, however many views use it. If two wanted instruments share a Nuvama streaming symbol, neither gets live prices, and the log says so. Open orders and positions are read every 15 s from the active broker and paper; if a broker can't be read within 5 s, its last symbols stay subscribed. Until the app sends the chart and watchlist symbols (P-19, P-20), the engine's hidden `--watch EXCHANGE:SYMBOL` flag stands in for them.
+- Each tick carries last price, volume, timestamp, the previous close (Nuvama's `c`, as OpenAlgo reads it), and best bid and ask where Nuvama sends them. A quote without a readable time is skipped, since its price could be hours old. Ticks are kept in memory only; nothing stores raw ticks (the hidden `--record-dir` flag, for test data, is the one exception). The engine subscribes to Nuvama's `quote` type, from which OpenAlgo maps no best bid and ask (it takes those from the `quote2` depth type), so ticks have no bid and ask for now. Real quotes do carry them for a stock (`bPr`, `aPr`, seen 24 Dec 2026; zero for an index), so P-41 can add them without `quote2`.
 - A heartbeat goes out every 30 s. With nothing at all received for 180 s while a subscribed symbol's market is open, the engine reconnects (OpenAlgo's rule plus the market calendar; 30 s of quiet is normal on illiquid symbols). Quiet before the open does not count, to within one heartbeat. Changing the symbol set does not restart the 180 s, as it does in OpenAlgo, unless nothing was subscribed before.
 - On disconnect, reconnect with backoff (1, 2, 4 … 30 s, starting over once a quote arrives, not an error) and resubscribe; the app shows "Feed reconnecting" while down.
 - The feed disconnects when its session ends, at 03:00 IST (noticed within 30 s) or on a 401 to a Nuvama call made with the current session, and connects again after the next login.
@@ -436,9 +436,12 @@ The app is a workspace of widgets: every part of the screen except one thin bar 
 
 **Watchlists**
 
-- Create, rename, delete and reorder lists; add symbols from search, remove with Delete, drag to reorder.
-- Stored by the engine, so they survive a reinstall of the app.
-- A first-run list holds the NIFTY 50 stocks and the current NIFTY and BANKNIFTY futures.
+- Create, rename, delete and reorder lists, from the menu on the list’s name; add symbols from search, remove the clicked one with Delete, drag to reorder. A name is unique, whatever its case, and has at most 40 characters.
+- Each watchlist widget remembers its list. One that has none yet, or whose list was deleted, shows the first.
+- Stored by the engine, so they survive a reinstall of the app. Every widget shows the engine’s lists: a change is seen once it is saved, and a failure is shown.
+- **Change and % change** are since the previous trading day’s close. A replay does not give one, so a replayed symbol shows none. The last prices stay, greyed, while the engine isn’t connected.
+- **Starter lists:** the engine makes two, each once. “Futures”, with the current NIFTY and BANKNIFTY futures, comes with the first symbol list. “NIFTY 50” is put first at the first Nuvama login, as its stocks come from Nuvama’s ready-made index lists; if that call fails, the engine tries again at the next login or start. After that they are yours: Prism never changes a list, or makes one again that you deleted. A list of yours that already has the name is kept instead.
+- **No prices for a symbol:** the app asks again for every symbol the engine refused when the symbol list changes, and for those over the 500 of a connection when there is room. A symbol that is not in the symbol list, such as an expired contract, stays in its watchlist and says so. A symbol list that could not be downloaded is said above the rows.
 
 **Settings:** default quantity per symbol (F&O in lots), SL limit offset in ticks, risk limits, one-click trading, engine address.
 
@@ -514,7 +517,7 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 | GET | `/api/v1/positionbook` | Positions with realised and unrealised P&L, and the day total, at the active broker (or paper) |
 | GET | `/api/v1/history` | Candles for instrument, timeframe and range (from P-09) |
 | GET | `/api/v1/search` | Symbol search (from P-06) |
-| GET, PUT | `/api/v1/watchlists` | Read and save watchlists |
+| GET, PUT | `/api/v1/watchlists` | Read and save all watchlists (P-24) |
 | GET, PUT | `/api/v1/settings` | Risk limits, active broker, paper mode (trading settings from P-32) |
 | GET, POST | `/api/v1/killswitch` | Read the kill switch; turn it on or off (`halt`, and `halts` to turn off only the time you saw) |
 | POST | `/api/v1/replay` | Start, play, pause, step, set speed, stop (from P-12) |
@@ -539,6 +542,8 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 
 **Settings:** `GET` answers with `risk` (the four limits) and `broker` (`active`, `paper_mode`, and `orders_to`, where orders go now, replay aside: paper while the active broker is logged out). `PUT` takes any part of those, except `orders_to`, plus `confirm`. Everything is checked before anything changes; an unknown field and a limit that is not above zero are refused. A new limit is saved first and applies from the next order or modify, without a restart.
 
+**Watchlists** (P-24): `data` has `revision` and `lists`, each with `id`, `name` and `symbols` (`exchange` and `symbol`), all in order. `PUT` takes the same and replaces every list: a list without an `id` is new, one left out is deleted. `revision` must be the one last read, which goes up with each change; otherwise nothing is saved and the answer is `watchlists_changed`. An id is never used again. A symbol need not be in the symbol master, so an expired contract does not block a save. More than 50 symbols in a list, one symbol twice, and an empty, long or repeated name are refused with `invalid_request`.
+
 **WebSocket** at `/ws` (P-20), on the engine's port with the `x-api-key` header, so a web page can't open it (a browser cannot send the header). All messages are JSON with a `type`. OpenAlgo's separate port, login message and price modes are not copied.
 
 - The client sends `{"action":"subscribe","symbols":[{"exchange":"NSE","symbol":"INFY"}]}`, or `unsubscribe`. The answer lists the symbols now subscribed and those `refused` with a code, so one expired contract doesn't stop a watchlist. A connection may hold 500 symbols. A message that can't be read gets the error shape below with a `type` of `error`, and the connection stays open.
@@ -546,19 +551,19 @@ The engine listens on `127.0.0.1` only, takes the local API key in an `x-api-key
 
 | `type` | Sent | Holds |
 | --- | --- | --- |
-| `tick` | A subscribed symbol trades | `instrument`, `ltp`, `volume` (the day's; null if not known, as in the last known price after subscribing), `time`, `replay` |
+| `tick` | A subscribed symbol trades | `instrument`, `ltp`, `volume` (the day's; null if not known, as in the last known price after subscribing), `time`, `previous_close` (null if not known, as in a replay), `replay` |
 | `candle` | A 1m candle of a subscribed symbol finishes, after its ticks | `instrument`, `replay`, and `candle` as a history row |
 | `order` | An order changes, at the broker orders go to | `data`: the whole order, as a row of the order book |
 | `position` | Positions or P&L change, at most once a second | `broker`, `data` and `total`, as the position book |
 | `risk` | The kill switch changes, or an order or modify goes over a limit | `event` of `kill_switch` with `halted` and `halts`, or `limit` with `limit`, `value`, `cap`, `instrument` and `message` |
-| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `active` and `paper_mode` (the saved choice, as in the settings), `books`, `halted`, `halts` (how often the kill switch was turned on since the engine started), `replay` (`state`, `instrument`, `date`, `speed`; only `state`, `off`, without one), `brokers` (each `broker` and its `session`: `logged_in`, `expired` or `not_set_up`), and `symbols` (`count`, and the last download's `error`) |
+| `status` | On connecting, and within a second of a change | `feed` (`idle`, `connected`, `reconnecting`), `orders_to`, `active` and `paper_mode` (the saved choice, as in the settings), `books`, `halted`, `halts` (how often the kill switch was turned on since the engine started), `replay` (`state`, `instrument`, `date`, `speed`; only `state`, `off`, without one), `brokers` (each `broker` and its `session`: `logged_in`, `expired` or `not_set_up`), `symbols` (`count`, and the last download's `error`), and `watchlists` (their revision) |
 
 - `order`, `position`, `risk` and `status` go to every connection. `books` is a number that changes when orders go to another broker or another replay starts or ends. The client then reads the books again: changes made before that `status` are not sent, and nothing of the new broker comes before it.
 - While a replay runs, its instrument's ticks and candles come from the replay only, with `replay` true. The others stay live.
 - The engine never waits for a client. One that falls behind misses old ticks. If it misses any other message, or takes over 10 s to accept one, the engine closes the connection. It closes every connection if it loses a risk event itself. Either way the client connects again, subscribes and reads the books.
 - Positions are read after an order change and every 15 s, only while a client is connected. In between they are valued at new prices without asking the broker.
 
-**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `invalid_request` (also for a body that cannot be read), `order_not_found`, `order_not_open`, `open_orders`, `halted_again`, `not_logged_in`, `unknown_broker`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`, `not_saved` (the broker choice is made, but only until the engine stops).
+**Errors:** every error returns `{"status":"error","code":"…","message":"…"}` with codes such as `risk_limit`, `kill_switch`, `broker_rejected`, `broker_expired`, `broker_not_active`, `invalid_request` (also for a body that cannot be read), `order_not_found`, `order_not_open`, `open_orders`, `halted_again`, `not_logged_in`, `unknown_broker`, `unknown_symbol`, `not_tradable`, `market_closed`, `no_candles`, `no_replay`, `login_ended`, `login_changed`, `watchlists_changed`, `not_saved` (the broker choice is made, but only until the engine stops).
 
 **Acceptance:** unit tests cover request parsing, the API key check and the error codes for each endpoint.
 

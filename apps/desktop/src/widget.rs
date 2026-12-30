@@ -24,6 +24,7 @@ use crate::engine::{self, Need};
 use crate::kind::WidgetKind;
 use crate::layout::{Frame, WidgetState};
 use crate::placeholder;
+use crate::watchlist::{ListChosen, Watchlist};
 
 pub struct Widget {
     id: EntityId,
@@ -49,7 +50,7 @@ impl Widget {
             let mut this = Self {
                 id: cx.entity_id(),
                 kind,
-                content: placeholder::content(kind, cx),
+                content: Self::content(kind, &state, cx),
                 focus: cx.focus_handle(),
                 need: None,
                 state,
@@ -65,8 +66,21 @@ impl Widget {
         })
     }
 
-    /// Keeps the engine sending what this chart shows. A watchlist needs its
-    /// whole list, which comes with P-24.
+    fn content(kind: WidgetKind, state: &WidgetState, cx: &mut Context<Self>) -> AnyView {
+        if kind != WidgetKind::Watchlist {
+            return placeholder::content(kind, cx);
+        }
+        let list = cx.new(|cx| Watchlist::new(&state.settings, cx));
+        cx.subscribe(&list, |this, list, _: &ListChosen, cx| {
+            this.state.settings = list.read(cx).settings();
+            cx.emit(WidgetEvent::Changed);
+        })
+        .detach();
+        list.into()
+    }
+
+    /// Keeps the engine sending what this chart shows. A watchlist asks for
+    /// its own symbols.
     fn ask_engine(&mut self, cx: &App) {
         if self.need.as_ref().map(|(symbol, _)| symbol) != self.symbol() {
             let symbol = self.symbol().cloned();

@@ -58,6 +58,7 @@ impl Playback {
             ltp: path(candle)[part],
             volume: Some(self.total),
             time: candle.time + TICK_GAP * i32::try_from(part).expect("a candle has four ticks"),
+            previous_close: None,
         })
     }
 

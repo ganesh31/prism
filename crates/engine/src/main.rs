@@ -19,6 +19,7 @@ mod secrets_cmd;
 mod settings;
 mod stop;
 mod symbol_master;
+mod watchlists;
 mod ws;
 
 use axum::{
@@ -68,6 +69,8 @@ struct AppState {
     /// Every broker, to report its session.
     brokers: Registry,
     symbol_health: symbol_master::Health,
+    /// The watchlists' revision, for the app to hear of a change.
+    watchlists: watchlists::Revision,
 }
 
 type Shared = Arc<AppState>;
@@ -319,6 +322,7 @@ async fn main() -> anyhow::Result<()> {
         "active broker ready"
     );
 
+    let revision = watchlists::Revision::new(store.watchlists()?.revision);
     let state = Arc::new(AppState {
         oms,
         symbols,
@@ -335,6 +339,7 @@ async fn main() -> anyhow::Result<()> {
         live: hub.clone(),
         brokers: registry.clone(),
         symbol_health,
+        watchlists: revision,
     });
     let st = state.clone();
     let paper_book = paper.clone();
@@ -347,6 +352,7 @@ async fn main() -> anyhow::Result<()> {
     }));
 
     tokio::spawn(follow::run(state.clone()));
+    tokio::spawn(watchlists::add_starters(state.clone()));
 
     let app = Router::new()
         .route("/ws", get(ws::upgrade))
@@ -370,6 +376,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/v1/settings",
             get(settings::read).put(settings::change),
+        )
+        .route(
+            "/api/v1/watchlists",
+            get(watchlists::read).put(watchlists::change),
         )
         .route("/api/v1/brokers", get(brokers::list))
         .route(
@@ -757,6 +767,7 @@ mod tests {
             live: live::Live::new(Arc::default()),
             brokers: registry,
             symbol_health: Default::default(),
+            watchlists: watchlists::Revision::new(0),
         }
     }
 

@@ -194,6 +194,7 @@ impl Live {
             ltp: last.price,
             volume: None,
             time: last.time,
+            previous_close: last.previous_close,
         })
     }
 
@@ -373,6 +374,7 @@ pub(crate) mod tests {
             ltp,
             volume: Some(1200),
             time: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            previous_close: None,
         }
     }
 

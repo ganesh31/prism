@@ -117,6 +117,7 @@ struct Quote {
     volume: Option<u64>,
     /// When the exchange says it traded; `None` if missing or unreadable.
     time: Option<DateTime<Utc>>,
+    previous_close: Option<Decimal>,
 }
 
 /// A number sent as a JSON number or as text, with or without commas.
@@ -160,6 +161,7 @@ fn decode(line: &[u8]) -> Option<Quote> {
         ltp,
         volume: number(data.get("vol")).and_then(|v| v.trunc().try_into().ok()),
         time,
+        previous_close: number(data.get("c")).filter(|p| *p > Decimal::ZERO),
     })
 }
 
@@ -537,6 +539,7 @@ impl NuvamaFeed {
                 ltp: q.ltp,
                 volume: q.volume,
                 time,
+                previous_close: q.previous_close,
             });
             true
         }
@@ -643,6 +646,7 @@ mod tests {
     #[test]
     fn a_quote_line_decodes() {
         let q = decode(infy().as_bytes()).unwrap();
+        assert_eq!(q.previous_close, Some(dec!(1106.00)));
         assert_eq!(q.symbol, "1594_NSE");
         assert_eq!((q.ltp, q.volume), (dec!(1094.50), Some(1_832_334)));
         // 11:12:00 IST, when it traded; `ltt` says 11:12:01.

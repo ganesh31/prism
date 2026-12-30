@@ -1264,6 +1264,7 @@ mod tests {
             ltp,
             volume: None,
             time: chrono::Utc::now() - chrono::Duration::seconds(age_secs),
+            previous_close: None,
         });
     }
 

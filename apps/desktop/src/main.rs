@@ -15,8 +15,11 @@ mod place;
 mod placeholder;
 mod popout;
 mod prices;
+mod quotes;
 mod start;
 mod state;
+mod watchlist;
+mod watchlists;
 mod widget;
 mod workspace;
 
