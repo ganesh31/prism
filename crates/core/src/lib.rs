@@ -475,6 +475,15 @@ impl Timeframe {
             Self::Day1 => None,
         }
     }
+
+    /// The largest bars of minutes that bars of `minutes` can be built from.
+    pub fn dividing(minutes: u32) -> Self {
+        match minutes {
+            n if n % 15 == 0 => Self::Minute15,
+            n if n % 5 == 0 => Self::Minute5,
+            _ => Self::Minute1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

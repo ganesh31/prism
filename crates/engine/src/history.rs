@@ -13,7 +13,7 @@ use axum::Json;
 use axum::extract::{Query, State, rejection::QueryRejection};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use chrono::{DateTime, Days, Duration, DurationRound, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use prism_broker::{BrokerError, CandlePage, HistorySource};
 use prism_core::{Candle, Exchange, InstrumentKey, Timeframe, ist, ist_date};
 use prism_feed::{MarketHours, aggregate};
@@ -142,7 +142,7 @@ impl History {
             }
         }
         if let Interval::Minutes(n) = interval {
-            candles = aggregate(&candles, n, |date| self.first_bar(key, tf, date));
+            candles = aggregate(&candles, n, |date| self.hours.first_bar(key, tf, date));
         }
         Ok(Page { candles, older })
     }
@@ -234,21 +234,6 @@ impl History {
         tokio::time::sleep_until(slot).await;
     }
 
-    /// When the first bar of `date`'s session starts, `None` without one.
-    /// Bars of minutes go by the clock: a session that opens at 14:20 has
-    /// its first 15m bar at 14:15.
-    fn first_bar(
-        &self,
-        key: &InstrumentKey,
-        tf: Timeframe,
-        date: NaiveDate,
-    ) -> Option<DateTime<Utc>> {
-        let (open, _) = self.hours.session_on(key, date)?;
-        let size = Duration::minutes(tf.minutes()?.into());
-        // IST is a whole number of quarter hours from UTC.
-        open.duration_trunc(size).ok()
-    }
-
     /// Drops bars before the session open. Nuvama reports the pre-open
     /// match on special sessions; its prices fall outside the daily
     /// candle's range, so folding them into the first bar (as OpenAlgo
@@ -259,7 +244,7 @@ impl History {
             let date = ist_date(c.time);
             let first = match session {
                 Some((d, first)) if d == date => first,
-                _ => self.first_bar(key, tf, date),
+                _ => self.hours.first_bar(key, tf, date),
             };
             session = Some((date, first));
             first.is_none_or(|first| c.time >= first)
@@ -329,9 +314,7 @@ impl Interval {
     /// What it is built from: the largest candles that divide it.
     fn source(self) -> Timeframe {
         match self {
-            Self::Minutes(n) if n % 15 == 0 => Timeframe::Minute15,
-            Self::Minutes(n) if n % 5 == 0 => Timeframe::Minute5,
-            Self::Minutes(_) => Timeframe::Minute1,
+            Self::Minutes(n) => Timeframe::dividing(n),
             Self::Day => Timeframe::Day1,
         }
     }
@@ -450,6 +433,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::ws::tests::listed;
     use async_trait::async_trait;
+    use chrono::Duration;
     use prism_broker::BrokerResult;
     use prism_calendar::Calendar;
     use rust_decimal::Decimal;
