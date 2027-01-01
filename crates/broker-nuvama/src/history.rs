@@ -151,7 +151,7 @@ const NO_DATA: &str = "ETRD0009";
 
 /// The refusal text if this answer means "no candles". Only [`NO_DATA`]
 /// does. OpenAlgo takes any code with HTTP 222 or 2xx for it, but here an
-/// empty page ends the filling-in, so a passing refusal must stay an error.
+/// empty page means nothing older, so a passing refusal must stay an error.
 fn no_data(status: u16, body: &Value) -> Option<String> {
     let text = |p: &str| body.pointer(p).and_then(Value::as_str).unwrap_or_default();
     let code = text("/error/errCd");
@@ -233,7 +233,7 @@ fn decode(body: &Value, tf: Timeframe) -> BrokerResult<Decoded> {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
     };
-    // An empty page ends the filling-in, so a missing column must not pass
+    // An empty page means nothing older, so a missing column must not pass
     // for an empty one.
     let required = |name: &str| {
         column(name)

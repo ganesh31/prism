@@ -689,12 +689,14 @@ pub(crate) mod tests {
         let source = Fake::new(quarters(&WEEK), 1500);
         let h = service(source.clone());
         let mut gone = Box::pin(page(&h, QUARTER, "2026-12-16"));
-        // It has asked, and never reads the answer.
-        assert!(
-            std::future::poll_fn(|cx| std::task::Poll::Ready(gone.as_mut().poll(cx).is_pending()))
-                .await
-        );
-        let stays = page(&h, QUARTER, "2026-12-16");
+        let mut stays = Box::pin(page(&h, QUARTER, "2026-12-16"));
+        // The first has asked and never reads the answer; the second waits.
+        for reader in [&mut gone, &mut stays] {
+            let waits = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(reader.as_mut().poll(cx).is_pending())
+            });
+            assert!(waits.await);
+        }
         drop(gone);
         assert_eq!(stays.await.candles.len(), 75);
     }

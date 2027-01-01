@@ -5,5 +5,5 @@ Engine storage is one SQLite file reached through a `prism-store` crate built on
 ## Consequences
 
 - Money is stored as `TEXT` holding the `Decimal` string and times as `INTEGER` UTC milliseconds, never `REAL`.
-- Candles sit behind the `CandleStore` trait so a DuckDB store can replace them in Phase 2 without touching this choice for the rest.
+- Candles sat behind a `CandleStore` trait until 1 Jan 2027; they are no longer stored ([ADR-0007](0007-no-candle-store.md)).
 - Each table is added by the ticket that first uses it, as its own migration.
