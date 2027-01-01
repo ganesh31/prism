@@ -1,0 +1,39 @@
+info:
+  name: Read the watchlists
+  type: http
+  seq: 1
+
+http:
+  method: GET
+  url: "{{baseUrl}}/api/v1/watchlists"
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        const { revision, lists } = res.body.data;
+        bru.setVar("watchlistsRevision", revision);
+        bru.setVar("watchlists", JSON.stringify(lists));
+        test("every list has an id, a name and at most 50 symbols", () => {
+          expect(revision).to.be.a("number");
+          for (const list of lists) {
+            expect(list.id).to.be.a("number");
+            expect(list.name).to.be.a("string");
+            expect(list.symbols.length).to.be.at.most(50);
+          }
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

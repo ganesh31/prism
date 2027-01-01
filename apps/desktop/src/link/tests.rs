@@ -369,6 +369,132 @@ async fn symbols_are_asked_for_together_and_again_after_a_drop() {
     assert_eq!(link.did(), (1, 0), "the key is read once");
 }
 
+/// The engine's answer to a subscribe.
+fn answered(symbols: &[&str], refused: &[(&str, &str)]) -> String {
+    let refused = refused
+        .iter()
+        .map(|(symbol, code)| json!({ "exchange": "NSE", "symbol": symbol, "code": code }));
+    json!({
+        "type": "subscribe",
+        "status": "success",
+        "symbols": symbols.iter().map(|s| key_of(s)).collect::<Vec<_>>(),
+        "refused": refused.collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn refused_symbols_are_asked_for_again_with_a_new_symbol_list() {
+    let mut engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    // As many symbols each time: only the download tells the lists apart.
+    let said = |downloaded_at: Option<&str>| {
+        let mut status = a_status(false);
+        status["symbols"]["downloaded_at"] = json!(downloaded_at);
+        status.to_string()
+    };
+    link.want(&["INFY", "TCS"]);
+    engine.hears().await;
+    while link.next().await != Status::Connected {}
+    engine.say.send(said(None)).unwrap();
+    assert!(matches!(link.report().await, Report::State(_)));
+    let both = [("INFY", "unknown_symbol"), ("TCS", "unknown_symbol")];
+    engine.say.send(answered(&[], &both)).unwrap();
+    let refused = |of: &[&str]| {
+        let refused = of.iter().map(|s| (key_of(s), "unknown_symbol".into()));
+        Report::Refused(refused.collect())
+    };
+    assert_eq!(link.report().await, refused(&["INFY", "TCS"]));
+    // The same list: asking would change nothing.
+    engine.say.send(said(None)).unwrap();
+    assert!(matches!(link.report().await, Report::State(_)));
+    link.stays().await;
+    assert!(engine.heard.try_recv().is_err());
+
+    let today = Some("2026-12-30T02:30:05Z");
+    engine.say.send(said(today)).unwrap();
+    assert!(matches!(link.report().await, Report::State(_)));
+    let both = ("subscribe".into(), vec!["INFY".into(), "TCS".into()]);
+    assert_eq!(asked(&engine.hears().await), both);
+    let one = [("TCS", "unknown_symbol")];
+    engine.say.send(answered(&["INFY"], &one)).unwrap();
+    assert_eq!(link.report().await, refused(&["TCS"]));
+}
+
+#[tokio::test]
+async fn a_symbol_without_room_is_asked_for_when_another_goes() {
+    let no_room = answered(&["INFY"], &[("TCS", TOO_MANY)]);
+    let gone = answered(&[], &[]).replace("subscribe", "unsubscribe");
+    // The refusal may still be on its way when the other one goes.
+    for late in [false, true] {
+        let mut engine = stand_in(0, "prism-engine").await;
+        let mut link = link(engine.port, Ok("right"), None);
+        link.want(&["INFY", "TCS"]);
+        engine.hears().await;
+        while link.next().await != Status::Connected {}
+        if !late {
+            engine.say.send(no_room.clone()).unwrap();
+            assert!(matches!(link.report().await, Report::Refused(_)));
+        }
+        link.want(&["TCS"]);
+        let first = asked(&engine.hears().await);
+        assert_eq!(first, ("unsubscribe".into(), vec!["INFY".into()]));
+        if late {
+            engine.say.send(no_room.clone()).unwrap();
+        }
+        engine.say.send(gone.clone()).unwrap();
+        let second = asked(&engine.hears().await);
+        assert_eq!(second, ("subscribe".into(), vec!["TCS".into()]));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_contract_is_asked_for_again_when_it_is_replayed() {
+    let mut engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    link.want(&["OLDFUT"]);
+    engine.hears().await;
+    while link.next().await != Status::Connected {}
+    engine.say.send(a_status(false).to_string()).unwrap();
+    assert!(matches!(link.report().await, Report::State(_)));
+    let refused = [("OLDFUT", "unknown_symbol")];
+    engine.say.send(answered(&[], &refused)).unwrap();
+    assert!(matches!(link.report().await, Report::Refused(_)));
+
+    let mut replaying = a_status(false);
+    replaying["replay"] = json!({ "state": "playing", "instrument": key_of("OLDFUT") });
+    engine.say.send(replaying.to_string()).unwrap();
+    let again = ("subscribe".into(), vec!["OLDFUT".into()]);
+    assert_eq!(asked(&engine.hears().await), again);
+}
+
+#[tokio::test]
+async fn a_price_reaches_the_app() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    let tick = json!({
+        "type": "tick",
+        "instrument": { "exchange": "NSE", "symbol": "INFY" },
+        "ltp": "1098.40",
+        "volume": null,
+        "time": "2026-12-30T04:00:00Z",
+        "previous_close": "1088.50",
+        "replay": false,
+    });
+    engine.say.send(tick.to_string()).unwrap();
+    let Report::Tick {
+        tick: heard,
+        replay: false,
+    } = link.report().await
+    else {
+        panic!("not a tick");
+    };
+    assert_eq!(heard.instrument, key_of("INFY"));
+    assert_eq!(heard.ltp.to_string(), "1098.40");
+    assert_eq!(heard.previous_close.unwrap().to_string(), "1088.50");
+}
+
 #[tokio::test]
 async fn an_engine_that_went_away_is_not_running_until_it_is_back() {
     let engine = stand_in(0, "prism-engine").await;
@@ -423,6 +549,8 @@ fn a_status(halted: bool) -> Value {
         "halts": 0,
         "replay": { "state": "off" },
         "brokers": [{ "broker": "paper", "session": "logged_in" }],
+        "symbols": { "count": 0, "downloaded_at": null, "error": null },
+        "watchlists": 0,
     })
 }
 

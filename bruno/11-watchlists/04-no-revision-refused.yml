@@ -1,0 +1,38 @@
+info:
+  name: A save without a revision is refused
+  type: http
+  seq: 4
+
+http:
+  method: PUT
+  url: "{{baseUrl}}/api/v1/watchlists"
+  body:
+    type: json
+    data: |-
+      { "lists": [] }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("the message names it", () => {
+          expect(res.body.message).to.include("revision");
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "400"
+    - expression: res.body.code
+      operator: eq
+      value: "invalid_request"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

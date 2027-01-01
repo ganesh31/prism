@@ -445,6 +445,10 @@ pub struct Tick {
     pub ltp: Decimal,
     pub volume: Option<u64>,
     pub time: DateTime<Utc>,
+    /// The close of the trading day before, for the day's change; `None` if
+    /// the feed did not give it.
+    #[serde(default)]
+    pub previous_close: Option<Decimal>,
 }
 
 /// The bar sizes brokers supply; any N-minute bar is built from `Minute1`.

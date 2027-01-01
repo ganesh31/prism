@@ -38,6 +38,7 @@ pub const FRESH_FOR: Duration = Duration::seconds(60);
 pub struct LatestPrice {
     pub price: Decimal,
     pub time: DateTime<Utc>,
+    pub previous_close: Option<Decimal>,
 }
 
 pub struct FeedBus {
@@ -84,6 +85,7 @@ impl FeedBus {
             LatestPrice {
                 price: tick.ltp,
                 time: tick.time,
+                previous_close: tick.previous_close,
             },
         );
         // No consumers is not an error: the latest price is still kept.
@@ -329,6 +331,7 @@ mod tests {
             ltp,
             volume: None,
             time: at(time),
+            previous_close: None,
         }
     }
 
@@ -429,7 +432,8 @@ mod tests {
             bus.latest(&infy()),
             Some(LatestPrice {
                 price: dec!(1502.05),
-                time: at("2026-12-21T04:00:01Z")
+                time: at("2026-12-21T04:00:01Z"),
+                previous_close: None,
             })
         );
         assert_eq!(bus.latest(&InstrumentKey::new(Exchange::Nse, "TCS")), None);

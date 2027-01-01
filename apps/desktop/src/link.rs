@@ -15,9 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use prism_core::InstrumentKey;
+use prism_core::{InstrumentKey, Tick};
 use prism_secrets::{ExposeSecret as _, KeychainStore, SecretString};
 use reqwest::Method;
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -53,6 +54,14 @@ pub enum Report {
         halted: bool,
         halts: u64,
     },
+    /// A price of a symbol the widgets need.
+    Tick {
+        tick: Tick,
+        /// It is a replay's.
+        replay: bool,
+    },
+    /// All symbols the engine gives no prices for, with its reason's code.
+    Refused(Refused),
     /// A status this app can't read, of an engine older or newer than it.
     Unreadable,
 }
@@ -101,6 +110,12 @@ pub enum Command {
 
 /// The symbols the widgets need, and how many need each.
 pub type Wanted = HashMap<InstrumentKey, usize>;
+
+/// Symbols the engine refused, and the code it gave.
+pub type Refused = HashMap<InstrumentKey, String>;
+
+/// The code when a connection has all the symbols it can.
+pub const TOO_MANY: &str = "too_many_symbols";
 
 type Answer<T> = Result<T, String>;
 
@@ -458,7 +473,12 @@ impl Link {
     ) -> Ended {
         let mut heard = Instant::now();
         let mut ask_at = heard + self.config.times.quiet;
+        // Asked for, refused ones too.
         let mut have = HashSet::new();
+        let mut refused = Refused::new();
+        // When the engine's symbol list was downloaded and what it replays, as
+        // it said last: with either new, it may take a symbol it refused.
+        let mut listed = None;
         loop {
             let need: HashSet<_> = wanted.borrow_and_update().keys().cloned().collect();
             for (action, symbols) in [
@@ -481,10 +501,36 @@ impl Link {
                     message = timeout_at(ask_at, socket.next()) => match message {
                         Ok(Some(Ok(message))) => {
                             heard = Instant::now();
-                            if let Message::Text(text) = message
-                                && let Some(report) = report(&text)
+                            let Message::Text(text) = message else { continue };
+                            let message = serde_json::from_str(&text).unwrap_or_default();
+                            if note_refused(&message, &mut refused) {
+                                self.reports.send(Report::Refused(refused.clone())).ok();
+                            }
+                            // Answers come in order, so every refusal before
+                            // it is known, and now there is room.
+                            if message["type"] == "unsubscribe"
+                                && refused.values().any(|code| code == TOO_MANY)
                             {
-                                self.reports.send(report).ok();
+                                have.retain(|key| {
+                                    refused.get(key).is_none_or(|code| code != TOO_MANY)
+                                });
+                                break;
+                            }
+                            let Some(report) = report(&message) else { continue };
+                            let known = match &report {
+                                Report::State(state) => {
+                                    Some((state.symbols_at.clone(), state.replayed.clone()))
+                                }
+                                _ => listed.clone(),
+                            };
+                            self.reports.send(report).ok();
+                            if listed != known {
+                                listed = known;
+                                if refused.is_empty() {
+                                    continue;
+                                }
+                                have.retain(|key| !refused.contains_key(key));
+                                break;
                             }
                         }
                         Ok(_) => return Ended::Dropped,
@@ -563,13 +609,34 @@ fn http(wait: Duration) -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
+/// Reads the answer to a subscribe or unsubscribe. Whether `refused` changed.
+fn note_refused(message: &Value, refused: &mut Refused) -> bool {
+    if !matches!(message["type"].as_str(), Some("subscribe" | "unsubscribe")) {
+        return false;
+    }
+    let before = refused.clone();
+    let held = Vec::<InstrumentKey>::deserialize(&message["symbols"]).unwrap_or_default();
+    held.iter().for_each(|key| {
+        refused.remove(key);
+    });
+    for row in message["refused"].as_array().into_iter().flatten() {
+        if let (Ok(key), Some(code)) = (InstrumentKey::deserialize(row), row["code"].as_str()) {
+            refused.insert(key, code.to_owned());
+        }
+    }
+    *refused != before
+}
+
 /// What a message says, if the app uses it. No widget uses the others yet.
-fn report(text: &str) -> Option<Report> {
-    let message: Value = serde_json::from_str(text).ok()?;
+fn report(message: &Value) -> Option<Report> {
     match (message["type"].as_str()?, message["event"].as_str()) {
-        ("status", _) => Some(match EngineState::read(&message) {
+        ("status", _) => Some(match EngineState::read(message) {
             Some(state) => Report::State(state),
             None => Report::Unreadable,
+        }),
+        ("tick", _) => Some(Report::Tick {
+            tick: Tick::deserialize(message).ok()?,
+            replay: message["replay"].as_bool()?,
         }),
         ("risk", Some("kill_switch")) => {
             match (message["halted"].as_bool(), message["halts"].as_u64()) {

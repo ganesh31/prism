@@ -367,6 +367,7 @@ pub(crate) mod tests {
             ltp: dec!(1512.35),
             volume: None,
             time: chrono::Utc::now(),
+            previous_close: None,
         })
         .unwrap();
         drop(tx);

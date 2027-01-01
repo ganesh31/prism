@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use prism_core::ist_date;
 use prism_store::Store;
 use prism_symbols::{SymbolMaster, Symbols, refresh};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const RETRY: Duration = Duration::from_secs(15 * 60);
@@ -22,22 +22,50 @@ const TICK: Duration = Duration::from_secs(60);
 /// Mismatches past this many are named together in one warning.
 const LOGGED_MISMATCHES: usize = 50;
 
-/// Whether the symbol list is being kept fresh, for the app. Clones share it.
+/// How the symbol list stands, for the app. Clones share it.
 #[derive(Clone, Default)]
-pub struct Health(Arc<Mutex<Option<String>>>);
+pub struct Health(Arc<Mutex<Stands>>);
+
+#[derive(Default)]
+struct Stands {
+    downloaded_at: Option<DateTime<Utc>>,
+    error: Option<String>,
+}
 
 impl Health {
-    pub fn note<T>(&self, download: &anyhow::Result<T>) {
-        let error = download.as_ref().err().map(|e| e.to_string());
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = error;
+    /// Of a list downloaded at `at`.
+    pub fn new(at: Option<DateTime<Utc>>) -> Self {
+        Self(Arc::new(Mutex::new(Stands {
+            downloaded_at: at,
+            error: None,
+        })))
+    }
+
+    pub fn note(&self, download: &anyhow::Result<DateTime<Utc>>) {
+        let mut health = self.lock();
+        match download {
+            Ok(at) => {
+                *health = Stands {
+                    downloaded_at: Some(*at),
+                    error: None,
+                }
+            }
+            Err(e) => health.error = Some(e.to_string()),
+        }
+    }
+
+    /// When the list in use was downloaded; `None` without one.
+    pub fn downloaded_at(&self) -> Option<DateTime<Utc>> {
+        self.lock().downloaded_at
     }
 
     /// Why the last download failed; `None` if it did not.
     pub fn error(&self) -> Option<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.lock().error.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Stands> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -167,9 +195,14 @@ mod tests {
     fn a_failed_download_shows_until_one_succeeds() {
         let health = Health::default();
         assert_eq!(health.error(), None);
-        health.note::<()>(&Err(anyhow::anyhow!("no answer")));
+        health.note(&Err(anyhow::anyhow!("no answer")));
         assert_eq!(health.clone().error().as_deref(), Some("no answer"));
-        health.note(&Ok(()));
+        let at = Utc::now();
+        health.note(&Ok(at));
+        assert_eq!(health.downloaded_at(), Some(at));
+        health.note(&Err(anyhow::anyhow!("no answer")));
+        assert_eq!(health.downloaded_at(), Some(at), "still in use");
+        health.note(&Ok(at));
         assert_eq!(health.error(), None);
     }
 }

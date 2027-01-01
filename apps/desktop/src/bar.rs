@@ -19,7 +19,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, AnyWindowHandle, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, WeakEntity, Window, div, px,
 };
@@ -367,6 +367,17 @@ pub fn notify(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) 
             note.child(text.clone()).into_any_element()
         });
     window.push_notification(note, cx);
+}
+
+/// Says it in `window`, or in any other if that one is closed by now.
+pub fn notify_anywhere(window: AnyWindowHandle, cx: &mut App, text: String) {
+    for window in std::iter::once(window).chain(cx.windows()) {
+        let text = text.clone();
+        let told = window.update(cx, |_, window, cx| notify(window, cx, text));
+        if told.is_ok() {
+            return;
+        }
+    }
 }
 
 type Then = Rc<dyn Fn(&mut Window, &mut App)>;

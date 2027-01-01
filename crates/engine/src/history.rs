@@ -218,6 +218,12 @@ impl History {
         }
     }
 
+    /// Waits until a request to Nuvama may go out. First prices take turns
+    /// with history: Nuvama's limit is for both.
+    pub async fn wait_for_slot(&self) {
+        self.inner.wait_for_slot().await;
+    }
+
     /// Brings the stored candles up to date, and waits for the newest page
     /// only. A second open joins the job already running.
     pub async fn open(&self, key: &InstrumentKey, tf: Timeframe, now: DateTime<Utc>) -> Opened {
@@ -1340,6 +1346,7 @@ pub(crate) mod tests {
             ltp,
             volume: Some(volume),
             time: utc(at),
+            previous_close: None,
         }
     }
 

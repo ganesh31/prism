@@ -13,12 +13,14 @@ mod follow;
 mod history;
 mod live;
 mod login;
+mod opening;
 mod orders;
 mod replay;
 mod secrets_cmd;
 mod settings;
 mod stop;
 mod symbol_master;
+mod watchlists;
 mod ws;
 
 use axum::{
@@ -28,9 +30,9 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use prism_broker::{BrokerPlugin, PendingLogins, Registry};
+use prism_broker::{BrokerPlugin, PendingLogins, Registry, SymbolMap};
 use prism_broker_dhan::{DhanConfig, DhanPlugin};
-use prism_broker_nuvama::NuvamaPlugin;
+use prism_broker_nuvama::{NIFTY_500, NuvamaPlugin};
 use prism_core::*;
 use prism_oms::{
     ActiveBroker, BrokerSettings, Oms, OmsError, PaperBroker, PaperHours, PaperPlugin, Placed,
@@ -68,6 +70,8 @@ struct AppState {
     /// Every broker, to report its session.
     brokers: Registry,
     symbol_health: symbol_master::Health,
+    /// The watchlists' revision, for the app to hear of a change.
+    watchlists: watchlists::Revision,
 }
 
 type Shared = Arc<AppState>;
@@ -218,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
     // orders and search work from the start.
     let (symbols, mut downloaded_at) = symbol_master::load(&store)?;
     let http = reqwest::Client::new();
-    let symbol_health = symbol_master::Health::default();
+    let symbol_health = symbol_master::Health::new(downloaded_at);
     let mut startup_failed = false;
     if downloaded_at.is_none() {
         let download = symbol_master::download(&store, &symbols, &http, &symbol_health);
@@ -319,6 +323,7 @@ async fn main() -> anyhow::Result<()> {
         "active broker ready"
     );
 
+    let revision = watchlists::Revision::new(store.watchlists()?.revision);
     let state = Arc::new(AppState {
         oms,
         symbols,
@@ -335,6 +340,7 @@ async fn main() -> anyhow::Result<()> {
         live: hub.clone(),
         brokers: registry.clone(),
         symbol_health,
+        watchlists: revision,
     });
     let st = state.clone();
     let paper_book = paper.clone();
@@ -346,7 +352,24 @@ async fn main() -> anyhow::Result<()> {
         )
     }));
 
+    let (login, st) = (state.clone(), state.clone());
+    tokio::spawn(opening::run(
+        state.live.clone(),
+        move || login.nuvama.session_id(),
+        move |keys| {
+            let st = st.clone();
+            async move {
+                st.history.wait_for_slot().await;
+                let tokens = st.symbols.nuvama_tokens();
+                let wanted = keys.into_iter();
+                let wanted = wanted.filter_map(|key| Some((tokens.broker_symbol(&key)?, key)));
+                st.nuvama.index_quotes(NIFTY_500, &wanted.collect()).await
+            }
+        },
+    ));
+
     tokio::spawn(follow::run(state.clone()));
+    tokio::spawn(watchlists::add_starters(state.clone()));
 
     let app = Router::new()
         .route("/ws", get(ws::upgrade))
@@ -370,6 +393,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/v1/settings",
             get(settings::read).put(settings::change),
+        )
+        .route(
+            "/api/v1/watchlists",
+            get(watchlists::read).put(watchlists::change),
         )
         .route("/api/v1/brokers", get(brokers::list))
         .route(
@@ -757,6 +784,7 @@ mod tests {
             live: live::Live::new(Arc::default()),
             brokers: registry,
             symbol_health: Default::default(),
+            watchlists: watchlists::Revision::new(0),
         }
     }
 

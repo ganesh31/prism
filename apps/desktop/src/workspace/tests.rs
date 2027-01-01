@@ -22,6 +22,7 @@ use crate::state::{BrokerRow, EngineState, Session};
 mod kill_switch;
 mod prices;
 mod start;
+mod watchlist;
 
 const DEFAULT: &str = "h[(watchlist*) v[(chart*) (orders* positions trades)]]";
 
@@ -753,13 +754,14 @@ impl TestApp {
         self.draw(cx);
     }
 
-    /// Clicks a sample symbol in the watchlist.
+    /// Clicks a symbol in the watchlist, with an engine or without.
     fn choose(&self, symbol: &str, cx: &mut TestAppContext) {
+        self.has_symbols(cx);
         cx.update_window(self.window, |_, window, cx| {
-            let rows = window.find_all_by_role(gpui_kit::Role::Button);
             let label = format!("NSE:{symbol}");
-            let row = rows.iter().find(|row| row.label() == Some(&label));
-            let at = row.expect("a sample symbol").bounds().center();
+            let mut rows = (0..50usize).filter_map(|i| window.try_find(("row", i)));
+            let row = rows.find(|row| row.label() == Some(&label));
+            let at = row.expect("a row with the symbol").bounds().center();
             click(window, at, cx);
         })
         .unwrap();
@@ -1068,9 +1070,14 @@ fn calm() -> EngineState {
         halted: false,
         halts: 0,
         replaying: false,
+        replayed: None,
         sessions: ["paper", "dhan_sandbox", "nuvama"]
             .map(|id| (id.into(), Session::LoggedIn))
             .into(),
+        symbols: 100,
+        symbols_at: None,
+        symbols_error: None,
+        watchlists: 0,
     }
 }
 
@@ -1091,7 +1098,9 @@ impl TestApp {
             ("GET", "/api/v1/brokers")
         );
         ask.answer.send(reply(200, brokers())).unwrap();
+        let revision = state.watchlists;
         self.say(state, cx);
+        self.answers(watchlist::READ, watchlist::lists(revision, json!([])), cx);
     }
 
     fn say(&self, state: EngineState, cx: &mut TestAppContext) {
@@ -1154,6 +1163,8 @@ async fn the_brokers_are_asked_for_again_if_that_failed(cx: &mut TestAppContext)
     app.engine.tell(Status::Connected);
     app.draw(cx);
     let ask = app.engine.asked().unwrap();
+    app.say(calm(), cx);
+    app.answers(watchlist::READ, watchlist::lists(0, json!([])), cx);
     app.say(calm(), cx);
     assert!(app.engine.asked().is_none(), "one question at a time");
     ask.answer.send(Err(link::AskError::NoAnswer)).unwrap();
@@ -1430,15 +1441,20 @@ async fn charts_need_their_symbols(cx: &mut TestAppContext) {
         needed.sort();
         needed
     };
+    // Not by a watchlist, which needs its own symbols.
+    let choose = |symbol: &str, cx: &mut TestAppContext| {
+        cx.update(|cx| charts::choose(&key(symbol), cx));
+        app.draw(cx);
+    };
     assert_eq!(needed(&app), []);
-    app.choose("INFY", cx);
+    choose("INFY", cx);
     assert_eq!(needed(&app), [("INFY".into(), 1)]);
     app.add(Chart, cx);
     assert_eq!(needed(&app), [("INFY".into(), 2)]);
 
     let first = app.widget(Chart, cx);
     app.click_chart(0, cx);
-    app.choose("TCS", cx);
+    choose("TCS", cx);
     assert_eq!(needed(&app), [("INFY".into(), 1), ("TCS".into(), 1)]);
     // Popped out it still needs it; closed it doesn't.
     app.act(cx, |w, _, cx| w.pop_out(&first, cx));

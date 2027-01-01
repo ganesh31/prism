@@ -1,5 +1,6 @@
 //! What the engine says of itself, as plain types (docs/SPEC.md, Engine API).
 
+use prism_core::InstrumentKey;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -12,7 +13,7 @@ pub enum Session {
     NotSetUp,
 }
 
-/// The parts of the `/ws` `status` that the bar shows.
+/// The parts of the `/ws` `status` that the app uses.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineState {
     /// The broker orders go to now.
@@ -25,8 +26,18 @@ pub struct EngineState {
     /// How often it was turned on. Turning it off names the time you saw.
     pub halts: u64,
     pub replaying: bool,
+    /// The symbol being replayed.
+    pub replayed: Option<InstrumentKey>,
     /// By broker id, in display order.
     pub sessions: Vec<(String, Session)>,
+    /// How many instruments the engine knows, 0 without a symbol list,
+    pub symbols: u64,
+    /// when that list was downloaded,
+    pub symbols_at: Option<String>,
+    /// and why the last download failed.
+    pub symbols_error: Option<String>,
+    /// Goes up when the watchlists change.
+    pub watchlists: u64,
 }
 
 impl EngineState {
@@ -44,7 +55,12 @@ impl EngineState {
             halted: status["halted"].as_bool()?,
             halts: status["halts"].as_u64()?,
             replaying: status["replay"]["state"].as_str()? != "off",
+            replayed: InstrumentKey::deserialize(&status["replay"]["instrument"]).ok(),
             sessions: sessions.collect::<Option<_>>()?,
+            symbols: status["symbols"]["count"].as_u64()?,
+            symbols_at: Option::deserialize(status["symbols"].get("downloaded_at")?).ok()?,
+            symbols_error: Option::deserialize(status["symbols"].get("error")?).ok()?,
+            watchlists: status["watchlists"].as_u64()?,
         })
     }
 
@@ -189,13 +205,18 @@ mod tests {
             "books": 3,
             "halted": true,
             "halts": 2,
-            "replay": { "state": "paused", "date": "2026-12-23" },
+            "replay": {
+                "state": "paused",
+                "instrument": { "exchange": "NSE", "symbol": "INFY" },
+                "date": "2026-12-23",
+            },
             "brokers": [
                 { "broker": "paper", "session": "logged_in" },
                 { "broker": "dhan_sandbox", "session": "not_set_up" },
                 { "broker": "nuvama", "session": "expired" },
             ],
-            "symbols": { "count": 0, "error": null },
+            "symbols": { "count": 0, "downloaded_at": null, "error": "no network" },
+            "watchlists": 4,
         })
     }
 
@@ -208,11 +229,16 @@ mod tests {
             halted: true,
             halts: 2,
             replaying: true,
+            replayed: Some(InstrumentKey::new(prism_core::Exchange::Nse, "INFY")),
             sessions: vec![
                 ("paper".into(), Session::LoggedIn),
                 ("dhan_sandbox".into(), Session::NotSetUp),
                 ("nuvama".into(), Session::Expired),
             ],
+            symbols: 0,
+            symbols_at: None,
+            symbols_error: Some("no network".into()),
+            watchlists: 4,
         };
         assert_eq!(EngineState::read(&status()), Some(expected));
 
@@ -221,6 +247,7 @@ mod tests {
         none["replay"] = json!({ "state": "off" });
         let none = EngineState::read(&none).unwrap();
         assert_eq!((none.active, none.replaying), (None, false));
+        assert_eq!(none.replayed, None);
     }
 
     #[test]
@@ -241,7 +268,14 @@ mod tests {
     #[test]
     fn a_status_that_cannot_be_trusted_is_not_read() {
         // An engine older than the app.
-        for missing in ["active", "paper_mode", "halted", "halts"] {
+        for missing in [
+            "active",
+            "paper_mode",
+            "halted",
+            "halts",
+            "symbols",
+            "watchlists",
+        ] {
             let mut old = status();
             old.as_object_mut().unwrap().remove(missing);
             assert_eq!(EngineState::read(&old), None, "{missing}");
@@ -271,10 +305,15 @@ mod tests {
             halted: false,
             halts: 0,
             replaying: false,
+            replayed: None,
             sessions: vec![
                 ("paper".into(), Session::LoggedIn),
                 ("dhan_sandbox".into(), dhan),
             ],
+            symbols: 1,
+            symbols_at: None,
+            symbols_error: None,
+            watchlists: 0,
         };
         let (dhan, on) = (Some("dhan_sandbox"), Session::LoggedIn);
         let replay = EngineState {

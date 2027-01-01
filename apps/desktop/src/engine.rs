@@ -13,7 +13,9 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::link::{self, Answered, Ask, AskError, Command, Config, Report, Status, Times, Wanted};
+use crate::quotes::{self, Quotes};
 use crate::state::{BrokerRow, EngineState, Session};
+use crate::watchlists;
 
 pub struct Engine {
     status: Status,
@@ -78,6 +80,7 @@ pub(crate) fn attach(
     mut reports: mpsc::UnboundedReceiver<Report>,
     cx: &mut App,
 ) {
+    quotes::register(cx);
     let engine = cx.new(|cx: &mut Context<Engine>| Engine {
         status: Status::Starting,
         said: None,
@@ -89,8 +92,12 @@ pub(crate) fn attach(
         asks,
         wanted: Arc::new(wanted),
         _listening: cx.spawn(async move |this, cx| {
-            while let Some(report) = reports.recv().await {
-                let told = this.update(cx, |this, cx| this.hear(report, cx));
+            // Prices come many at a time, and are drawn once.
+            let mut heard = Vec::new();
+            while reports.recv_many(&mut heard, 1024).await > 0 {
+                let told = this.update(cx, |this, cx| {
+                    heard.drain(..).for_each(|report| this.hear(report, cx));
+                });
                 if told.is_err() {
                     return;
                 }
@@ -98,6 +105,7 @@ pub(crate) fn attach(
         }),
     });
     cx.set_global(TheEngine(engine));
+    watchlists::register(cx);
     cx.on_app_quit(|cx| {
         the(cx).read(cx).stop();
         async {}
@@ -168,16 +176,27 @@ impl Engine {
                 self.unreadable = false;
                 self.status = status;
                 if self.status == Status::Connected {
+                    // The engine sends what it has.
+                    quotes::the(cx).update(cx, Quotes::clear);
                     self.ask_brokers(cx);
                 }
             }
             Report::State(state) => {
+                quotes::the(cx).update(cx, |quotes, cx| {
+                    quotes.end_replays(state.replayed.as_ref(), cx);
+                });
                 self.compare(&state, cx);
                 (self.said, self.current) = (Some(state), true);
                 self.unreadable = false;
                 if self.asking.is_none() {
                     self.ask_brokers(cx);
                 }
+            }
+            Report::Tick { tick, replay } => {
+                return quotes::the(cx).update(cx, |quotes, cx| quotes.set(tick, replay, cx));
+            }
+            Report::Refused(refused) => {
+                return quotes::the(cx).update(cx, |quotes, cx| quotes.set_refused(refused, cx));
             }
             Report::Unreadable => (self.current, self.unreadable) = (false, true),
             Report::KillSwitch { halted, halts } => {

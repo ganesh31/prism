@@ -12,7 +12,7 @@ use gpui_kit::{
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::bar::notify;
+use crate::bar::notify_anywhere;
 use crate::engine;
 use crate::link::AskError;
 
@@ -55,15 +55,7 @@ fn turn(on: bool, body: Value, window: AnyWindowHandle, cx: &mut App) {
                 format!("No answer from the engine: the kill switch {still}")
             }
         };
-        // The window may be closed by now. Then any other says it.
-        let others = cx.update(|cx| cx.windows());
-        for window in std::iter::once(window).chain(others) {
-            let said = said.clone();
-            let told = window.update(cx, |_, window, cx| notify(window, cx, said));
-            if told.is_ok() {
-                return;
-            }
-        }
+        cx.update(|cx| notify_anywhere(window, cx, said));
     })
     .detach();
 }

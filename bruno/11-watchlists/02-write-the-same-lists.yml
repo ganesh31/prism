@@ -1,0 +1,36 @@
+info:
+  name: Write the same lists back
+  type: http
+  seq: 2
+
+http:
+  method: PUT
+  url: "{{baseUrl}}/api/v1/watchlists"
+  body:
+    type: json
+    data: |-
+      { "revision": {{watchlistsRevision}}, "lists": {{watchlists}} }
+  auth:
+    type: apikey
+    key: x-api-key
+    value: "{{apiKey}}"
+    placement: header
+
+runtime:
+  scripts:
+    - type: tests
+      code: |-
+        test("the lists are as they were, one revision later", () => {
+          expect(res.body.data.lists).to.deep.equal(JSON.parse(bru.getVar("watchlists")));
+          expect(res.body.data.revision).to.equal(Number(bru.getVar("watchlistsRevision")) + 1);
+        });
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: "200"
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
