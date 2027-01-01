@@ -57,6 +57,10 @@ impl HistorySource for NuvamaHistory {
         crate::NUVAMA_ID
     }
 
+    fn ready(&self) -> BrokerResult<()> {
+        self.account.auth_headers(Utc::now()).map(|_| ())
+    }
+
     async fn fetch_candles(
         &self,
         instrument: &InstrumentKey,
@@ -713,6 +717,7 @@ mod tests {
         );
         assert!(p.capabilities().history);
         let source = p.history().unwrap();
+        assert!(matches!(source.ready(), Err(BrokerError::Unauthorized)));
         let (from, to) = (utc("2026-12-18T00:00:00Z"), utc("2026-12-19T00:00:00Z"));
         let fetch = |k: InstrumentKey| {
             let source = source.clone();

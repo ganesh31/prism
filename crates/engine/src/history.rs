@@ -171,7 +171,8 @@ impl History {
             pages.asked.entry(id.clone()).or_insert_with(new).clone()
         };
         let coming = match asked {
-            Asked::Kept(page) => return Ok(page),
+            // Charts need a login, also for what is here already.
+            Asked::Kept(page) => return self.source.ready().map(|()| page).map_err(Arc::new),
             Asked::Coming(coming) => coming,
         };
         let fetched = coming.get_or_init(|| self.fetch(key, tf, end)).await;
@@ -502,6 +503,7 @@ pub(crate) mod tests {
         errors: Mutex<Vec<Option<BrokerError>>>,
         /// Unreadable bars in the next page.
         unreadable: Mutex<usize>,
+        logged_out: Mutex<bool>,
     }
 
     impl Fake {
@@ -527,6 +529,13 @@ pub(crate) mod tests {
     impl HistorySource for Fake {
         fn id(&self) -> &'static str {
             "fake"
+        }
+
+        fn ready(&self) -> BrokerResult<()> {
+            match *self.logged_out.lock().unwrap() {
+                true => Err(BrokerError::Unauthorized),
+                false => Ok(()),
+            }
         }
 
         async fn fetch_candles(
@@ -761,6 +770,27 @@ pub(crate) mod tests {
         assert_eq!(source.requests(), 1, "the page with a hole was kept");
         page(&h, QUARTER, "2026-12-16").await;
         assert_eq!(source.requests(), 0, "the whole one is kept");
+    }
+
+    #[tokio::test]
+    async fn a_kept_page_needs_a_login_too() {
+        let source = Fake::new(quarters(&WEEK), 1500);
+        let st = engine(source.clone());
+        let q = "symbol=INFY&exchange=NSE&interval=15m&end_date=2026-12-16";
+        let (status, kept) = get(st.clone(), "k", q).await;
+        assert_eq!((status, source.requests()), (StatusCode::OK, 1));
+
+        *source.logged_out.lock().unwrap() = true;
+        let (status, body) = get(st.clone(), "k", q).await;
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::CONFLICT, &json!("not_logged_in"))
+        );
+
+        // Past candles are the same for every login.
+        *source.logged_out.lock().unwrap() = false;
+        assert_eq!(get(st, "k", q).await, (StatusCode::OK, kept));
+        assert_eq!(source.requests(), 0);
     }
 
     #[tokio::test]
