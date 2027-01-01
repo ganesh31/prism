@@ -716,7 +716,7 @@ impl Inner {
 fn day_start(tf: Timeframe, date: NaiveDate) -> DateTime<Utc> {
     let midnight = date.and_time(NaiveTime::MIN);
     match tf {
-        Timeframe::Minute1 => midnight
+        Timeframe::Minute1 | Timeframe::Minute5 | Timeframe::Minute15 => midnight
             .and_local_timezone(ist())
             .single()
             .expect("IST has no gaps")
@@ -729,7 +729,9 @@ fn day_start(tf: Timeframe, date: NaiveDate) -> DateTime<Utc> {
 /// Where a chart ending on `last` starts if no start is asked for.
 fn window_start(tf: Timeframe, last: NaiveDate) -> DateTime<Utc> {
     let date = match tf {
-        Timeframe::Minute1 => last - Days::new(MINUTE_DAYS),
+        Timeframe::Minute1 | Timeframe::Minute5 | Timeframe::Minute15 => {
+            last - Days::new(MINUTE_DAYS)
+        }
         Timeframe::Day1 => last - Months::new(12 * DAILY_YEARS),
     };
     day_start(tf, date)
@@ -739,7 +741,7 @@ fn window_start(tf: Timeframe, last: NaiveDate) -> DateTime<Utc> {
 /// today's daily candle as it stands.
 fn fetch_end(tf: Timeframe, now: DateTime<Utc>) -> DateTime<Utc> {
     match tf {
-        Timeframe::Minute1 => to_minute(now),
+        Timeframe::Minute1 | Timeframe::Minute5 | Timeframe::Minute15 => to_minute(now),
         Timeframe::Day1 => day_start(tf, ist_date(now) + Days::new(1)),
     }
 }

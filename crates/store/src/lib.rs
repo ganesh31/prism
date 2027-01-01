@@ -243,6 +243,8 @@ pub trait CandleStore: Send + Sync {
 fn timeframe_code(tf: Timeframe) -> &'static str {
     match tf {
         Timeframe::Minute1 => "1m",
+        Timeframe::Minute5 => "5m",
+        Timeframe::Minute15 => "15m",
         Timeframe::Day1 => "1D",
     }
 }

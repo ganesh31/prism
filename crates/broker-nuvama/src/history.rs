@@ -1,12 +1,13 @@
 //! Candle history from Nuvama's charts endpoint (docs/SPEC.md, Nuvama data
 //! and history store, History).
 //!
-//! `POST {content}charts/v2/main/{M1|D1}/{exchange}/{asset}/{symbol}`
+//! `POST {content}charts/v2/main/{M1|M5|M15|D1}/{exchange}/{asset}/{symbol}`
 //! answers one page of candles, paged backwards with `ltt`. Per OpenAlgo,
 //! which checked it live:
 //!
 //! - no `ltt`: the latest page, today included;
-//! - `M1` with `ltt` = D: about 1500 candles up to the day before D;
+//! - `M1` with `ltt` = D: about 1500 candles up to the day before D
+//!   (`M5` and `M15` too, asked on 1 Jan 2027);
 //! - `D1` with `ltt` = D: about six years up to the end of the year before
 //!   D's. Pages are whole years.
 //!
@@ -101,6 +102,8 @@ impl HistorySource for NuvamaHistory {
 fn code(tf: Timeframe) -> &'static str {
     match tf {
         Timeframe::Minute1 => "M1",
+        Timeframe::Minute5 => "M5",
+        Timeframe::Minute15 => "M15",
         Timeframe::Day1 => "D1",
     }
 }
@@ -127,12 +130,12 @@ fn route(i: &Instrument, tf: Timeframe) -> Option<String> {
 /// the latest page.
 fn page_before(tf: Timeframe, to: DateTime<Utc>, today: NaiveDate) -> Option<NaiveDate> {
     let last = to - Duration::milliseconds(1);
-    match tf {
-        Timeframe::Minute1 => {
+    match tf.minutes() {
+        Some(_) => {
             let day = ist_date(last);
             (day < today).then(|| day + Days::new(1))
         }
-        Timeframe::Day1 => {
+        None => {
             let year = last.date_naive().year();
             (year < today.year()).then(|| new_year(year + 1))
         }
@@ -184,8 +187,8 @@ fn read_page(
     let (mut candles, bad) = decode(body, tf)?;
     let older = candles
         .first()
-        .map(|c| match tf {
-            Timeframe::Minute1 => {
+        .map(|c| match tf.minutes() {
+            Some(_) => {
                 let local = c.time.with_timezone(&ist());
                 let midnight = local.date_naive().and_time(chrono::NaiveTime::MIN);
                 // A page can start partway through a day; asking for the
@@ -200,7 +203,7 @@ fn read_page(
                     c.time
                 }
             }
-            Timeframe::Day1 => new_year(c.time.year())
+            None => new_year(c.time.year())
                 .and_time(chrono::NaiveTime::MIN)
                 .and_utc(),
         })
@@ -288,7 +291,7 @@ fn decode(body: &Value, tf: Timeframe) -> BrokerResult<Decoded> {
         // Nuvama splits some minutes (often the last) into two bars with
         // one stamp; only both together agree with the daily candle.
         // OpenAlgo keeps the first. A bar sent twice is just a repeat.
-        if tf == Timeframe::Minute1 && next != bar {
+        if tf != Timeframe::Day1 && next != bar {
             bar.high = bar.high.max(next.high);
             bar.low = bar.low.min(next.low);
             bar.close = next.close;
@@ -299,20 +302,20 @@ fn decode(body: &Value, tf: Timeframe) -> BrokerResult<Decoded> {
     Ok((bars, bad))
 }
 
-/// A bar's start from Nuvama's stamp, IST wall-clock text. A 1m bar is
-/// stamped with its close (the first is 09:16), the bar still forming with
+/// A bar's start from Nuvama's stamp, IST wall-clock text. A bar of minutes
+/// is stamped with its close (09:16 for the first 1m one), one forming with
 /// its last tick; a daily bar with its date, which becomes 00:00 UTC as in
 /// OpenAlgo.
 fn bar_start(stamp: &str, tf: Timeframe) -> Option<DateTime<Utc>> {
     let at = NaiveDateTime::parse_from_str(stamp.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
-    match tf {
-        Timeframe::Minute1 => (at - Duration::seconds(1))
+    match tf.minutes() {
+        Some(minutes) => (at - Duration::seconds(1))
             .and_local_timezone(ist())
             .single()?
             .to_utc()
-            .duration_trunc(Duration::minutes(1))
+            .duration_trunc(Duration::minutes(minutes.into()))
             .ok(),
-        Timeframe::Day1 => Some(at.date().and_time(chrono::NaiveTime::MIN).and_utc()),
+        None => Some(at.date().and_time(chrono::NaiveTime::MIN).and_utc()),
     }
 }
 
@@ -370,6 +373,35 @@ mod tests {
             (last.open, last.high, last.low, last.close, last.volume),
             (dec!(22960), dec!(22967), dec!(22959), dec!(22959), 3835)
         );
+    }
+
+    #[test]
+    fn recorded_pages_of_longer_bars_decode() {
+        let (from, to) = ("2026-01-01T00:00:00Z", "2026-11-09T18:30:00Z");
+        for (name, tf, count, first, older) in [
+            (
+                "INFY_M5_2026-11-10",
+                Timeframe::Minute5,
+                1442,
+                "2026-10-13T03:45:00Z",
+                "2026-10-12T18:30:00Z",
+            ),
+            (
+                "INFY_M15_2026-11-10",
+                Timeframe::Minute15,
+                1481,
+                "2026-08-14T03:45:00Z",
+                "2026-08-13T18:30:00Z",
+            ),
+        ] {
+            let page = read(name, tf, from, to);
+            assert_eq!(page.candles.len(), count, "{name}");
+            assert_eq!(page.candles[0].time, utc(first), "{name}");
+            assert_eq!(page.older, Some(utc(older)), "{name}");
+            let last = page.candles.last().unwrap();
+            let end = last.time + Duration::minutes(tf.minutes().unwrap().into());
+            assert_eq!(end, utc("2026-11-09T10:00:00Z"), "{name}");
+        }
     }
 
     #[test]
@@ -446,6 +478,46 @@ mod tests {
             );
         }
         assert_eq!(bar_start("yesterday", Timeframe::Day1), None);
+    }
+
+    #[test]
+    fn longer_bars_move_from_their_close_to_their_start() {
+        let first = utc("2026-12-18T03:45:00Z");
+        let five = |s| bar_start(s, Timeframe::Minute5).unwrap();
+        assert_eq!(five("2026-12-18 09:20:00"), first);
+        // The bar still forming carries its last tick's time.
+        assert_eq!(five("2026-12-18 09:21:07"), utc("2026-12-18T03:50:00Z"));
+        let fifteen = |s| bar_start(s, Timeframe::Minute15).unwrap();
+        assert_eq!(fifteen("2026-12-18 09:30:00"), first);
+        assert_eq!(fifteen("2026-12-18 15:30:00"), utc("2026-12-18T09:45:00Z"));
+        assert_eq!(fifteen("2026-12-18 09:30:01"), utc("2026-12-18T04:00:00Z"));
+    }
+
+    #[test]
+    fn longer_bars_are_paged_and_merged_like_minutes() {
+        let body = answer(&[
+            "2026-12-18 09:20:00",
+            "2026-12-18 09:25:00",
+            "2026-12-18 09:25:00",
+        ]);
+        let mut split = body.clone();
+        split["data"]["pltPnts"]["vol"] = json!([1200, 1000, 30]);
+        let (from, to) = (utc("2026-12-01T00:00:00Z"), utc("2026-12-19T00:00:00Z"));
+        let page = read_page(&split, Timeframe::Minute5, from, to).unwrap();
+        let volumes: Vec<_> = page.candles.iter().map(|c| c.volume).collect();
+        assert_eq!(volumes, [1200, 1030]);
+        assert_eq!(page.older, Some(utc("2026-12-17T18:30:00Z")));
+        let before = page_before(Timeframe::Minute15, page.older.unwrap(), day("2026-12-24"));
+        assert_eq!(before, Some(day("2026-12-18")));
+    }
+
+    #[test]
+    fn each_timeframe_has_nuvamas_code() {
+        let infy = instrument(Exchange::Nse, InstrumentKind::Equity, Some("1594_NSE"));
+        for (tf, code) in [(Timeframe::Minute5, "M5"), (Timeframe::Minute15, "M15")] {
+            let path = format!("charts/v2/main/{code}/NSE/EQUITY/1594_NSE");
+            assert_eq!(route(&infy, tf), Some(path));
+        }
     }
 
     #[test]

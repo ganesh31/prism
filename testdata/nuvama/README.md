@@ -65,22 +65,24 @@ fields of `data` (no account data):
 
 ### History
 
-Recorded from a real session on 23 Dec 2026, after the close:
+Recorded from a real session on 23 Dec 2026, after the close, unless it says
+otherwise:
 
 | File | What |
 |---|---|
 | `history_INFY_M1_2026-11-02.json` | 1m, 28 to 30 Oct; some minutes missing, some sent as two bars |
 | `history_NIFTY29DEC26FUT_M1_2026-10-30.json` | 1m, 27 to 29 Oct; the last minute sent as two bars |
+| `history_INFY_M5_2026-11-10.json` | 5m, 13 Oct to 9 Nov, recorded on 1 Jan 2027; Muhurat trading on 8 Nov |
+| `history_INFY_M15_2026-11-10.json` | 15m, 14 Aug to 9 Nov, recorded on 1 Jan 2027; the first bar of 8 Nov starts at 14:15, before the 14:20 open |
 | `history_INFY_D1_latest.json` | daily, 2021 to 23 Dec 2026; two days sent twice |
 | `history_NIFTY29DEC26FUT_D1_2026-01-01.json` | "No data available", HTTP 222 |
 
 To record more, at any time of day, start the engine with `--record-dir` and
 an empty `--data-dir`, with a Nuvama session from today, then open an
-instrument in both timeframes (Bruno's `07-history`, or
-`GET /api/v1/history?symbol=INFY&exchange=NSE&interval=1m`, then
-`interval=D`).
+instrument in each timeframe (Bruno's `07-history`, or
+`GET /api/v1/history?symbol=INFY&exchange=NSE&interval=1m`, then `5m`, `15m`
+and `D`; `end_date` asks for an older page).
 
-Each page becomes `history_{symbol}_{M1|D1}_{latest|date}.json`, holding the
-HTTP status, the candles and any error text, nothing else of the answer. The
-log says how far back the 1m candles go ("the broker has no older candles").
+Each page becomes `history_{symbol}_{M1|M5|M15|D1}_{latest|date}.json`, holding the
+HTTP status, the candles and any error text, nothing else of the answer.
 Keep one or two pages of each timeframe, and read them before committing.
