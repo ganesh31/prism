@@ -1,6 +1,6 @@
 # Prism MVP tickets
 
-42 tickets in six milestones, in build order, P-16 since moved to Phase 2, P-17 and P-33 dropped, and P-12 taken out again by P-45; each names the spec section it implements and the tickets it waits on.
+43 tickets in six milestones, in build order, P-16 since moved to Phase 2, P-17 and P-33 dropped, and P-12 taken out again by P-45; each names the spec section it implements and the tickets it waits on.
 
 ## M1 · Foundations
 
@@ -94,6 +94,7 @@ Criteria 4 and 5 describe M2 as built. P-45 replaces both: every call is answere
 | P-44 | The active chart in place of link colours, as in OpenAlgo: a watchlist drives the chart last clicked, in any window, with a frame on it; symbol sync in the bar; layouts saved with colours keep opening | Desktop app and watchlists | P-22, P-23 | Done |
 | P-24 | Watchlist widget: named lists, 50-symbol cap, two starter lists, change since the previous close, first prices from Nuvama’s “Nifty 500” group, search to add, reorder; several at once, each with its list, all driving the active chart; asks again for symbols the engine refused while it had no symbol master, and shows a symbol download that failed (`symbols.error` in the `/ws` `status`) | Desktop app and watchlists | P-43, P-06, P-44 | Done |
 | P-25 | Chart widget: candles, axes, crosshair, pan and zoom, live updates, load more history, buttons for 1m, 5m, 15m, 1h and 1D; several at once, each with its symbol; crosshair, time range and interval in the chart sync menu; then try the active chart and symbol sync (P-44) with real charts and adjust them if needed | Chart | P-43, P-20, P-44, P-45 | To do |
+| P-46 | One explicit type for each state the app now spreads over several fields, with nothing you see changed: the start screen (`start.rs`: `again`, `choosing`, `pending`, `request`, `offering`) and the link to the engine (`link.rs`: `engine`, `answered`, `hangs`, with `may_start` and `given_up`). Combinations that mean nothing, such as a hanging engine that was never started, can then not be written | Desktop app and watchlists | P-23, P-43 | To do |
 | P-26 | Custom minutes beside the timeframe buttons, and the timeframe remembered per symbol | Chart | P-25, P-11 | To do |
 | P-27 | `prism-indicators` crate and panes: volume, SMA, EMA, VWAP, RSI, MACD | Chart | P-25 | To do |
 | P-28 | Order lines, position line, fill markers | Chart trading | P-25, P-20 | To do |

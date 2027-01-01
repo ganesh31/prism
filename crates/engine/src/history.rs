@@ -41,17 +41,54 @@ pub struct Page {
     pub older: Option<NaiveDate>,
 }
 
-/// Shared by everyone who asks for the same page while it is on its way.
 type Answer = Result<Arc<Page>, Arc<BrokerError>>;
-type Asked = Arc<OnceCell<Answer>>;
 /// An instrument's candles of one size, up to and with a day.
 type PageId = (InstrumentKey, Timeframe, NaiveDate);
 
-/// Pages on their way, and the older ones read today.
+/// What a request brought.
+#[derive(Clone)]
+enum Fetched {
+    Whole(Arc<Page>),
+    /// Candles that could not be read are missing from it.
+    Holed(Arc<Page>),
+    Failed(Arc<BrokerError>),
+}
+
+/// Shared by everyone who asks for the same page while it is on its way.
+type Coming = Arc<OnceCell<Fetched>>;
+
+/// A page somebody asked for. From `Coming` it becomes `Kept`, or is
+/// forgotten and asked for again the next time.
+#[derive(Clone)]
+enum Asked {
+    Coming(Coming),
+    /// Whole, and of days that are over: it can't change any more.
+    Kept(Arc<Page>),
+}
+
+/// The pages asked for on one day.
 #[derive(Default)]
 struct Pages {
     day: NaiveDate,
     asked: HashMap<PageId, Asked>,
+}
+
+impl Pages {
+    /// A request has ended. Does nothing if `id` is no longer waiting for it.
+    fn settle(&mut self, id: &PageId, coming: &Coming, fetched: &Fetched) {
+        let waits = |asked: &Asked| matches!(asked, Asked::Coming(c) if Arc::ptr_eq(c, coming));
+        if !self.asked.get(id).is_some_and(waits) {
+            return;
+        }
+        match fetched {
+            Fetched::Whole(page) if id.2 < self.day => {
+                self.asked.insert(id.clone(), Asked::Kept(page.clone()));
+            }
+            _ => {
+                self.asked.remove(id);
+            }
+        }
+    }
 }
 
 pub struct History {
@@ -130,23 +167,19 @@ impl History {
                     asked: HashMap::new(),
                 };
             }
-            pages.asked.entry(id.clone()).or_default().clone()
+            let new = || Asked::Coming(Coming::default());
+            pages.asked.entry(id.clone()).or_insert_with(new).clone()
         };
-        let fetch = async || {
-            self.fetch(key, tf, end)
-                .await
-                .map(Arc::new)
-                .map_err(Arc::new)
+        let coming = match asked {
+            Asked::Kept(page) => return Ok(page),
+            Asked::Coming(coming) => coming,
         };
-        let answer = asked.get_or_init(fetch).await.clone();
-        // Only a page that can't change any more is kept.
-        if answer.is_err() || end == today {
-            let mut pages = self.pages();
-            if pages.asked.get(&id).is_some_and(|a| Arc::ptr_eq(a, &asked)) {
-                pages.asked.remove(&id);
-            }
+        let fetched = coming.get_or_init(|| self.fetch(key, tf, end)).await;
+        self.pages().settle(&id, &coming, fetched);
+        match fetched.clone() {
+            Fetched::Whole(page) | Fetched::Holed(page) => Ok(page),
+            Fetched::Failed(error) => Err(error),
         }
-        answer
     }
 
     fn pages(&self) -> MutexGuard<'_, Pages> {
@@ -154,12 +187,7 @@ impl History {
     }
 
     /// One request, paced, and tried again after a 429.
-    async fn fetch(
-        &self,
-        key: &InstrumentKey,
-        tf: Timeframe,
-        end: NaiveDate,
-    ) -> Result<Page, BrokerError> {
+    async fn fetch(&self, key: &InstrumentKey, tf: Timeframe, end: NaiveDate) -> Fetched {
         let to = day_start(tf, end + Days::new(1));
         let mut backoff = self.backoff;
         let mut tries = 1;
@@ -173,16 +201,22 @@ impl History {
                     backoff *= 2;
                     tries += 1;
                 }
-                other => break other?,
+                Err(error) => return Fetched::Failed(Arc::new(error)),
+                Ok(page) => break page,
             }
         };
-        if page.unreadable > 0 {
+        let holed = page.unreadable > 0;
+        if holed {
             tracing::warn!(instrument = %key, count = page.unreadable, "candles that can't be read were left out");
         }
         if tf != Timeframe::Day1 {
             self.drop_pre_open(key, tf, &mut page.candles);
         }
-        Ok(whole_days(tf, page))
+        let page = Arc::new(whole_days(tf, page));
+        match holed {
+            true => Fetched::Holed(page),
+            false => Fetched::Whole(page),
+        }
     }
 
     /// Waits until another request may go to the broker.
@@ -466,6 +500,8 @@ pub(crate) mod tests {
         asked: Mutex<Vec<(Timeframe, DateTime<Utc>)>>,
         /// Errors for the next requests; `None` lets one through.
         errors: Mutex<Vec<Option<BrokerError>>>,
+        /// Unreadable bars in the next page.
+        unreadable: Mutex<usize>,
     }
 
     impl Fake {
@@ -520,7 +556,7 @@ pub(crate) mod tests {
             Ok(CandlePage {
                 candles: page,
                 older,
-                unreadable: 0,
+                unreadable: std::mem::take(&mut *self.unreadable.lock().unwrap()),
             })
         }
     }
@@ -711,6 +747,20 @@ pub(crate) mod tests {
             assert!(matches!(&*refused.unwrap_err(), BrokerError::Rejected(_)));
             assert!(!page(&h, QUARTER, end).await.candles.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_page_with_an_unreadable_candle_is_asked_again() {
+        let source = Fake::new(quarters(&WEEK), 1500);
+        let h = service(source.clone());
+        *source.unreadable.lock().unwrap() = 1;
+        // What could be read is shown.
+        let holed = page(&h, QUARTER, "2026-12-16").await;
+        assert_eq!((holed.candles.len(), source.requests()), (75, 1));
+        page(&h, QUARTER, "2026-12-16").await;
+        assert_eq!(source.requests(), 1, "the page with a hole was kept");
+        page(&h, QUARTER, "2026-12-16").await;
+        assert_eq!(source.requests(), 0, "the whole one is kept");
     }
 
     #[tokio::test]

@@ -303,8 +303,8 @@ fn decode(body: &Value, tf: Timeframe) -> BrokerResult<Decoded> {
 }
 
 /// A bar's start from Nuvama's stamp, IST wall-clock text. A bar of minutes
-/// is stamped with its close (09:16 for the first 1m one), one forming with
-/// its last tick; a daily bar with its date, which becomes 00:00 UTC as in
+/// is stamped with its close (09:16 for the first 1m one), a longer one still
+/// forming with its last whole minute; a daily bar with its date, which becomes 00:00 UTC as in
 /// OpenAlgo.
 fn bar_start(stamp: &str, tf: Timeframe) -> Option<DateTime<Utc>> {
     let at = NaiveDateTime::parse_from_str(stamp.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
@@ -469,7 +469,7 @@ mod tests {
         // The first bar closes 09:16 IST and starts 09:15 (03:45 UTC).
         assert_eq!(m("2026-12-18 09:16:00"), utc("2026-12-18T03:45:00Z"));
         assert_eq!(m("2026-12-18 15:30:00"), utc("2026-12-18T09:59:00Z"));
-        // The bar still forming carries its last tick's time.
+        // A stamp within a bar, as one still forming has.
         assert_eq!(m("2026-12-18 09:16:20"), utc("2026-12-18T03:46:00Z"));
         for stamp in ["2026-12-18 00:00:00", "2026-12-18 15:30:00"] {
             assert_eq!(
@@ -485,7 +485,7 @@ mod tests {
         let first = utc("2026-12-18T03:45:00Z");
         let five = |s| bar_start(s, Timeframe::Minute5).unwrap();
         assert_eq!(five("2026-12-18 09:20:00"), first);
-        // The bar still forming carries its last tick's time.
+        // A stamp within a bar, as one still forming has.
         assert_eq!(five("2026-12-18 09:21:07"), utc("2026-12-18T03:50:00Z"));
         let fifteen = |s| bar_start(s, Timeframe::Minute15).unwrap();
         assert_eq!(fifteen("2026-12-18 09:30:00"), first);
