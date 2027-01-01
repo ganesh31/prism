@@ -1,16 +1,14 @@
 # P-25 chart widget: design
 
-> **Out of date in part (1 Jan 2027):** P-45 comes first, and charts are then answered straight from Nuvama (ADR-0007). What it says about history depth, where larger candles are made, and replay no longer holds.
+Approved by Ganesh on 1 Jan 2027, and again the same day after P-45 (no stored candles, no replay). The rules are in `docs/SPEC.md` (Chart; Candles; Desktop app, Chart sync); this says why, and how it is built.
 
-Approved by Ganesh on 1 Jan 2027. The rules are in `docs/SPEC.md` (Chart; Desktop app, Chart sync); this says why, and how it is built.
-
-**Why:** the chart is where you trade in Prism. P-26 to P-30 and P-33 all draw on it or control it.
+**Why:** the chart is where you trade in Prism. P-26 to P-30 all draw on it or control it.
 
 **Goals:** real candles that move with live prices; pan, zoom and crosshair at 60 fps; several charts that can be linked.
 
-**Not here:** custom minutes and the interval remembered per symbol (P-26), volume pane and indicators (P-27), orders on the chart (P-28 to P-30), replay controls (P-33), history older than the engine has (P-45).
+**Not here:** typed minutes and the interval per symbol (P-26), volume pane and indicators (P-27), orders on the chart (P-28 to P-30).
 
-**It fails if** a price shown is wrong or from another symbol, a replay shows what is still to come, or the view jumps while you look at older candles.
+**It fails if** a price shown is wrong or from another symbol, a gap is hidden, or the view jumps while you look at older candles.
 
 ## Approaches
 
@@ -18,20 +16,22 @@ Drawing:
 - **Our own canvas (chosen).** The spec asks for it, and orders will be drawn and dragged on it.
 - GPUI Kit's `CandlestickChart`: no pan or zoom.
 
-History depth:
-- **What the engine has (chosen by Ganesh):** 60 days of 1m, 5 years of daily.
-- Fetching older candles while panning: engine and storage work, now P-45.
+Where the candles of an interval come from:
+- **The engine, for each interval (chosen).** Changing it loads again, about 0.1 to 0.4 s.
+- Built in the app from 1m candles: a page of 1m is four days, so 1h would take dozens of requests.
 
-Where the candles of an interval are made:
-- **In the app, from 1m candles (builder's call).** The chart keeps 1m candles and builds 5m, 15m and 1h with the engine's own `prism_feed::aggregate`. Changing between them needs no request, and a finished 1m candle from `/ws` corrects whatever ticks built, volume included.
-- Asking the engine for each interval: the app would have to ask again whenever a candle ends, and each such request makes the engine ask Nuvama.
+The candle now forming:
+- **From ticks (chosen).** Nuvama sends nothing of a new minute for its first half. When the candle's time is up, also without a tick, the newest page is asked for, and its finished candles replace ours.
+- Asking every few seconds: many requests, and still half a minute behind.
 
 ## Shape
 
-- `chart/series.rs`: candles of one symbol and interval. No GPUI.
+- `chart/series.rs`: the candles of one symbol and interval, and how pages and ticks go into them. No GPUI.
 - `chart/view.rs`: which candles are on screen and where; prices and labels of the axes. No GPUI.
 - `chart/draw.rs`: paints them.
 - `chart.rs`: the widget's content: asks for history, hears ticks, handles the mouse.
 - `charts.rs` keeps what the charts share: the active one, the four syncs and the crosshair.
 
-Prices stay `Decimal`; only the distance from the bottom of the scale becomes a float, as pixels.
+State is explicit: one type says how the newest page stands, another how the older ones do. Each holds the task that will change it, so leaving a state drops its task, and a late answer with it.
+
+Prices stay `Decimal`; only pixel distances and zoom factors are floats.
