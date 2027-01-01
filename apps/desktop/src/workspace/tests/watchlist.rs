@@ -405,7 +405,7 @@ async fn it_says_why_there_are_no_prices(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_failed_save_is_told_after_its_window_closed(cx: &mut TestAppContext) {
+async fn a_failed_save_is_told_after_its_widget_is_gone(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = with(json!([list(1, "IT", &["INFY", "TCS"])]), dir.path(), cx).await;
     let popped = app.pop_out(Watchlist, cx);
@@ -417,7 +417,8 @@ async fn a_failed_save_is_told_after_its_window_closed(cx: &mut TestAppContext) 
         window.press("delete", cx);
     })
     .unwrap();
-    close(popped, cx);
+    // Closes the window and puts another watchlist in the dock.
+    app.act(cx, |w, window, cx| w.reset(window, cx));
     let refused = json!({ "code": "internal_error", "message": "the disk is full" });
     let after = json!([list(1, "IT", &["TCS"])]);
     app.answers(save(1, after), reply(500, refused), cx);
