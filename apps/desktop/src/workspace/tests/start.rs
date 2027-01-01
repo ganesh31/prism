@@ -304,26 +304,6 @@ async fn switch_goes_back_to_the_choice(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_replay_locks_switch(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = open_at_start(dir.path(), cx).await;
-    let replay = |state: EngineState| EngineState {
-        orders_to: "replay".into(),
-        replaying: true,
-        ..state
-    };
-    // The choice counts once the replay ends.
-    app.connect(replay(at_paper()), cx);
-    app.click(DHAN, cx);
-    app.answers(to_dhan(), ok(), cx);
-    app.say(replay(at_dhan()), cx);
-    assert!(!app.at_start(cx));
-    assert_eq!(app.label("mode", cx).unwrap(), "Replay");
-    app.click("Switch", cx);
-    assert!(!app.at_start(cx));
-}
-
-#[gpui_kit::test]
 async fn the_bar_says_where_orders_go(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path(), cx).await;

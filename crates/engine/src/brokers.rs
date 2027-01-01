@@ -67,7 +67,7 @@ mod tests {
     fn engine() -> Shared {
         Arc::new(AppState {
             brokers: Registry::new(vec![
-                Arc::new(PaperPlugin::new(crate::replay::tests::paper())),
+                Arc::new(PaperPlugin::new(crate::tests::paper())),
                 Arc::new(NuvamaPlugin::new(None, None)),
             ]),
             ..state("key")

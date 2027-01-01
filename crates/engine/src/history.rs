@@ -304,7 +304,7 @@ impl Interval {
 
 /// One candle, in OpenAlgo's field names; `timestamp` is the bar's start in
 /// Unix seconds, prices are text like everywhere in this API.
-pub(crate) fn row(c: &Candle) -> serde_json::Value {
+fn row(c: &Candle) -> serde_json::Value {
     json!({
         "timestamp": c.time.timestamp(),
         "open": c.open,

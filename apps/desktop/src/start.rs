@@ -128,11 +128,7 @@ impl Start {
         if state.uses(&id) {
             return self.chosen(cx);
         }
-        let from = match state.replaying {
-            true => state.choice().unwrap_or(PAPER),
-            false => &state.orders_to,
-        };
-        let from = state::name(from, engine.brokers()).to_owned();
+        let from = state::name(&state.orders_to, engine.brokers()).to_owned();
         let mut body = json!({ "broker": match id == PAPER {
             true => json!({ "paper_mode": true }),
             false => json!({ "active": id, "paper_mode": false }),

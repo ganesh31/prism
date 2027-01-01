@@ -1,6 +1,5 @@
 //! What the engine says of itself, as plain types (docs/SPEC.md, Engine API).
 
-use prism_core::InstrumentKey;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -25,9 +24,6 @@ pub struct EngineState {
     pub halted: bool,
     /// How often it was turned on. Turning it off names the time you saw.
     pub halts: u64,
-    pub replaying: bool,
-    /// The symbol being replayed.
-    pub replayed: Option<InstrumentKey>,
     /// By broker id, in display order.
     pub sessions: Vec<(String, Session)>,
     /// How many instruments the engine knows, 0 without a symbol list,
@@ -54,8 +50,6 @@ impl EngineState {
             paper_mode: status["paper_mode"].as_bool()?,
             halted: status["halted"].as_bool()?,
             halts: status["halts"].as_u64()?,
-            replaying: status["replay"]["state"].as_str()? != "off",
-            replayed: InstrumentKey::deserialize(&status["replay"]["instrument"]).ok(),
             sessions: sessions.collect::<Option<_>>()?,
             symbols: status["symbols"]["count"].as_u64()?,
             symbols_at: Option::deserialize(status["symbols"].get("downloaded_at")?).ok()?,
@@ -72,10 +66,9 @@ impl EngineState {
         }
     }
 
-    /// Whether you chose this broker or paper, and orders go there. A replay
-    /// takes them only while it runs.
+    /// Whether you chose this broker or paper, and orders go there.
     pub fn uses(&self, id: &str) -> bool {
-        self.choice() == Some(id) && (self.replaying || self.orders_to == id)
+        self.choice() == Some(id) && self.orders_to == id
     }
 
     pub fn session(&self, broker: &str) -> Option<Session> {
@@ -119,9 +112,6 @@ pub fn mode(state: Option<&EngineState>, brokers: &[BrokerRow]) -> Mode {
     let Some(state) = state else {
         return mode("Orders unknown".into(), Tone::Unknown, true);
     };
-    if state.replaying {
-        return mode("Replay".into(), Tone::Normal, true);
-    }
     let out = |id: &str| {
         let session = state.session(id);
         session.filter(|&session| session != Session::LoggedIn)
@@ -205,11 +195,6 @@ mod tests {
             "books": 3,
             "halted": true,
             "halts": 2,
-            "replay": {
-                "state": "paused",
-                "instrument": { "exchange": "NSE", "symbol": "INFY" },
-                "date": "2026-12-23",
-            },
             "brokers": [
                 { "broker": "paper", "session": "logged_in" },
                 { "broker": "dhan_sandbox", "session": "not_set_up" },
@@ -228,8 +213,6 @@ mod tests {
             paper_mode: true,
             halted: true,
             halts: 2,
-            replaying: true,
-            replayed: Some(InstrumentKey::new(prism_core::Exchange::Nse, "INFY")),
             sessions: vec![
                 ("paper".into(), Session::LoggedIn),
                 ("dhan_sandbox".into(), Session::NotSetUp),
@@ -244,10 +227,7 @@ mod tests {
 
         let mut none = status();
         none["active"] = json!(null);
-        none["replay"] = json!({ "state": "off" });
-        let none = EngineState::read(&none).unwrap();
-        assert_eq!((none.active, none.replaying), (None, false));
-        assert_eq!(none.replayed, None);
+        assert_eq!(EngineState::read(&none).unwrap().active, None);
     }
 
     #[test]
@@ -304,8 +284,6 @@ mod tests {
             paper_mode,
             halted: false,
             halts: 0,
-            replaying: false,
-            replayed: None,
             sessions: vec![
                 ("paper".into(), Session::LoggedIn),
                 ("dhan_sandbox".into(), dhan),
@@ -316,14 +294,9 @@ mod tests {
             watchlists: 0,
         };
         let (dhan, on) = (Some("dhan_sandbox"), Session::LoggedIn);
-        let replay = EngineState {
-            replaying: true,
-            ..state("replay", dhan, false, on)
-        };
         use Session::{Expired, NotSetUp};
         for (state, text, tone, locked) in [
             (None, "Orders unknown", Tone::Unknown, true),
-            (Some(replay), "Replay", Tone::Normal, true),
             (
                 Some(state("dhan_sandbox", dhan, false, on)),
                 "Dhan sandbox",

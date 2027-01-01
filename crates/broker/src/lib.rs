@@ -28,9 +28,7 @@ pub enum BrokerError {
     Rejected(String),
     #[error("no broker symbol mapping for {0}")]
     UnknownInstrument(InstrumentKey),
-    #[error(
-        "{0} is not taking orders: its session is over until 09:00 on the next trading day. Replay a past session to trade now"
-    )]
+    #[error("{0} is not taking orders: its session is over until 09:00 on the next trading day")]
     MarketClosed(InstrumentKey),
     #[error("rate limited, retry later")]
     RateLimited,

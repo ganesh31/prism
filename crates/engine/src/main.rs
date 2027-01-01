@@ -15,7 +15,6 @@ mod live;
 mod login;
 mod opening;
 mod orders;
-mod replay;
 mod secrets_cmd;
 mod settings;
 mod stop;
@@ -64,7 +63,6 @@ struct AppState {
     /// Set by `--record-dir`: login answers are written there, redacted.
     record_dir: Option<std::path::PathBuf>,
     history: history::History,
-    replay: replay::Replay,
     /// What the app hears at `/ws`.
     live: live::Live,
     /// Every broker, to report its session.
@@ -277,7 +275,6 @@ async fn main() -> anyhow::Result<()> {
             ),
     );
     tracing::info!(session = ?nuvama.session_status(), "nuvama");
-    // The live ticks' feed bus; a replay has one of its own.
     let bus = Arc::new(prism_feed::FeedBus::default());
     let hub = live::Live::new(bus.clone());
     let history = history::History::new(
@@ -287,12 +284,6 @@ async fn main() -> anyhow::Result<()> {
     let paper_hours = PaperHours::new(hours.clone(), |key| {
         prism_symbols::expiry_in_symbol(&key.symbol)
     });
-    let replay = replay::Replay::new(
-        Arc::new(store.clone()),
-        hours.clone(),
-        paper_hours.clone(),
-        hub.clone(),
-    );
     let live = nuvama.market_data().expect("Nuvama was given a feed");
     tokio::spawn(feed::publish(live.ticks(), bus.clone(), hub.clone()));
     let paper = PaperBroker::open(bus.clone(), paper_hours, Arc::new(store.clone())).await?;
@@ -333,7 +324,6 @@ async fn main() -> anyhow::Result<()> {
         pending: PendingLogins::default(),
         record_dir: args.record_dir,
         history,
-        replay,
         live: hub.clone(),
         brokers: registry.clone(),
         symbol_health,
@@ -344,8 +334,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(feed::keep_subscribed(live, args.watch, hub, move || {
         (
             st.nuvama.session_status(),
-            // Live prices go on for these while a replay runs.
-            feed::order_brokers(st.oms.usual_broker(), paper_book.clone()),
+            feed::order_brokers(st.oms.broker(), paper_book.clone()),
         )
     }));
 
@@ -379,10 +368,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/positionbook", get(position_book))
         .route("/api/v1/search", get(search))
         .route("/api/v1/history", get(history::get_history))
-        .route(
-            "/api/v1/replay",
-            post(replay::control).get(replay::progress),
-        )
         .route(
             "/api/v1/killswitch",
             post(kill_switch).get(kill_switch_state),
@@ -467,7 +452,6 @@ fn oms_error(e: OmsError) -> (StatusCode, Json<serde_json::Value>) {
             ..
         } => (StatusCode::BAD_REQUEST, "unknown_symbol"),
         OmsError::NotTradable { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "not_tradable"),
-        OmsError::NotReplayed(_) => (StatusCode::UNPROCESSABLE_ENTITY, "not_tradable"),
         OmsError::Broker(B::Unauthorized) => (StatusCode::BAD_GATEWAY, "broker_expired"),
         OmsError::Broker(B::UnknownInstrument(_)) => (StatusCode::BAD_REQUEST, "unknown_symbol"),
         OmsError::Broker(B::MarketClosed(_)) => (StatusCode::UNPROCESSABLE_ENTITY, "market_closed"),
@@ -760,8 +744,15 @@ mod tests {
         assert!(dhan_config(&store).unwrap().is_none());
     }
 
+    /// Paper on Thursday 24 December 2026 at 11:00 IST, with no feed.
+    pub(crate) fn paper() -> Arc<PaperBroker> {
+        let hours = prism_feed::MarketHours::new(prism_calendar::Calendar::nse());
+        let now = "2026-12-24T05:30:00Z".parse().unwrap();
+        PaperBroker::detached(PaperHours::new(Arc::new(hours), |_| None), now)
+    }
+
     pub(crate) fn state(key: &str) -> AppState {
-        let paper = replay::tests::paper();
+        let paper = paper();
         let oms = Oms::new(paper.clone(), RiskLimits::default());
         let registry = Registry::new(vec![Arc::new(PaperPlugin::new(paper))]);
         let active = ActiveBroker::restore(registry.clone(), BrokerSettings::default(), &oms);
@@ -777,7 +768,6 @@ mod tests {
             pending: PendingLogins::default(),
             record_dir: None,
             history: history::tests::nothing(),
-            replay: replay::tests::nothing(),
             live: live::Live::new(Arc::default()),
             brokers: registry,
             symbol_health: Default::default(),
@@ -864,8 +854,6 @@ mod tests {
             code(refused(NotTradable::DataOnly)),
             (StatusCode::UNPROCESSABLE_ENTITY, "not_tradable".into())
         );
-        let replaying = InstrumentKey::new(Exchange::Nse, "INFY");
-        assert_eq!(code(OmsError::NotReplayed(replaying)).1, "not_tradable");
         let expired = NotTradable::Expired(chrono::NaiveDate::from_ymd_opt(2026, 12, 29).unwrap());
         assert_eq!(code(refused(expired)).1, "not_tradable");
 

@@ -449,26 +449,6 @@ async fn a_symbol_without_room_is_asked_for_when_another_goes() {
 }
 
 #[tokio::test]
-async fn a_refused_contract_is_asked_for_again_when_it_is_replayed() {
-    let mut engine = stand_in(0, "prism-engine").await;
-    let mut link = link(engine.port, Ok("right"), None);
-    link.want(&["OLDFUT"]);
-    engine.hears().await;
-    while link.next().await != Status::Connected {}
-    engine.say.send(a_status(false).to_string()).unwrap();
-    assert!(matches!(link.report().await, Report::State(_)));
-    let refused = [("OLDFUT", "unknown_symbol")];
-    engine.say.send(answered(&[], &refused)).unwrap();
-    assert!(matches!(link.report().await, Report::Refused(_)));
-
-    let mut replaying = a_status(false);
-    replaying["replay"] = json!({ "state": "playing", "instrument": key_of("OLDFUT") });
-    engine.say.send(replaying.to_string()).unwrap();
-    let again = ("subscribe".into(), vec!["OLDFUT".into()]);
-    assert_eq!(asked(&engine.hears().await), again);
-}
-
-#[tokio::test]
 async fn a_price_reaches_the_app() {
     let engine = stand_in(0, "prism-engine").await;
     let mut link = link(engine.port, Ok("right"), None);
@@ -480,14 +460,9 @@ async fn a_price_reaches_the_app() {
         "volume": null,
         "time": "2026-12-30T04:00:00Z",
         "previous_close": "1088.50",
-        "replay": false,
     });
     engine.say.send(tick.to_string()).unwrap();
-    let Report::Tick {
-        tick: heard,
-        replay: false,
-    } = link.report().await
-    else {
+    let Report::Tick(heard) = link.report().await else {
         panic!("not a tick");
     };
     assert_eq!(heard.instrument, key_of("INFY"));
@@ -547,7 +522,6 @@ fn a_status(halted: bool) -> Value {
         "paper_mode": false,
         "halted": halted,
         "halts": 0,
-        "replay": { "state": "off" },
         "brokers": [{ "broker": "paper", "session": "logged_in" }],
         "symbols": { "count": 0, "downloaded_at": null, "error": null },
         "watchlists": 0,
