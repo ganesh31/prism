@@ -1,5 +1,5 @@
 //! The first price of the stocks the app asks for (docs/SPEC.md, Nuvama
-//! data and history store, Live ticks). Nuvama's feed is silent about a
+//! data and history, Live ticks). Nuvama's feed is silent about a
 //! symbol until its quote changes, so the prices are asked for once, and the
 //! feed goes on from there. They are only shown: they reach the app, never
 //! the feed bus, so they fill no order and build no candle.

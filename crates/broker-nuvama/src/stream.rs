@@ -1,5 +1,5 @@
 //! Nuvama's live feed: one TCP socket, one JSON message per line both ways
-//! (docs/SPEC.md, Nuvama data and history store, Live ticks).
+//! (docs/SPEC.md, Nuvama data and history, Live ticks).
 //!
 //! Ported from OpenAlgo (https://github.com/marketcalls/openalgo, AGPL-3.0),
 //! broker/nuvama/streaming (nuvama_socket.py, _adapter.py, _mapping.py) at commit

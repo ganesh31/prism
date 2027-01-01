@@ -1,6 +1,6 @@
 [package]
 name = "prism-feed"
-description = "Feed bus: one broadcast of ticks, live or replayed, and the latest price per instrument"
+description = "Feed bus: one broadcast of ticks, and the latest price per instrument"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

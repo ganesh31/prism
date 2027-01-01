@@ -1,5 +1,5 @@
 //! Feeds the bus and the app: Nuvama's ticks in, and the symbol set Nuvama is asked for
-//! (docs/SPEC.md, Nuvama data and history store, Live ticks).
+//! (docs/SPEC.md, Nuvama data and history, Live ticks).
 
 use crate::live::Live;
 use prism_broker::{BrokerError, BrokerResult, ExecutionBroker, MarketData, SessionStatus};

@@ -1,4 +1,4 @@
-# NSE trading calendar (docs/SPEC.md, Feed bus, candles and replay: Market calendar).
+# NSE trading calendar (docs/SPEC.md, Feed bus and candles: Market calendar).
 #
 # Edited by hand. Each year's holidays are added from NSE's circulars when they
 # are published (usually mid-December) and checked at each release. A date in a

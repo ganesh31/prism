@@ -16,14 +16,14 @@ runtime:
   scripts:
     - type: tests
       code: |-
-        test("75-minute candles in order, or the stored ones with a warning", () => {
-          const { data, warning, filling } = res.body;
-          if (warning) {
-            expect(warning).to.equal("History unavailable, showing stored data");
-          } else if (!filling) {
-            // A slow first page can leave an empty answer.
-            expect(data).to.not.be.empty;
+        test("75-minute candles in order", () => {
+          if (res.status === 409) {
+            expect(res.body.code).to.equal("not_logged_in");
+            return;
           }
+          expect(res.status).to.equal(200);
+          const { data } = res.body;
+          expect(data).to.not.be.empty;
           data.forEach((c, i) => {
             expect(c.close).to.be.a("string");
             // 09:15 IST is 03:45 UTC. Muhurat trading opens at another time.
@@ -33,13 +33,6 @@ runtime:
             if (i > 0) expect(c.timestamp).to.be.above(data[i - 1].timestamp);
           });
         });
-  assertions:
-    - expression: res.status
-      operator: eq
-      value: "200"
-    - expression: res.body.status
-      operator: eq
-      value: success
 
 settings:
   encodeUrl: true

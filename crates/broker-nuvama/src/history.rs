@@ -1,5 +1,5 @@
 //! Candle history from Nuvama's charts endpoint (docs/SPEC.md, Nuvama data
-//! and history store, History).
+//! and history, History).
 //!
 //! `POST {content}charts/v2/main/{M1|M5|M15|D1}/{exchange}/{asset}/{symbol}`
 //! answers one page of candles, paged backwards with `ltt`. Per OpenAlgo,
