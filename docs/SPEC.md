@@ -221,7 +221,7 @@ A chart widget, drawn on a GPUI canvas, holds one symbol’s price, volume and u
 
 - Candles, a price axis on the right, a time axis in IST with market-hours gaps collapsed.
 - Crosshair with price, time and OHLCV readout (the last candle’s without a crosshair); last price line with its value on the axis.
-- Pan by drag, zoom by scroll or pinch at the pointer. Prices always fit the candles in view. A double-click goes back to the latest candle at the normal zoom; the latest candle stays in view until you pan away.
+- Pan by drag, zoom by scroll or pinch at the pointer. Prices always fit the candles in view. A double-click goes back to the latest candle at the normal zoom; the latest candle stays in view until you pan away. Zooming out opens no empty room after it.
 - Opens with the newest page of candles and loads older ones as you pan towards them, as far back as Nuvama has them.
 - A blank chart says to choose a symbol, and one without a Nuvama login to log in. "History unavailable" stands above the candles there are. While the engine isn’t connected the candles stay, greyed.
 - The newest page is asked for again a second after each candle ends, on a new connection and after a login, so a finished candle is Nuvama’s and not built from ticks. A request that fails is tried again after 5 s, doubling up to 60 s, while live prices go on. If more was missed than the newest page holds, the chart starts again from that page.

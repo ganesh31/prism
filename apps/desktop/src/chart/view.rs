@@ -80,11 +80,16 @@ impl View {
         self.stop(width, count);
     }
 
-    /// Makes the candles `factor` times as wide around `at`.
+    /// Makes the candles `factor` times as wide around `at`. Zooming out opens
+    /// no more room after the latest candle than there is at first.
     pub fn zoom(&mut self, factor: f32, at: f32, width: f32, count: usize) {
         let under = self.place(at, width, count);
         self.bar = (self.bar * factor).clamp(NARROWEST, WIDEST);
+        let room = self.ahead.max(Self::default().ahead);
         self.ahead = under - count as f64 + self.fits(width - at);
+        if factor < 1. {
+            self.ahead = self.ahead.min(room);
+        }
         self.stop(width, count);
     }
 
@@ -186,6 +191,18 @@ pub fn time_labels(
             .position(|(now, before)| *now != before)
     };
     let mut found: Vec<_> = shown.filter_map(|i| Some((begins(i)?, i))).collect();
+    // A part of an hour is labelled only where all such parts have room.
+    if let Interval::Minutes(minutes) = interval {
+        let bar = (x(1) - x(0)).abs();
+        let fits = |part: u32| part as f32 / minutes as f32 * bar >= TIMES_APART;
+        found.retain(|(period, _)| match period {
+            4 => fits(30),
+            5 => fits(15),
+            6 => fits(5),
+            7 => fits(1),
+            _ => true,
+        });
+    }
     found.sort_unstable();
     let mut kept: Vec<(usize, usize)> = Vec::new();
     for (period, i) in found {
@@ -396,7 +413,7 @@ mod tests {
     fn zoom_keeps_the_candle_under_the_pointer() {
         for factor in [1.5, 0.5, 100., 0.001] {
             let mut view = View::default();
-            view.pan(1600., WIDTH, 1000);
+            view.pan(4000., WIDTH, 1000);
             let under = view.index_at(300., WIDTH, 1000);
             view.zoom(factor, 300., WIDTH, 1000);
             assert_eq!(view.index_at(300., WIDTH, 1000), under, "{factor}");
@@ -628,5 +645,37 @@ mod tests {
         let night = at(&one, 374) + chrono::Duration::minutes(9);
         assert_eq!(same_time(&one, ONE, (night, ONE)), None);
         assert_eq!(same_time(&[], ONE, (night, ONE)), None);
+    }
+
+    #[test]
+    fn zooming_out_opens_no_room_after_the_latest_candle() {
+        // Wherever the pointer is.
+        for at in [0., 500., 999.] {
+            let mut latest = View::default();
+            latest.zoom(0.125, at, 1000., 5000);
+            assert_eq!(latest, view(1., 4.), "at {at}");
+        }
+        // Room that was there stays as many candles.
+        let mut roomy = view(8., 30.);
+        roomy.zoom(0.5, 500., 1000., 5000);
+        assert_eq!(roomy.ahead, 30.);
+        // From further back, the latest candle stops at the edge's room too.
+        let mut back = view(8., -20.);
+        back.zoom(0.125, 500., 1000., 5000);
+        assert_eq!(back.ahead, 4.);
+    }
+
+    #[test]
+    fn minutes_are_labelled_only_where_they_all_fit() {
+        let five = sessions(FIVE);
+        let labels = |bar: f32| {
+            let x = |i: usize| i as f32 * bar;
+            let labels = time_labels(&five, 0..five.len(), FIVE, x);
+            labels.into_iter().map(|(_, text)| text).collect::<Vec<_>>()
+        };
+        // The last quarter of a day is 72 candles after its first one.
+        assert_eq!(labels(1.)[..], ["29 Dec"]);
+        assert!(labels(24.).contains(&"09:45".into()), "{:?}", labels(24.));
+        assert!(!labels(20.).iter().any(|text| text.ends_with(":45")));
     }
 }
