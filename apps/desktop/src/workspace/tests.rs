@@ -19,6 +19,7 @@ use crate::layout::WindowState;
 use crate::link::{self, Answered, Ask, Command, Reply, Report, Status, Wanted};
 use crate::state::{BrokerRow, EngineState, Session};
 
+mod chart;
 mod kill_switch;
 mod prices;
 mod start;
@@ -37,6 +38,8 @@ struct TestApp {
 struct Link {
     commands: mpsc::UnboundedReceiver<Command>,
     asks: mpsc::UnboundedReceiver<Ask>,
+    /// What the charts asked for, which most tests leave unanswered.
+    history: std::collections::VecDeque<Ask>,
     wanted: watch::Receiver<Wanted>,
     reports: mpsc::UnboundedSender<Report>,
 }
@@ -46,9 +49,15 @@ impl Link {
         self.reports.send(Report::Status(status)).unwrap();
     }
 
-    /// The next request, which the test answers.
+    /// The next request that is not a chart's, which the test answers.
     fn asked(&mut self) -> Option<Ask> {
-        self.asks.try_recv().ok()
+        while let Ok(ask) = self.asks.try_recv() {
+            if !ask.path.starts_with("/api/v1/history") {
+                return Some(ask);
+            }
+            self.history.push_back(ask);
+        }
+        None
     }
 }
 
@@ -61,6 +70,7 @@ fn link(cx: &mut TestAppContext) -> Link {
     Link {
         commands,
         asks,
+        history: Default::default(),
         wanted,
         reports,
     }
@@ -741,13 +751,18 @@ impl TestApp {
         self.draw(cx);
     }
 
-    /// Opens the bar's sync menu and clicks Symbol.
-    fn toggle_sync(&self, cx: &mut TestAppContext) {
-        cx.update_window(self.window, |_, window, cx| window.click("chart-sync", cx))
-            .unwrap();
+    /// Opens the sync menu of the active chart and clicks an item.
+    fn toggles(&self, item: &str, cx: &mut TestAppContext) {
+        let active = self.active(cx).unwrap();
         self.draw(cx);
         cx.update_window(self.window, |_, window, cx| {
-            let item = window.find_by_label("Symbol").bounds();
+            let icon = window.find_all("chart-sync")[active].bounds();
+            click(window, icon.center(), cx);
+        })
+        .unwrap();
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, cx| {
+            let item = window.find_by_label(item).bounds();
             click(window, item.center(), cx);
         })
         .unwrap();
@@ -950,12 +965,12 @@ async fn symbol_sync_shows_one_symbol_in_every_chart(cx: &mut TestAppContext) {
     app.choose("TCS", cx);
     app.add(Chart, cx);
     app.choose("INFY", cx);
-    app.toggle_sync(cx);
+    app.toggles("Symbol", cx);
     assert_eq!(app.symbols(cx), [Some(key("INFY")), Some(key("INFY"))]);
     app.choose("SBIN", cx);
     assert_eq!(app.symbols(cx), [Some(key("SBIN")), Some(key("SBIN"))]);
 
-    app.toggle_sync(cx);
+    app.toggles("Symbol", cx);
     app.choose("TCS", cx);
     assert_eq!(app.symbols(cx), [Some(key("SBIN")), Some(key("TCS"))]);
 }
@@ -968,7 +983,7 @@ async fn symbol_sync_from_a_blank_chart_keeps_the_symbol_there_is(cx: &mut TestA
     app.choose("TCS", cx);
     app.click_chart(0, cx);
     assert_eq!(app.symbols(cx), [None, Some(key("TCS"))]);
-    app.toggle_sync(cx);
+    app.toggles("Symbol", cx);
     assert_eq!(app.symbols(cx), [Some(key("TCS")), Some(key("TCS"))]);
 }
 
@@ -994,11 +1009,11 @@ async fn charts_come_back_after_a_restart(cx: &mut TestAppContext) {
     let symbols = ["TCS", "SBIN", "INFY"].map(|symbol| Some(key(symbol)));
     assert_eq!(app.symbols(cx), symbols);
     assert_eq!(app.active(cx), Some(1));
-    app.toggle_sync(cx);
+    app.toggles("Symbol", cx);
     app.quit(cx);
 
     let app = open_app(dir.path(), cx).await;
-    assert!(cx.update(|cx| charts::sync_symbol(cx)));
+    assert!(cx.update(|cx| charts::sync(cx).symbol));
     assert_eq!(app.symbols(cx), [(); 3].map(|_| Some(key("SBIN"))));
 }
 
@@ -1383,14 +1398,7 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
     for width in [480., 700., 900., 1200., 1600.] {
         app.resize(width, cx);
         app.all_fit(
-            &[
-                "mode",
-                "switch",
-                "prices",
-                "chart-sync",
-                "kill-switch",
-                "add-widget",
-            ],
+            &["mode", "switch", "prices", "kill-switch", "add-widget"],
             cx,
         );
         assert_eq!(app.label("prices", cx).unwrap(), "No live prices");
@@ -1399,11 +1407,7 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
         for width in [480., 700., 900., 1200., 1600.] {
             app.resize(width, cx);
             app.all_fit(
-                &[
-                    &["mode", "switch", "chart-sync", "kill-switch", "add-widget"],
-                    shown,
-                ]
-                .concat(),
+                &[&["mode", "switch", "kill-switch", "add-widget"], shown].concat(),
                 cx,
             );
         }
@@ -1419,7 +1423,6 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
             &[
                 "mode",
                 "switch",
-                "chart-sync",
                 "kill-switch",
                 "start-engine",
                 "add-widget",

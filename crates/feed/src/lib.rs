@@ -13,9 +13,9 @@ mod candles;
 
 pub use candles::aggregate;
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, DurationRound, FixedOffset, NaiveDate, Utc};
 use prism_calendar::{Calendar, Day, Segment};
-use prism_core::{Exchange, InstrumentKey, Tick};
+use prism_core::{Exchange, InstrumentKey, Tick, Timeframe, ist_date};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -282,6 +282,42 @@ impl MarketHours {
         Some((utc(session.open), utc(session.close)))
     }
 
+    /// When the first bar of `date`'s session starts, `None` without one.
+    /// Bars of minutes go by the clock: a session that opens at 14:20 has
+    /// its first 15m bar at 14:15.
+    pub fn first_bar(
+        &self,
+        key: &InstrumentKey,
+        tf: Timeframe,
+        date: NaiveDate,
+    ) -> Option<DateTime<Utc>> {
+        let (open, _) = self.session_on(key, date)?;
+        let size = Duration::minutes(tf.minutes()?.into());
+        // IST is a whole number of quarter hours from UTC.
+        open.duration_trunc(size).ok()
+    }
+
+    /// The bar of `minutes` that `at` falls in: its start, and its end, which
+    /// is never after the close. `None` outside a session, and at its close.
+    pub fn bar(
+        &self,
+        key: &InstrumentKey,
+        minutes: u32,
+        at: DateTime<Utc>,
+    ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let date = ist_date(at);
+        let (open, close) = self.session_on(key, date)?;
+        if at < open || at >= close {
+            return None;
+        }
+        let first = self.first_bar(key, Timeframe::dividing(minutes), date)?;
+        let into = (at - first).num_minutes() % i64::from(minutes);
+        let start = (at - Duration::minutes(into))
+            .duration_trunc(Duration::minutes(1))
+            .ok()?;
+        Some((start, close.min(start + Duration::minutes(minutes.into()))))
+    }
+
     /// The minutes of a full session around `date`: the longest of the two
     /// weeks up to it, since a holiday or a special session is shorter.
     pub fn full_session(&self, key: &InstrumentKey, date: NaiveDate) -> Option<i64> {
@@ -312,6 +348,43 @@ mod tests {
 
     fn infy() -> InstrumentKey {
         InstrumentKey::new(Exchange::Nse, "INFY")
+    }
+
+    /// The bar around an IST time, as IST times.
+    fn bar(key: &InstrumentKey, minutes: u32, time: &str) -> Option<(String, String)> {
+        let hours = MarketHours::new(Calendar::nse());
+        let (start, end) = hours.bar(key, minutes, at(&format!("{time}+05:30")))?;
+        let show = |t: DateTime<Utc>| t.with_timezone(&ist()).format("%H:%M").to_string();
+        Some((show(start), show(end)))
+    }
+
+    #[test]
+    fn bars_count_from_the_open_and_end_by_the_close() {
+        let is = |start: &str, end: &str| Some((start.to_owned(), end.to_owned()));
+        let bar = |minutes, time| bar(&infy(), minutes, time);
+        assert_eq!(bar(60, "2026-12-28T09:15:00"), is("09:15", "10:15"));
+        assert_eq!(bar(60, "2026-12-28T10:14:59"), is("09:15", "10:15"));
+        assert_eq!(bar(60, "2026-12-28T10:15:00"), is("10:15", "11:15"));
+        assert_eq!(bar(60, "2026-12-28T15:29:59"), is("15:15", "15:30"));
+        assert_eq!(bar(1, "2026-12-28T12:00:30"), is("12:00", "12:01"));
+        // Muhurat trading opens at 14:20, and Nuvama's bars go by the clock.
+        assert_eq!(bar(15, "2026-11-08T14:20:00"), is("14:15", "14:30"));
+        assert_eq!(bar(60, "2026-11-08T14:20:00"), is("14:15", "15:15"));
+        assert_eq!(bar(5, "2026-11-08T14:20:00"), is("14:20", "14:25"));
+    }
+
+    #[test]
+    fn there_is_no_bar_outside_a_session() {
+        for time in [
+            "2026-12-28T09:14:59",
+            "2026-12-28T15:30:00",
+            "2026-12-25T12:00:00",
+            "2026-12-27T12:00:00",
+        ] {
+            assert_eq!(bar(&infy(), 5, time), None, "{time}");
+        }
+        let future = InstrumentKey::new(Exchange::Nfo, "NIFTY26DECFUT");
+        assert!(bar(&future, 5, "2026-12-28T15:30:00").is_some());
     }
 
     fn tick(ltp: Decimal, time: &str) -> Tick {

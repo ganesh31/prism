@@ -2,6 +2,7 @@
 //! connection to prism-engine.
 
 mod bar;
+mod chart;
 mod charts;
 mod engine;
 mod icons;
