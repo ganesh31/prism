@@ -1063,3 +1063,191 @@ async fn turned_off_time_sync_moves_nothing_later(cx: &mut TestAppContext) {
     let after = app.stretches(cx)[0].unwrap();
     assert_eq!(after.end, before.end);
 }
+
+impl TestApp {
+    /// Clicks into the box for minutes of one chart, and types there.
+    fn types_minutes(&self, at: usize, text: &str, cx: &mut TestAppContext) {
+        in_front(self.window, cx);
+        cx.update_window(self.window, |_, window, cx| {
+            let day = window.find_all_by_label("1D")[at].bounds();
+            let in_box = gpui_kit::point(day.right() + px(20.), day.center().y);
+            click(window, in_box, cx);
+        })
+        .unwrap();
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, cx| window.input(text, cx))
+            .unwrap();
+        self.draw(cx);
+    }
+
+    /// What the box for minutes shows of the first chart's interval.
+    fn minutes(&self, cx: &mut TestAppContext) -> String {
+        said(self.window, "minutes", cx).expect("the box")
+    }
+
+    fn minutes_hint(&self, cx: &mut TestAppContext) -> Option<String> {
+        said(self.window, "minutes-hint", cx)
+    }
+}
+
+/// Only the window in front tells a box that it is clicked into or left.
+fn in_front(window: AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// The label of a part of a window, if it is there.
+fn said(window: AnyWindowHandle, id: &'static str, cx: &mut TestAppContext) -> Option<String> {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let part = window.try_find(id)?;
+        Some(part.label().unwrap().to_owned())
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn typed_minutes_are_shown_and_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    assert_eq!(app.minutes(cx), "Minutes");
+    app.types_minutes(0, "75", cx);
+    app.charts_ask_nothing(cx);
+    app.press("enter", cx);
+    let long = INFY.replace("5m", "75m");
+    app.chart_asks(&long, cx);
+    assert_eq!(app.minutes(cx), "Minutes 75m");
+    // The box is empty again for the next one.
+    app.types_minutes(0, "3", cx);
+    app.press("enter", cx);
+    app.chart_asks(&INFY.replace("5m", "3m"), cx);
+    app.types_minutes(0, "75m", cx);
+    app.press("enter", cx);
+    app.chart_asks(&long, cx);
+    app.waits(5, cx);
+    app.quit(cx);
+
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(calm(), cx);
+    app.chart_asks(&long, cx);
+    assert_eq!(app.minutes(cx), "Minutes 75m");
+}
+
+#[gpui_kit::test]
+async fn minutes_a_button_has_select_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    app.types_minutes(0, "60", cx);
+    app.press("enter", cx);
+    app.chart_asks(&INFY.replace("5m", "1h"), cx);
+    assert_eq!(app.minutes(cx), "Minutes");
+    app.types_minutes(0, "3", cx);
+    app.press("enter", cx);
+    app.chart_asks(&INFY.replace("5m", "3m"), cx);
+    app.click("5m", cx);
+    app.chart_asks(INFY, cx);
+    assert_eq!(app.minutes(cx), "Minutes");
+    // The one it has already changes nothing, and the box is ready again.
+    app.types_minutes(0, "5", cx);
+    app.press("enter", cx);
+    app.types_minutes(0, "400", cx);
+    app.charts_ask_nothing(cx);
+    assert_eq!(app.minutes_hint(cx).unwrap(), "1 to 375 minutes");
+}
+
+#[gpui_kit::test]
+async fn minutes_it_cannot_show_are_refused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    for wrong in ["376", "0", "abc"] {
+        app.types_minutes(0, wrong, cx);
+        let hint = app.minutes_hint(cx);
+        assert_eq!(hint.as_deref(), Some("1 to 375 minutes"), "{wrong}");
+        app.press("enter", cx);
+        app.charts_ask_nothing(cx);
+        app.press("escape", cx);
+        assert_eq!(app.minutes_hint(cx), None, "{wrong}");
+    }
+    // Leaving the box forgets it as well, and an empty one is not wrong.
+    app.types_minutes(0, "376", cx);
+    let plot = app.plot(cx);
+    cx.update_window(app.window, |_, window, cx| click(window, plot.center(), cx))
+        .unwrap();
+    app.draw(cx);
+    assert_eq!(app.minutes_hint(cx), None);
+    app.types_minutes(0, "", cx);
+    app.press("enter", cx);
+    assert_eq!(app.minutes_hint(cx), None);
+    app.charts_ask_nothing(cx);
+}
+
+#[gpui_kit::test]
+async fn futures_trade_for_longer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    let future = InstrumentKey::new(prism_core::Exchange::Nfo, "NIFTY28JAN27FUT");
+    cx.update(|cx| crate::charts::choose(&future, cx));
+    let path = "/api/v1/history?symbol=NIFTY28JAN27FUT&exchange=NFO&interval=5m";
+    app.chart_asks(path, cx);
+    app.types_minutes(0, "391", cx);
+    assert_eq!(app.minutes_hint(cx).unwrap(), "1 to 390 minutes");
+    app.press("escape", cx);
+    app.types_minutes(0, "390", cx);
+    app.press("enter", cx);
+    app.chart_asks(&path.replace("5m", "390m"), cx);
+}
+
+#[gpui_kit::test]
+async fn interval_sync_takes_typed_minutes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.add(Chart, cx);
+    for _ in 0..2 {
+        app.chart_asks(INFY, cx);
+    }
+    app.toggles("Interval", cx);
+    app.types_minutes(1, "75", cx);
+    app.press("enter", cx);
+    for _ in 0..2 {
+        app.chart_asks(&INFY.replace("5m", "75m"), cx);
+    }
+    app.draw(cx);
+    let boxes = cx.update_window(app.window, |_, window, _| {
+        window.find_all_by_label("Minutes 75m").len()
+    });
+    assert_eq!(boxes.unwrap(), 2);
+}
+
+#[gpui_kit::test]
+async fn minutes_are_typed_in_a_popped_out_chart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    app.types_minutes(0, "75", cx);
+    app.press("enter", cx);
+    app.chart_asks(&INFY.replace("5m", "75m"), cx);
+    let window = app.pop_out(Chart, cx);
+    assert_eq!(said(window, "minutes", cx).unwrap(), "Minutes 75m");
+    in_front(window, cx);
+    cx.update_window(window, |_, window, cx| {
+        let at = window.find("minutes").bounds().center();
+        click(window, at, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.input("3", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    app.chart_asks(&INFY.replace("5m", "3m"), cx);
+}

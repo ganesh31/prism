@@ -6,16 +6,19 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Bounds, Context, DispatchPhase, EventEmitter, HitboxBehavior, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Styled as _,
-    Subscription, Task, Window, canvas, div,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, DispatchPhase, Entity, EventEmitter,
+    HitboxBehavior, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent, Pixels, Point,
+    Render, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, canvas, div,
 };
 use prism_calendar::Calendar;
-use prism_core::{Candle, InstrumentKey};
+use prism_core::{Candle, InstrumentKey, ist_date};
 use prism_feed::MarketHours;
 use reqwest::Method;
 use rust_decimal::Decimal;
@@ -65,7 +68,17 @@ pub struct Chart {
     /// was, as in a tab behind another.
     place: Option<Bounds<Pixels>>,
     pointer: Pointer,
+    /// Dropped when an interval is chosen and when the box is left. The next
+    /// drawing makes one that says what the chart shows.
+    minutes: Option<MinutesBox>,
     _heard: [Subscription; 2],
+}
+
+/// The box to type minutes in. Like any text box it belongs to one window.
+struct MinutesBox {
+    window: AnyWindowHandle,
+    input: Entity<InputState>,
+    _typed: Subscription,
 }
 
 /// A candle and a price under the pointer, for the other charts.
@@ -215,6 +228,7 @@ impl Chart {
             logged_in: logged_in(cx),
             view: View::default(),
             place: None,
+            minutes: None,
             pointer: Pointer::Away,
             _heard: [
                 cx.observe(&engine::the(cx), |this, _, cx| this.look(cx)),
@@ -258,6 +272,7 @@ impl Chart {
     pub fn set_interval(&mut self, interval: Interval, cx: &mut Context<Self>) {
         if self.interval != interval {
             self.interval = interval;
+            self.minutes = None;
             if let Some(shown) = self.shown.take() {
                 self.show(shown.symbol, cx);
             }
@@ -757,7 +772,8 @@ fn readout(candle: &Candle) -> String {
 impl Chart {
     /// It is part of the chart and not of the dock's title, so a popped-out
     /// window has it too.
-    fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let minutes = self.minutes(window, cx);
         let shown = self.shown.as_ref();
         let symbol = shown.map(|shown| said_plain("symbol", shown.symbol.to_string()));
         let button = |interval: Interval| {
@@ -780,7 +796,13 @@ impl Chart {
             .items_center()
             .gap_x_2()
             .children(symbol)
-            .child(div().flex().children(Interval::CHOICES.map(button)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .children(Interval::CHOICES.map(button))
+                    .child(minutes),
+            )
             .children(pointed.or(bars.last()).map(|candle| {
                 div()
                     .text_color(cx.theme().muted_foreground)
@@ -795,6 +817,95 @@ impl Chart {
             .py_1()
             .child(text)
             .children(charts::several(cx).then(|| self.sync(cx)))
+    }
+
+    /// The interval on screen, if no button has it.
+    fn typed_interval(&self) -> Option<Interval> {
+        Some(self.interval).filter(|now| !Interval::CHOICES.contains(now))
+    }
+
+    /// The minutes of a full session of the symbol, or of a day where that
+    /// isn't known.
+    fn most_minutes(&self, cx: &App) -> u32 {
+        let today = ist_date(clock::now(cx));
+        let shown = self.shown.as_ref();
+        let full = shown.and_then(|shown| self.hours.full_session(&shown.symbol, today));
+        full.and_then(|full| full.try_into().ok())
+            .unwrap_or(24 * 60)
+    }
+
+    fn minutes_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let here = window.window_handle();
+        if let Some(minutes) = self.minutes.as_ref().filter(|it| it.window == here) {
+            return minutes.input.clone();
+        }
+        let now = self.typed_interval().map(Interval::title);
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("min");
+            input.set_value(now.unwrap_or_default(), window, cx);
+            input
+        });
+        let typed = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            match event {
+                InputEvent::Change => cx.notify(),
+                // What it says is not the start of the next number.
+                InputEvent::Focus => {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                InputEvent::PressEnter { .. } => {
+                    let most = this.most_minutes(cx);
+                    if let Some(interval) = Interval::typed(&input.read(cx).value(), most) {
+                        this.leave_minutes(cx);
+                        this.choose_interval(interval, cx);
+                    }
+                }
+                InputEvent::Blur => this.leave_minutes(cx),
+            }
+        });
+        self.minutes = Some(MinutesBox {
+            window: here,
+            input: input.clone(),
+            _typed: typed,
+        });
+        input
+    }
+
+    fn leave_minutes(&mut self, cx: &mut Context<Self>) {
+        self.minutes = None;
+        cx.notify();
+    }
+
+    /// The box for minutes, and beside it what it takes if that is not what
+    /// was typed.
+    fn minutes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let input = self.minutes_input(window, cx);
+        let text = input.read(cx).value();
+        let most = (!text.trim().is_empty()).then(|| self.most_minutes(cx));
+        let most = most.filter(|most| Interval::typed(&text, *most).is_none());
+        let now = self.typed_interval().map(Interval::title);
+        let (on, danger) = (cx.theme().secondary_active, cx.theme().danger);
+        let part = div().id("minutes");
+        #[cfg(test)]
+        let part = gpui_kit::TestSupportExt::test_support(part);
+        let part = part
+            .w_12()
+            .flex_none()
+            .rounded(cx.theme().radius)
+            .when(now.is_some(), |part| part.bg(on))
+            .when(most.is_some(), |part| part.text_color(danger))
+            .aria_label(match now {
+                Some(now) => format!("Minutes {now}"),
+                None => "Minutes".into(),
+            })
+            .on_action(cx.listener(|this, _: &Escape, _, cx| this.leave_minutes(cx)))
+            .child(Input::new(&input).xsmall().appearance(false));
+        let hint = most.map(|most| said_plain("minutes-hint", format!("1 to {most} minutes")));
+        div()
+            .flex()
+            .items_center()
+            .gap_x_1()
+            .child(part)
+            .children(hint.map(|hint| div().flex_none().text_color(danger).child(hint)))
     }
 
     /// What all charts have in common, as in OpenAlgo. It is one setting for
@@ -916,7 +1027,7 @@ impl Chart {
 }
 
 impl Render for Chart {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note = match &self.shown {
             Some(shown) => shown.note(),
             None => Some("Choose a symbol in a watchlist".into()),
@@ -926,7 +1037,7 @@ impl Render for Chart {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.header(cx))
+            .child(self.header(window, cx))
             .children(note.map(|note| {
                 div()
                     .flex_none()

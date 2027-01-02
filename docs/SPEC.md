@@ -227,7 +227,7 @@ A chart widget, drawn on a GPUI canvas, holds one symbol’s price, volume and u
 - The newest page is asked for again a second after each candle ends, on a new connection and after a login, so a finished candle is Nuvama’s and not built from ticks. A request that fails is tried again after 5 s, doubling up to 60 s, while live prices go on. If more was missed than the newest page holds, the chart starts again from that page.
 - The forming candle comes from ticks. One that the chart joins midway, or during which the connection was lost, can show slightly too little volume until it ends.
 
-**Timeframes:** buttons for 1m, 5m, 15m, 1h and 1D, 5m in a new chart (P-25), plus a box to type any number of minutes, with the choice remembered per symbol (P-26).
+**Timeframes:** buttons for 1m, 5m, 15m, 1h and 1D, 5m in a new chart (P-25), plus a box to type any number of minutes, from 1 to a full session of the chart’s symbol (P-26). A typed interval is like the others: saved with the chart and part of Interval sync. A chart keeps its interval whatever symbol it shows, so 1D beside 5m stays that way (2 Jan 2027; this replaced an interval remembered per symbol).
 
 **Indicators**
 
