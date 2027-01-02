@@ -1277,3 +1277,60 @@ async fn a_chart_of_typed_minutes_moves_alone(cx: &mut TestAppContext) {
     app.drags_chart(1, 480., cx);
     assert_ne!(app.stretches(cx)[0], before[0]);
 }
+
+#[gpui_kit::test]
+async fn the_kill_switch_keys_work_from_the_minutes_box(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    let keys = match cfg!(target_os = "macos") {
+        true => "cmd-shift-k",
+        false => "ctrl-shift-k",
+    };
+    let pressed = |app: &mut TestApp, cx: &mut TestAppContext| {
+        app.press(keys, cx);
+        let ask = app.engine.asked().expect("the kill switch");
+        assert_eq!(ask.path, "/api/v1/killswitch");
+    };
+    app.types_minutes(0, "75", cx);
+    pressed(&mut app, cx);
+    // The box that had the keyboard is gone.
+    app.press("enter", cx);
+    app.chart_asks(&INFY.replace("5m", "75m"), cx);
+    pressed(&mut app, cx);
+    app.types_minutes(0, "3", cx);
+    app.press("escape", cx);
+    pressed(&mut app, cx);
+}
+
+#[gpui_kit::test]
+async fn nothing_moves_under_the_pointer_while_minutes_are_typed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_gets(INFY, page(&[("10:00", 100)], None), cx);
+    let window = app.pop_out(Chart, cx);
+    for width in [320., 360., 400., 440., 480., 640.] {
+        cx.simulate_window_resize(window, size(px(width), px(360.)));
+        in_front(window, cx);
+        let places = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let button = window.find_by_label("1D").bounds();
+                (button, window.find("minutes").bounds())
+            })
+            .unwrap()
+        };
+        let before = places(cx);
+        cx.update_window(window, |_, window, cx| click(window, before.1.center(), cx))
+            .unwrap();
+        in_front(window, cx);
+        cx.update_window(window, |_, window, cx| window.input("400", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(places(cx), before, "{width} wide");
+        assert!(said(window, "minutes-hint", cx).is_some());
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}

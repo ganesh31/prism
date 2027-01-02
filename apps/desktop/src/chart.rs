@@ -780,7 +780,7 @@ impl Chart {
     /// It is part of the chart and not of the dock's title, so a popped-out
     /// window has it too.
     fn header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let minutes = self.minutes(window, cx);
+        let (minutes, hint) = self.minutes(window, cx);
         let shown = self.shown.as_ref();
         let symbol = shown.map(|shown| said_plain("symbol", shown.symbol.to_string()));
         let button = |interval: Interval| {
@@ -810,6 +810,7 @@ impl Chart {
                     .children(Interval::CHOICES.map(button))
                     .child(minutes),
             )
+            .children(hint)
             .children(pointed.or(bars.last()).map(|candle| {
                 div()
                     .text_color(cx.theme().muted_foreground)
@@ -882,9 +883,13 @@ impl Chart {
         cx.notify();
     }
 
-    /// The box for minutes, and beside it what it takes if that is not what
-    /// was typed.
-    fn minutes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The box for minutes, and what it takes if that is not what was typed.
+    /// Together they could wrap, and the buttons move while you type.
+    fn minutes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (impl IntoElement + use<>, Option<impl IntoElement + use<>>) {
         let input = self.minutes_input(window, cx);
         let text = input.read(cx).value();
         let most = (!text.trim().is_empty()).then(|| self.most_minutes(cx));
@@ -907,12 +912,8 @@ impl Chart {
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.leave_minutes(cx)))
             .child(Input::new(&input).xsmall().appearance(false));
         let hint = most.map(|most| said_plain("minutes-hint", format!("1 to {most} minutes")));
-        div()
-            .flex()
-            .items_center()
-            .gap_x_1()
-            .child(part)
-            .children(hint.map(|hint| div().flex_none().text_color(danger).child(hint)))
+        let hint = hint.map(|hint| div().flex_none().text_color(danger).child(hint));
+        (part, hint)
     }
 
     /// What all charts have in common, as in OpenAlgo. It is one setting for
