@@ -535,11 +535,18 @@ impl Chart {
             }
             self.fill(cx);
             cx.notify();
-            if let Some(stretch) = self.stretch() {
+            if !self.moves_alone()
+                && let Some(stretch) = self.stretch()
+            {
                 charts::moved(&cx.entity(), stretch, cx);
             }
             self.tell_pointer(cx);
         }
+    }
+
+    /// A chart of typed minutes has no part in Time range sync.
+    pub fn moves_alone(&self) -> bool {
+        self.typed_interval().is_some()
     }
 
     /// Shows the stretch of time that another chart does.

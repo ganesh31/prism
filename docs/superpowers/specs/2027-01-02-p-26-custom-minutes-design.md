@@ -20,6 +20,7 @@ Approved by Ganesh on 2 January 2027.
 - From 1 minute to a full session of the chart's symbol: 375 for shares, 390 for F&O. Where that isn't known, as in a blank chart, up to a day. While anything else is typed the text is red and the allowed range stands beside the box; Enter then does nothing.
 - Escape, or leaving the box, puts back what the chart shows.
 - It is an interval like the others: saved with the chart, and given to every chart with Interval sync on. A chart whose symbol trades for less than that says why it is empty, in the engine's words.
+- It has no part in Time range sync, both ways: panning or zooming it moves no other chart, and it stays where it is when they move (Ganesh, after trying it). Crosshair sync still includes it.
 
 ## How
 
@@ -28,4 +29,4 @@ Approved by Ganesh on 2 January 2027.
 ## Tests
 
 - Reading the text: limits, spaces, `m`, a button's minutes, nonsense.
-- In the app: typing loads the chart and comes back after a restart; the range for shares and F&O; Escape and leaving; a button after a typed interval; Interval sync; a popped-out chart.
+- In the app: typing loads the chart and comes back after a restart; the range for shares and F&O; Escape and leaving; a button after a typed interval; Interval sync; a popped-out chart; panning alone.

@@ -182,7 +182,11 @@ pub fn pointed(from: &Entity<Chart>, at: Option<Pointed>, cx: &mut App) {
 pub fn moved(from: &Entity<Chart>, stretch: Stretch, cx: &mut App) {
     if sync(cx).time {
         for chart in others(from, cx) {
-            chart.update(cx, |chart, cx| chart.follow(stretch, cx));
+            chart.update(cx, |chart, cx| {
+                if !chart.moves_alone() {
+                    chart.follow(stretch, cx);
+                }
+            });
         }
     }
 }

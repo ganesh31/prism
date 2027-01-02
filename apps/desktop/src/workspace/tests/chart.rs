@@ -1251,3 +1251,29 @@ async fn minutes_are_typed_in_a_popped_out_chart(cx: &mut TestAppContext) {
     .unwrap();
     app.chart_asks(&INFY.replace("5m", "3m"), cx);
 }
+
+#[gpui_kit::test]
+async fn a_chart_of_typed_minutes_moves_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_two(dir.path(), None, cx).await;
+    app.types_minutes(1, "75", cx);
+    app.press("enter", cx);
+    let long = INFY.replace("5m", "75m");
+    app.chart_gets(&long, days(900, "2026-12-28", None), cx);
+    let before = app.stretches(cx);
+    app.drags_chart(1, 160., cx);
+    let after = app.stretches(cx);
+    assert_ne!(after[1], before[1]);
+    assert_eq!(after[0], before[0], "the other stays");
+    // Nor does it go along with the others.
+    app.drags_chart(0, 320., cx);
+    assert_ne!(app.stretches(cx)[0], after[0]);
+    assert_eq!(app.stretches(cx)[1], after[1]);
+
+    // On a button's interval it is one of them again.
+    app.clicks_interval(1, "1D", cx);
+    app.chart_gets(DAY, days(900, "2026-12-28", None), cx);
+    let before = app.stretches(cx);
+    app.drags_chart(1, 480., cx);
+    assert_ne!(app.stretches(cx)[0], before[0]);
+}
