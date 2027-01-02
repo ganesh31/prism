@@ -26,6 +26,17 @@ impl Interval {
         Self::Day,
     ];
 
+    /// What was typed as minutes, if it is from 1 to `most` of them.
+    pub fn typed(text: &str, most: u32) -> Option<Self> {
+        let text = text.trim();
+        let digits = text.strip_suffix('m').unwrap_or(text).trim_end();
+        // A number may also be read from "+5".
+        let minutes = digits.parse().ok().filter(|_| !digits.starts_with('+'))?;
+        (1..=most)
+            .contains(&minutes)
+            .then_some(Self::Minutes(minutes))
+    }
+
     /// As a button says it.
     pub fn title(self) -> String {
         match self {
@@ -322,6 +333,34 @@ mod tests {
     }
 
     #[test]
+    fn typed_minutes_go_up_to_a_session() {
+        let typed = |text| Interval::typed(text, 375);
+        for (text, minutes) in [
+            ("1", 1),
+            ("75", 75),
+            (" 75 m ", 75),
+            ("60m", 60),
+            ("375", 375),
+        ] {
+            assert_eq!(typed(text), Some(Interval::Minutes(minutes)), "{text}");
+        }
+        for text in [
+            "",
+            "m",
+            "0",
+            "376",
+            "-5",
+            "+5",
+            "2.5",
+            "1h",
+            "D",
+            "99999999999",
+        ] {
+            assert_eq!(typed(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn an_interval_has_one_saved_name() {
         let names = ["1m", "5m", "15m", "1h", "D"];
         for (interval, name) in Interval::CHOICES.into_iter().zip(names) {
@@ -333,6 +372,7 @@ mod tests {
             assert_eq!(bad.parse::<Interval>(), Err(()), "{bad}");
         }
         assert_eq!(Interval::Day.title(), "1D");
+        assert_eq!(Interval::Minutes(120).title(), "120m");
         assert_eq!(Interval::Minutes(60).title(), "1h");
     }
 
