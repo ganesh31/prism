@@ -98,14 +98,21 @@ impl Widget {
         }
     }
 
-    /// A widget added by hand: a chart starts with the active one's symbol.
+    /// A widget added by hand: a chart starts with the active one's symbol,
+    /// and with interval sync on also its interval.
     pub fn fresh(kind: WidgetKind, cx: &mut App) -> Entity<Self> {
         let symbol = match kind {
             WidgetKind::Chart => charts::symbol(cx),
             _ => None,
         };
+        let active = charts::active(cx).filter(|_| charts::sync(cx).interval);
+        let settings = match kind {
+            WidgetKind::Chart => active.map(|widget| widget.read(cx).state.settings.clone()),
+            _ => None,
+        };
         let state = WidgetState {
             symbol,
+            settings: settings.unwrap_or_default(),
             ..Default::default()
         };
         Self::new(kind, state, cx)

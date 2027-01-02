@@ -8,7 +8,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _};
 use gpui_kit::{
-    Bounds, Context, DispatchPhase, EventEmitter, HitboxBehavior, InteractiveElement as _,
+    App, Bounds, Context, DispatchPhase, EventEmitter, HitboxBehavior, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Styled as _,
     Subscription, Task, Window, canvas, div,
@@ -56,6 +56,8 @@ pub struct Chart {
     shown: Option<Shown>,
     /// The connection to the engine that the candles are kept up with.
     connection: Option<u64>,
+    /// Whether the broker prices come from was logged in, if that is known.
+    logged_in: Option<bool>,
     view: View,
     /// Where the chart was last drawn, with its axes.
     place: Bounds<Pixels>,
@@ -104,9 +106,9 @@ enum Newest {
         _answer: Task<()>,
     },
     Here {
-        /// Asks again when the candle now forming ends. `None` outside a
-        /// session, until a tick says one has begun.
-        end: Option<Task<()>>,
+        /// Asks again when the candle that was forming has ended. `None`
+        /// outside a session, until one has begun.
+        next: Option<Next>,
     },
     Failed {
         _again: Task<()>,
@@ -120,6 +122,11 @@ enum Newest {
     },
 }
 
+struct Next {
+    at: DateTime<Utc>,
+    _ask: Task<()>,
+}
+
 /// How the candles before the first one stand.
 enum Older {
     /// The newest page will say.
@@ -127,6 +134,8 @@ enum Older {
     /// There are more, up to this day. Asked for when they are needed.
     More(NaiveDate),
     Asking {
+        /// How long was waited, if it failed before.
+        waited: Option<Duration>,
         _answer: Task<()>,
     },
     Failed {
@@ -199,6 +208,7 @@ impl Chart {
             hours: Arc::new(MarketHours::new(Calendar::nse())),
             shown: None,
             connection: engine::of(cx).connection(),
+            logged_in: logged_in(cx),
             view: View::default(),
             place: Bounds::default(),
             pointer: Pointer::Away,
@@ -278,8 +288,10 @@ impl Chart {
         let connection = engine.connection();
         let changed = connection != self.connection;
         self.connection = connection;
+        let before = std::mem::replace(&mut self.logged_in, logged_in(cx));
+        let login = before == Some(false) && self.logged_in == Some(true);
         let Some(shown) = &mut self.shown else { return };
-        if changed {
+        if changed || login {
             shown.series.lost();
         }
         let Some(state) = engine.state() else {
@@ -287,9 +299,8 @@ impl Chart {
             return cx.notify();
         };
         let again = match &shown.newest {
-            _ if changed => true,
-            Newest::NoLogin => state::source(engine.brokers())
-                .is_some_and(|broker| state.session(&broker.id) == Some(Session::LoggedIn)),
+            _ if changed || login => true,
+            Newest::NoLogin => self.logged_in == Some(true),
             Newest::Refused { symbols_at, .. } => *symbols_at != state.symbols_at,
             _ => false,
         };
@@ -301,13 +312,14 @@ impl Chart {
     /// Asks for the newest page.
     fn ask(&mut self, waited: Option<Duration>, cx: &mut Context<Self>) {
         let Some(shown) = &mut self.shown else { return };
+        let asked = clock::now(cx);
         let path = path(&shown.symbol, self.interval, None);
         let answered = engine::of(cx).ask(Method::GET, &path, None, WAIT);
         shown.newest = Newest::Asking {
             waited,
             _answer: cx.spawn(async move |this, cx| {
                 let answered = answered.await;
-                this.update(cx, |this, cx| this.take(answered, waited, cx))
+                this.update(cx, |this, cx| this.take(answered, asked, waited, cx))
                     .ok();
             }),
         };
@@ -315,17 +327,26 @@ impl Chart {
     }
 
     /// Takes the newest page, or the reason there is none.
-    fn take(&mut self, answered: Answered, waited: Option<Duration>, cx: &mut Context<Self>) {
-        let now = clock::now(cx);
+    fn take(
+        &mut self,
+        answered: Answered,
+        asked: DateTime<Utc>,
+        waited: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(shown) = &mut self.shown else { return };
         cx.notify();
         if let Some(page) = Page::read(&answered) {
-            let newest = |series: &mut Series| series.newest(page.candles, now);
+            let newest = |series: &mut Series| series.newest(page.candles, asked);
             let joined = shown.keep_place(&mut self.view, newest);
             if joined == Joined::Restarted {
                 self.view.ahead = View::default().ahead;
             }
-            shown.newest = Newest::Here { end: None };
+            // A candle that has ended since is not final yet.
+            let end = shown.series.end(asked);
+            shown.newest = Newest::Here {
+                next: end.map(|end| Self::after(end, cx)),
+            };
             match &shown.older {
                 _ if joined == Joined::Restarted => {
                     shown.older = Older::after(page.older);
@@ -339,7 +360,6 @@ impl Chart {
                 Older::Failed { until, .. } => shown.older = Older::More(*until),
                 _ => {}
             }
-            self.wait_for_end(cx);
             return self.fill(cx);
         }
         let code = answered.as_ref().ok().and_then(|r| r.body["code"].as_str());
@@ -369,18 +389,38 @@ impl Chart {
         })
     }
 
-    /// Asks again once the candle forming now has ended, and with it whatever
-    /// a break in the feed left out.
-    fn wait_for_end(&mut self, cx: &mut Context<Self>) {
-        let now = clock::now(cx);
-        if let Some(shown) = &mut self.shown
-            && let Newest::Here { end: end @ None } = &mut shown.newest
-            && let Some(at) = shown.series.end(now)
-        {
-            let left = (at - now).to_std().unwrap_or_default();
-            *end = Some(Self::later(left + AFTER_END, None, cx));
+    fn after(end: DateTime<Utc>, cx: &mut Context<Self>) -> Next {
+        let at = end + AFTER_END;
+        let left = (at - clock::now(cx)).to_std().unwrap_or_default();
+        Next {
+            at,
+            _ask: Self::later(left, None, cx),
         }
     }
+
+    /// Asks again once the candle forming now has ended, and with it whatever
+    /// a break in the feed left out. Its timer stands still while the computer
+    /// sleeps, so this also looks at the clock.
+    fn wait_for_end(&mut self, cx: &mut Context<Self>) {
+        let now = clock::now(cx);
+        let Some(shown) = &mut self.shown else { return };
+        let Newest::Here { next } = &mut shown.newest else {
+            return;
+        };
+        match next {
+            Some(next) if now > next.at => self.ask(None, cx),
+            Some(_) => {}
+            None => *next = shown.series.end(now).map(|end| Self::after(end, cx)),
+        }
+    }
+}
+
+/// Whether the broker prices come from is logged in, if the engine has said.
+fn logged_in(cx: &App) -> Option<bool> {
+    let engine = engine::of(cx);
+    let broker = state::source(engine.brokers())?;
+    let session = engine.state()?.session(&broker.id)?;
+    Some(session == Session::LoggedIn)
 }
 
 /// How long to wait after a request failed, if so long was waited before it.
@@ -408,6 +448,7 @@ impl Chart {
         let path = path(&shown.symbol, self.interval, Some(until));
         let answered = engine::of(cx).ask(Method::GET, &path, None, WAIT);
         shown.older = Older::Asking {
+            waited,
             _answer: cx.spawn(async move |this, cx| {
                 let answered = answered.await;
                 this.update(cx, |this, cx| this.take_older(&answered, until, waited, cx))
@@ -461,6 +502,7 @@ impl Chart {
     fn placed(&mut self, place: Bounds<Pixels>, cx: &mut Context<Self>) {
         self.place = place;
         self.view.stop(self.size().0, self.count());
+        self.wait_for_end(cx);
         self.fill(cx);
     }
 
@@ -505,6 +547,9 @@ impl Chart {
 
     /// Marks what another chart has under the pointer.
     pub fn point(&mut self, at: Option<Pointed>, cx: &mut Context<Self>) {
+        if let Pointer::Drags(_) = self.pointer {
+            return;
+        }
         self.pointer = at.map_or(Pointer::Away, Pointer::Elsewhere);
         cx.notify();
     }
@@ -639,6 +684,17 @@ impl Shown {
             && matches!(self.older, Older::Unknown)
     }
 
+    fn older_fails(&self) -> bool {
+        matches!(
+            self.older,
+            Older::Failed { .. }
+                | Older::Asking {
+                    waited: Some(_),
+                    ..
+                }
+        )
+    }
+
     /// What to say above the candles, or in place of them.
     fn note(&self) -> Option<String> {
         let none = self.series.bars().is_empty();
@@ -651,8 +707,10 @@ impl Shown {
             Newest::Refused { why, .. } => why,
             Newest::Offline if none => "Waiting for the engine",
             _ if self.loading() => "Loading…",
+            Newest::Here { .. } | Newest::Asking { .. } if self.older_fails() => {
+                "History unavailable"
+            }
             Newest::Here { .. } | Newest::Asking { .. } if none => match self.older {
-                Older::Failed { .. } => "History unavailable",
                 Older::End => "No candles for this symbol",
                 _ => "Loading…",
             },

@@ -207,8 +207,12 @@ async fn after_the_close_nothing_is_asked(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = with_infy(dir.path(), cx).await;
     clock("15:29:00", cx);
+    // Asked for at 10:00, it is asked for again at once.
+    app.chart_gets(INFY, page(&[("10:00", 100)], None), cx);
     app.chart_gets(INFY, page(&[("15:25", 100)], None), cx);
-    app.waits(61, cx);
+    app.waits(60, cx);
+    app.charts_ask_nothing(cx);
+    app.waits(1, cx);
     app.chart_gets(INFY, page(&[("15:25", 101)], None), cx);
     app.waits(3600, cx);
     app.charts_ask_nothing(cx);
@@ -782,4 +786,132 @@ async fn chart_sync_comes_back_after_a_restart(cx: &mut TestAppContext) {
         ..first
     };
     assert_eq!(cx.update(|cx| charts::sync(cx)), old);
+}
+
+#[gpui_kit::test]
+async fn a_login_loads_a_chart_that_has_candles(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_gets(INFY, page(&[("09:55", 100)], None), cx);
+    app.say(with_session(calm(), "nuvama", Session::Expired), cx);
+    app.charts_ask_nothing(cx);
+    app.say(calm(), cx);
+    app.chart_gets(INFY, page(&[("09:55", 100), ("10:00", 101)], None), cx);
+    app.say(calm(), cx);
+    app.charts_ask_nothing(cx);
+}
+
+#[gpui_kit::test]
+async fn a_chart_catches_up_after_a_sleep(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_gets(INFY, page(&[("10:00", 100)], None), cx);
+    app.chart_hears(tick("10:00:31", "100", 50), cx);
+    // Timers stand still meanwhile.
+    clock("13:00:30", cx);
+    app.chart_hears(tick("13:00:30", "120", 900_050), cx);
+    assert!(app.readout(cx).ends_with("V 0"), "{}", app.readout(cx));
+    let gone = page(&[("12:55", 118), ("13:00", 119)], Some("2026-12-20"));
+    app.chart_gets(INFY, gone, cx);
+    assert!(app.readout(cx).starts_with("O 119.00"));
+
+    // Also without a tick, once it is seen again.
+    app.chart_asks(&format!("{INFY}&end_date=2026-12-20"), cx);
+    clock("18:00:00", cx);
+    app.points_at(gpui_kit::point(px(1.), px(1.)), cx);
+    let at = app.candle(0, cx);
+    app.points_at(at, cx);
+    app.chart_asks(INFY, cx);
+}
+
+#[gpui_kit::test]
+async fn after_a_gap_a_chart_starts_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_days(dir.path(), None, cx).await;
+    let last = app.candle(0, cx);
+    app.drags(160., cx);
+    assert_eq!(app.open_at(last, cx), "980.00");
+    app.chart_hears(Report::Status(Status::Reconnecting), cx);
+    clock("10:00:30", cx);
+    app.connect(calm(), cx);
+    let page = days(3, "2027-02-01", Some("2027-01-29"));
+    app.chart_gets(DAY, page, cx);
+    assert_eq!(app.open_at(last, cx), "1000.00", "at the latest candle");
+    // What is missing in between is asked for, though the old pages had
+    // come to their end.
+    app.chart_asks(&format!("{DAY}&end_date=2027-01-29"), cx);
+}
+
+#[gpui_kit::test]
+async fn a_page_asked_for_before_a_candle_ended_is_not_its_last(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    clock("10:04:59", cx);
+    app.click("1m", cx);
+    app.chart_asks(INFY, cx);
+    app.chart_asks(&INFY.replace("5m", "1m"), cx);
+    app.click("5m", cx);
+    let ask = app.chart_asks(INFY, cx);
+    clock("10:05:00", cx);
+    ask.answer.send(page(&[("10:00", 100)], None)).unwrap();
+    app.charts_ask_nothing(cx);
+    app.waits(1, cx);
+    app.chart_gets(INFY, page(&[("10:00", 101)], None), cx);
+    app.waits(298, cx);
+    app.charts_ask_nothing(cx);
+}
+
+#[gpui_kit::test]
+async fn a_drag_goes_on_over_another_chart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = with_two(dir.path(), None, cx).await;
+    app.toggles("Time range", cx);
+    let (first, second) = (app.plots(cx)[0], app.plots(cx)[1]);
+    let by = (second.center().x - first.center().x).as_f32();
+    let before = app.stretches(cx)[0].unwrap();
+    app.drags_chart(0, by, cx);
+    let End::At(end) = app.stretches(cx)[0].unwrap().end else {
+        panic!("panned back")
+    };
+    // 8 points a day, from 4 days after the last candle.
+    let days = f64::from(by / 8.) - 4.;
+    let last: chrono::DateTime<chrono::Utc> = "2026-12-29T00:00:00Z".parse().unwrap();
+    let went = (last - end).num_hours() as f64 / 24.;
+    assert!(
+        (went - days).abs() < 1.,
+        "{went} of {days}, from {before:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn a_new_chart_has_the_interval_of_the_others(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    app.add(Chart, cx);
+    app.chart_asks(INFY, cx);
+    app.toggles("Interval", cx);
+    app.clicks_interval(0, "1h", cx);
+    let hour = INFY.replace("5m", "1h");
+    for _ in 0..2 {
+        app.chart_asks(&hour, cx);
+    }
+    app.add(Chart, cx);
+    app.chart_asks(&hour, cx);
+    app.charts_ask_nothing(cx);
+}
+
+#[gpui_kit::test]
+async fn a_failing_older_page_is_said(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_gets(INFY, page(&[("10:00", 100)], Some("2026-12-20")), cx);
+    let older = format!("{INFY}&end_date=2026-12-20");
+    let fails = refusal(502, "broker_unavailable", "no answer");
+    app.chart_gets(&older, fails, cx);
+    assert_eq!(app.chart_note(cx).unwrap(), "History unavailable");
+    app.waits(5, cx);
+    assert_eq!(app.chart_note(cx).unwrap(), "History unavailable");
+    app.chart_gets(&older, page(&[], None), cx);
+    assert_eq!(app.chart_note(cx), None);
 }
