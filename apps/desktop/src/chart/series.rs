@@ -90,6 +90,8 @@ pub struct Series {
     paged: Option<DateTime<Utc>>,
     /// The time of the newest tick.
     ticked: Option<DateTime<Utc>>,
+    /// Ticks were missed since the newest one, so a page knows a later price.
+    missed: bool,
     /// The day's volume so far, as a tick of that day said it last.
     volume: Option<(NaiveDate, u64)>,
 }
@@ -104,6 +106,7 @@ impl Series {
             known: None,
             paged: None,
             ticked: None,
+            missed: false,
             volume: None,
         }
     }
@@ -143,6 +146,7 @@ impl Series {
     /// candle alone.
     pub fn lost(&mut self) {
         self.volume = None;
+        self.missed = true;
     }
 
     /// Takes the newest page, asked for at this time. Its finished candles replace ours. Of the one
@@ -161,19 +165,27 @@ impl Series {
         self.paged = Some(asked);
         let forming = self.around(asked).map(|(start, _)| start);
         for theirs in page {
+            let (start, mut more) = (theirs.time, theirs.volume);
             match self.bars.binary_search_by_key(&theirs.time, |c| c.time) {
                 Ok(i) if forming == Some(theirs.time) => {
                     let ours = &mut self.bars[i];
                     ours.open = theirs.open;
                     ours.high = ours.high.max(theirs.high);
                     ours.low = ours.low.min(theirs.low);
-                    ours.volume = ours.volume.max(theirs.volume);
-                    if self.ticked.is_none_or(|last| last < theirs.time) {
+                    more = more.saturating_sub(ours.volume);
+                    ours.volume += more;
+                    if self.missed || self.ticked.is_none_or(|last| last < theirs.time) {
                         ours.close = theirs.close;
                     }
                 }
                 Ok(i) => self.bars[i] = theirs,
                 Err(i) => self.bars.insert(i, theirs),
+            }
+            // What the page added, the next tick must not add again.
+            if forming == Some(start)
+                && let Some((_, before)) = &mut self.volume
+            {
+                *before += more;
             }
         }
         match gap {
@@ -208,6 +220,10 @@ impl Series {
         let silent = last.is_some_and(|last| start - last > end - start);
         if silent {
             self.lost();
+        }
+        // The last one sent again is not news.
+        if last.is_none_or(|last| last < tick.time) {
+            self.missed = false;
         }
         let date = ist_date(tick.time);
         // By how much the day's volume grew since the last tick.
@@ -402,6 +418,43 @@ mod tests {
         s.tick(&tick("11:00:10", dec!(105), None));
         s.newest(page(dec!(110)), at("11:01"));
         assert_eq!(s.bars()[0].close, dec!(105));
+    }
+
+    #[test]
+    fn a_price_from_before_a_loss_gives_way_to_the_page() {
+        let mut s = series(Interval::Day);
+        let day = at("28 05:30");
+        let page = || vec![bar(day, (dec!(100), dec!(112), dec!(99), dec!(110), 5))];
+        s.tick(&tick("10:00:00", dec!(100), None));
+        s.lost();
+        // The last price from before, sent again.
+        s.tick(&tick("10:00:00", dec!(100), None));
+        s.newest(page(), at("11:00"));
+        assert_eq!(s.bars()[0].close, dec!(110));
+        // A new one counts again.
+        s.tick(&tick("11:00:10", dec!(105), None));
+        s.newest(page(), at("11:01"));
+        assert_eq!(s.bars()[0].close, dec!(105));
+    }
+
+    #[test]
+    fn volume_the_page_counted_is_not_counted_again() {
+        let mut s = minutes(5);
+        s.tick(&tick("10:00:01", dec!(100), Some(900)));
+        s.tick(&tick("10:00:02", dec!(100), Some(1000)));
+        let page = |volume| {
+            let values = (dec!(100), dec!(100), dec!(100), dec!(100), volume);
+            vec![bar(at("10:00"), values)]
+        };
+        s.newest(page(200), at("10:01"));
+        s.tick(&tick("10:01:01", dec!(100), Some(1110)));
+        assert_eq!(s.bars()[0].volume, 210);
+        // Nor when the page brings the candle itself.
+        let mut s = minutes(5);
+        s.tick(&tick("09:59:59", dec!(100), Some(900)));
+        s.newest(page(200), at("10:01"));
+        s.tick(&tick("10:01:01", dec!(100), Some(1110)));
+        assert_eq!(s.bars()[1].volume, 210);
     }
 
     #[test]

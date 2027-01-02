@@ -118,7 +118,7 @@ pub fn sync(cx: &App) -> Sync {
 }
 
 /// Turned on, every chart takes the active one's symbol or interval. A blank
-/// one has no symbol to give, and takes the first there is.
+/// one has neither to give, and takes the first there is.
 pub fn set_sync(sync: Sync, cx: &mut App) {
     let before = cx.update_global::<Charts, _>(|now, _| std::mem::replace(&mut now.sync, sync));
     let first = || open(cx).find_map(|chart| chart.read(cx).symbol().cloned());
@@ -130,7 +130,11 @@ pub fn set_sync(sync: Sync, cx: &mut App) {
     }
     if sync.interval
         && !before.interval
-        && let Some(chart) = active(cx).and_then(|widget| widget.read(cx).chart())
+        && let Some(chart) = active(cx)
+            .filter(|widget| widget.read(cx).symbol().is_some())
+            .or_else(|| open(cx).find(|widget| widget.read(cx).symbol().is_some()))
+            .or_else(|| active(cx))
+            .and_then(|widget| widget.read(cx).chart())
     {
         interval_chosen(&chart, chart.read(cx).interval(), cx);
     }

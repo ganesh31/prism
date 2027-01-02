@@ -261,6 +261,18 @@ async fn history_that_fails_is_asked_for_again(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_request_that_finds_no_engine_is_sent_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    // The connection that prices come through goes on.
+    app.chart_gets(INFY, Err(link::AskError::NotConnected), cx);
+    assert_eq!(app.chart_note(cx).unwrap(), "History unavailable");
+    app.waits(5, cx);
+    app.chart_gets(INFY, page(&[("10:00", 100)], None), cx);
+    assert_eq!(app.chart_note(cx), None);
+}
+
+#[gpui_kit::test]
 async fn an_unknown_symbol_says_so(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = with_infy(dir.path(), cx).await;
@@ -744,6 +756,26 @@ async fn interval_sync_gives_every_chart_one_interval(cx: &mut TestAppContext) {
     app.clicks_interval(0, "1m", cx);
     app.chart_asks(&INFY.replace("5m", "1m"), cx);
     app.charts_ask_nothing(cx);
+}
+
+#[gpui_kit::test]
+async fn a_blank_chart_gives_no_interval(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(calm(), cx);
+    app.add(Chart, cx);
+    app.choose("INFY", cx);
+    app.chart_asks(INFY, cx);
+    app.clicks_interval(1, "1h", cx);
+    app.chart_asks(&INFY.replace("5m", "1h"), cx);
+    // The blank one becomes active, at 5m.
+    app.clicks_interval(0, "5m", cx);
+    assert_eq!(cx.update(|cx| crate::charts::symbol(cx)), None);
+    app.toggles("Interval", cx);
+    app.charts_ask_nothing(cx);
+    let blank = cx.update(|cx| crate::charts::active(cx).unwrap().read(cx).chart());
+    let interval = blank.unwrap().read_with(cx, |chart, _| chart.interval());
+    assert_eq!(interval.to_string(), "1h");
 }
 
 #[gpui_kit::test]

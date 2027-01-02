@@ -376,7 +376,7 @@ impl Chart {
                     .and_then(|state| state.symbols_at.clone()),
             },
             // The next connection asks.
-            (Err(AskError::NotConnected), _) => Newest::Offline,
+            (Err(AskError::NotConnected), _) if self.connection.is_none() => Newest::Offline,
             _ => {
                 let wait = next_wait(waited);
                 Newest::Failed {
