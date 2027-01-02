@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::{
     App, Bounds, Context, DispatchPhase, EventEmitter, HitboxBehavior, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
@@ -21,10 +22,11 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use crate::bar::said_plain;
+use crate::charts::Sync;
 use crate::link::{Answered, AskError};
 use crate::quotes::{self, Ticked};
 use crate::state::{self, Session};
-use crate::{charts, engine};
+use crate::{charts, engine, icons};
 
 pub mod clock;
 pub mod draw;
@@ -44,10 +46,10 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// How much a point of scrolling zooms.
 const ZOOM: f32 = 0.005;
 
-/// The interval changed, which is saved.
-pub struct IntervalChosen;
+/// Something changed in it that is saved.
+pub struct Changed;
 
-impl EventEmitter<IntervalChosen> for Chart {}
+impl EventEmitter<Changed> for Chart {}
 
 pub struct Chart {
     interval: Interval,
@@ -257,7 +259,7 @@ impl Chart {
             if let Some(shown) = self.shown.take() {
                 self.show(shown.symbol, cx);
             }
-            cx.emit(IntervalChosen);
+            cx.emit(Changed);
             cx.notify();
         }
     }
@@ -756,21 +758,76 @@ impl Chart {
         };
         let bars = shown.map_or(&[][..], |shown| shown.series.bars());
         let pointed = self.cross().candle.and_then(|i| bars.get(i));
-        div()
+        let text = div()
             .flex()
-            .flex_none()
+            .flex_1()
+            .min_w_0()
             .flex_wrap()
             .items_center()
             .gap_x_2()
-            .px_2()
-            .py_1()
             .children(symbol)
             .child(div().flex().children(Interval::CHOICES.map(button)))
             .children(pointed.or(bars.last()).map(|candle| {
                 div()
                     .text_color(cx.theme().muted_foreground)
                     .child(said_plain("readout", readout(candle)))
-            }))
+            }));
+        div()
+            .flex()
+            .flex_none()
+            .items_start()
+            .gap_x_2()
+            .px_2()
+            .py_1()
+            .child(text)
+            .children(charts::several(cx).then(|| self.sync(cx)))
+    }
+
+    /// What all charts have in common, as in OpenAlgo. It is one setting for
+    /// the whole workspace, found in each of them.
+    fn sync(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let now = charts::sync(cx);
+        type Of = fn(&mut Sync) -> &mut bool;
+        let kinds: [(&str, Of); 4] = [
+            ("Symbol", |sync| &mut sync.symbol),
+            ("Interval", |sync| &mut sync.interval),
+            ("Crosshair", |sync| &mut sync.crosshair),
+            ("Time range", |sync| &mut sync.time),
+        ];
+        let kinds = kinds.map(|(title, of)| {
+            let (mut is, mut turned) = (now, now);
+            let on = *of(&mut is);
+            *of(&mut turned) = !on;
+            (title, on, turned)
+        });
+        let on = kinds.iter().filter(|(_, on, _)| *on);
+        let on: Vec<_> = on.map(|(title, ..)| *title).collect();
+        let tip = match on.is_empty() {
+            true => "Chart sync is off".into(),
+            false => format!("Same in every chart: {}", on.join(", ")),
+        };
+        let this = cx.weak_entity();
+        Button::new("chart-sync")
+            .icon(Icon::empty().path(icons::LINK))
+            .accessibility_label("Chart sync")
+            .tooltip(tip)
+            .ghost()
+            .xsmall()
+            .flex_none()
+            .selected(!on.is_empty())
+            .dropdown_menu(move |menu, _, _| {
+                let menu = menu.label("Same in every chart");
+                kinds.into_iter().fold(menu, |menu, (title, on, turned)| {
+                    let this = this.clone();
+                    let item = PopupMenuItem::new(title).checked(on);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        // Not from within this chart: it changes them all.
+                        charts::set_sync(turned, cx);
+                        this.update(cx, |_, cx| cx.emit(Changed)).ok();
+                        cx.refresh_windows();
+                    }))
+                })
+            })
     }
 }
 

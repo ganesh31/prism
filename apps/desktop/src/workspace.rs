@@ -19,7 +19,6 @@ use gpui_kit::{
 };
 
 use crate::bar::Bar;
-use crate::charts::Sync;
 use crate::kind::WidgetKind;
 use crate::layout::{self, Frame, Layout, WindowState};
 use crate::prices::Prices;
@@ -234,13 +233,6 @@ impl Workspace {
             }
         });
         added.update(cx, |widget, cx| widget.activate(cx));
-    }
-
-    /// Changes what is the same in every chart.
-    pub fn set_sync(&mut self, sync: Sync, cx: &mut Context<Self>) {
-        charts::set_sync(sync, cx);
-        self.save_soon(cx);
-        self.bar.update(cx, |_, cx| cx.notify());
     }
 
     fn show(&mut self, widget: &Entity<Widget>, window: &mut Window, cx: &mut Context<Self>) {

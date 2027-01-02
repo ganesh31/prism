@@ -915,3 +915,46 @@ async fn a_failing_older_page_is_said(cx: &mut TestAppContext) {
     app.chart_gets(&older, page(&[], None), cx);
     assert_eq!(app.chart_note(cx), None);
 }
+
+#[gpui_kit::test]
+async fn every_chart_has_the_sync_menu_once_there_are_two(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let icons = |window: AnyWindowHandle, cx: &mut TestAppContext| {
+        app.draw(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find_all("chart-sync").len()
+        })
+        .unwrap()
+    };
+    assert_eq!(icons(app.window, cx), 0);
+    app.add(Chart, cx);
+    assert_eq!(icons(app.window, cx), 2);
+    // In a window of its own too, and what it changes there is saved.
+    cx.update_window(app.window, |_, window, cx| {
+        let button = window.find_all_by_label("Pop out Chart")[0].bounds();
+        click(window, button.center(), cx);
+    })
+    .unwrap();
+    app.draw(cx);
+    let window = app.popped(Chart, cx).expect("a window of its own");
+    assert_eq!((icons(app.window, cx), icons(window, cx)), (1, 1));
+    for name in ["chart-sync", "Interval"] {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let at = match name {
+                "chart-sync" => window.find(name).bounds(),
+                label => window.find_by_label(label).bounds(),
+            };
+            click(window, at.center(), cx);
+        })
+        .unwrap();
+        app.draw(cx);
+    }
+    assert!(cx.update(|cx| charts::sync(cx)).interval);
+    app.waits(5, cx);
+    let saved = std::fs::read_to_string(dir.path().join("layout.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["sync_interval"], true);
+}

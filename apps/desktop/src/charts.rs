@@ -53,6 +53,7 @@ impl Global for Charts {}
 /// Says which charts are open. When the active one is not, the first takes
 /// over, and stays active wherever it is moved.
 pub fn set_open(charts: &[Entity<Widget>], cx: &mut App) {
+    let before = several(cx);
     let open = charts.iter().map(Entity::downgrade).collect();
     cx.update_global::<Charts, _>(|now, _| {
         now.open = open;
@@ -60,6 +61,10 @@ pub fn set_open(charts: &[Entity<Widget>], cx: &mut App) {
             now.active = charts.first().map(Entity::entity_id);
         }
     });
+    if several(cx) != before {
+        // The charts show their sync menu, or hide it.
+        cx.refresh_windows();
+    }
 }
 
 fn open(cx: &App) -> impl Iterator<Item = Entity<Widget>> {

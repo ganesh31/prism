@@ -751,10 +751,15 @@ impl TestApp {
         self.draw(cx);
     }
 
-    /// Opens the bar's sync menu and clicks an item.
+    /// Opens the sync menu of the active chart and clicks an item.
     fn toggles(&self, item: &str, cx: &mut TestAppContext) {
-        cx.update_window(self.window, |_, window, cx| window.click("chart-sync", cx))
-            .unwrap();
+        let active = self.active(cx).unwrap();
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, cx| {
+            let icon = window.find_all("chart-sync")[active].bounds();
+            click(window, icon.center(), cx);
+        })
+        .unwrap();
         self.draw(cx);
         cx.update_window(self.window, |_, window, cx| {
             let item = window.find_by_label(item).bounds();
@@ -1393,14 +1398,7 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
     for width in [480., 700., 900., 1200., 1600.] {
         app.resize(width, cx);
         app.all_fit(
-            &[
-                "mode",
-                "switch",
-                "prices",
-                "chart-sync",
-                "kill-switch",
-                "add-widget",
-            ],
+            &["mode", "switch", "prices", "kill-switch", "add-widget"],
             cx,
         );
         assert_eq!(app.label("prices", cx).unwrap(), "No live prices");
@@ -1409,11 +1407,7 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
         for width in [480., 700., 900., 1200., 1600.] {
             app.resize(width, cx);
             app.all_fit(
-                &[
-                    &["mode", "switch", "chart-sync", "kill-switch", "add-widget"],
-                    shown,
-                ]
-                .concat(),
+                &[&["mode", "switch", "kill-switch", "add-widget"], shown].concat(),
                 cx,
             );
         }
@@ -1429,7 +1423,6 @@ async fn a_narrow_window_hides_no_control(cx: &mut TestAppContext) {
             &[
                 "mode",
                 "switch",
-                "chart-sync",
                 "kill-switch",
                 "start-engine",
                 "add-widget",

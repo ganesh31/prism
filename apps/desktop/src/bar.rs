@@ -14,8 +14,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -24,14 +23,13 @@ use gpui_kit::{
     Subscription, WeakEntity, Window, div, px,
 };
 
-use crate::charts::Sync;
 use crate::engine::{self, Engine, EngineEvent};
+use crate::kill_switch;
 use crate::kind::WidgetKind;
 use crate::link::Status;
 use crate::prices::Prices;
 use crate::state::{self, BrokerRow, PAPER, Session, Tone};
 use crate::workspace::Workspace;
-use crate::{charts, icons, kill_switch};
 
 /// Below this width the engine's status is its dot,
 const ENGINE_TEXT: Pixels = px(1000.);
@@ -141,52 +139,6 @@ impl Bar {
         h_flex().flex_none().gap_2().child(text).child(switch)
     }
 
-    /// What the charts have in common, as in OpenAlgo.
-    fn sync(&self, cx: &App) -> impl IntoElement + use<> {
-        let (now, several) = (charts::sync(cx), charts::several(cx));
-        type Of = fn(&mut Sync) -> &mut bool;
-        let kinds: [(&str, Of); 4] = [
-            ("Symbol", |sync| &mut sync.symbol),
-            ("Interval", |sync| &mut sync.interval),
-            ("Crosshair", |sync| &mut sync.crosshair),
-            ("Time range", |sync| &mut sync.time),
-        ];
-        let kinds = kinds.map(|(title, of)| {
-            let (mut is, mut turned) = (now, now);
-            let on = *of(&mut is);
-            *of(&mut turned) = !on;
-            (title, on, turned)
-        });
-        let on = kinds.iter().filter(|(_, on, _)| *on);
-        let on: Vec<_> = on.map(|(title, ..)| *title).collect();
-        let tip = match (several, on.is_empty()) {
-            (false, _) => "Chart sync needs more than one chart".into(),
-            (true, true) => "Chart sync is off".into(),
-            (true, false) => format!("Same in every chart: {}", on.join(", ")),
-        };
-        let workspace = self.workspace.clone();
-        Button::new("chart-sync")
-            .icon(Icon::empty().path(icons::LINK))
-            .accessibility_label("Chart sync")
-            .tooltip(tip)
-            .small()
-            .flex_none()
-            .selected(!on.is_empty() && several)
-            .disabled(!several)
-            .dropdown_menu(move |menu, _, _| {
-                let menu = menu.label("Same in every chart");
-                kinds.into_iter().fold(menu, |menu, (title, on, turned)| {
-                    let workspace = workspace.clone();
-                    let item = PopupMenuItem::new(title).checked(on);
-                    menu.item(item.on_click(move |_, _, cx| {
-                        workspace
-                            .update(cx, |this, cx| this.set_sync(turned, cx))
-                            .ok();
-                    }))
-                })
-            })
-    }
-
     fn add_widget(&self, wide: bool) -> impl IntoElement {
         let workspace = self.workspace.clone();
         Button::new("add-widget")
@@ -230,7 +182,6 @@ impl Render for Bar {
         let engine = the.read(cx);
         let mode = self.inside.then(|| self.mode(engine, cx));
         let kill_switch = kill_switch_button(engine);
-        let sync = self.inside.then(|| self.sync(cx));
         h_flex()
             .w_full()
             // The last resort: a second row, before anything is hidden.
@@ -245,22 +196,21 @@ impl Render for Bar {
             .when(self.inside, |bar| bar.child(self.prices.clone()))
             .child(div().flex_1())
             .children(mode)
-            .children(sync)
             .child(kill_switch)
             .when(self.inside, |bar| bar.child(self.add_widget(widget_text)))
     }
 }
 
-/// One click turns it on. Turning it off lets orders through again, so that
+/// Red, so that it is found at once, and filled while it is on. One click turns
+/// it on. Turning it off lets orders through again, so that
 /// is asked about first.
 fn kill_switch_button(engine: &Engine) -> impl IntoElement + use<> {
     let state = engine.state();
-    let button = Button::new("kill-switch").small().flex_none();
+    let button = Button::new("kill-switch").small().flex_none().danger();
     if let Some(state) = state.filter(|state| state.halted) {
         let halts = state.halts;
         return button
             .label("Kill switch on")
-            .danger()
             .on_click(move |_, window, cx| {
                 let off = move |window: &mut Window, cx: &mut App| {
                     kill_switch::turn_off(halts, window.window_handle(), cx);
@@ -276,6 +226,7 @@ fn kill_switch_button(engine: &Engine) -> impl IntoElement + use<> {
     }
     button
         .label("Kill switch")
+        .outline()
         .tooltip("Block new orders and changes")
         .disabled(state.is_none())
         .on_click(|_, window, cx| kill_switch::turn_on(window.window_handle(), cx))

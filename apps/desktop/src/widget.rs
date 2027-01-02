@@ -18,7 +18,7 @@ use gpui_kit::{
 use prism_core::InstrumentKey;
 use std::sync::Arc;
 
-use crate::chart::{Chart, IntervalChosen};
+use crate::chart::{Changed, Chart};
 use crate::charts::{self, Charts};
 use crate::engine::{self, Need};
 use crate::kind::WidgetKind;
@@ -71,7 +71,7 @@ impl Widget {
             WidgetKind::Watchlist => {}
             WidgetKind::Chart => {
                 let chart = cx.new(|cx| Chart::new(state.symbol.clone(), &state.settings, cx));
-                cx.subscribe(&chart, |this, chart, _: &IntervalChosen, cx| {
+                cx.subscribe(&chart, |this, chart, _: &Changed, cx| {
                     this.state.settings = chart.read(cx).settings();
                     cx.emit(WidgetEvent::Changed);
                 })
