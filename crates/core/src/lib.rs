@@ -451,13 +451,30 @@ pub struct Tick {
     pub previous_close: Option<Decimal>,
 }
 
-/// The bar sizes brokers supply; any N-minute bar is built from `Minute1`.
+/// The bar sizes brokers supply; any other is built from the largest one
+/// that divides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Timeframe {
     #[serde(rename = "1m")]
     Minute1,
+    #[serde(rename = "5m")]
+    Minute5,
+    #[serde(rename = "15m")]
+    Minute15,
     #[serde(rename = "1D")]
     Day1,
+}
+
+impl Timeframe {
+    /// The minutes in a bar; `None` for a daily one.
+    pub fn minutes(self) -> Option<u32> {
+        match self {
+            Self::Minute1 => Some(1),
+            Self::Minute5 => Some(5),
+            Self::Minute15 => Some(15),
+            Self::Day1 => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

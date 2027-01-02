@@ -30,7 +30,7 @@ desktop app (GPUI Kit) ──REST/WS──▶ prism-engine ──▶ paper broke
 | `crates/broker` (`prism-broker`) | Broker traits: order execution and market data. |
 | `crates/broker-dhan` (`prism-broker-dhan`) | Dhan sandbox adapter (DhanHQ v2). |
 | `crates/oms` (`prism-oms`) | Risk limits, kill switch, paper broker. |
-| `crates/store` (`prism-store`) | SQLite storage: migrations, candles, settings. |
+| `crates/store` (`prism-store`) | SQLite storage: settings, symbol master, paper book, watchlists. |
 | `crates/secrets` (`prism-secrets`) | OS keychain secrets and the local API key. |
 | `crates/engine` (`prism-engine`) | The engine binary with an OpenAlgo-style `/api/v1`. |
 | `apps/desktop` (`prism-desktop`) | The GPUI Kit app, binary `prism` (its own Cargo project). |

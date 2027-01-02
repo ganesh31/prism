@@ -55,11 +55,7 @@ pub enum Report {
         halts: u64,
     },
     /// A price of a symbol the widgets need.
-    Tick {
-        tick: Tick,
-        /// It is a replay's.
-        replay: bool,
-    },
+    Tick(Tick),
     /// All symbols the engine gives no prices for, with its reason's code.
     Refused(Refused),
     /// A status this app can't read, of an engine older or newer than it.
@@ -476,8 +472,8 @@ impl Link {
         // Asked for, refused ones too.
         let mut have = HashSet::new();
         let mut refused = Refused::new();
-        // When the engine's symbol list was downloaded and what it replays, as
-        // it said last: with either new, it may take a symbol it refused.
+        // When the engine's symbol list was downloaded, as it said last: with
+        // a new one, it may take a symbol it refused.
         let mut listed = None;
         loop {
             let need: HashSet<_> = wanted.borrow_and_update().keys().cloned().collect();
@@ -518,9 +514,7 @@ impl Link {
                             }
                             let Some(report) = report(&message) else { continue };
                             let known = match &report {
-                                Report::State(state) => {
-                                    Some((state.symbols_at.clone(), state.replayed.clone()))
-                                }
+                                Report::State(state) => Some(state.symbols_at.clone()),
                                 _ => listed.clone(),
                             };
                             self.reports.send(report).ok();
@@ -634,10 +628,9 @@ fn report(message: &Value) -> Option<Report> {
             Some(state) => Report::State(state),
             None => Report::Unreadable,
         }),
-        ("tick", _) => Some(Report::Tick {
-            tick: Tick::deserialize(message).ok()?,
-            replay: message["replay"].as_bool()?,
-        }),
+        // An engine from before P-45 may still replay a past session.
+        ("tick", _) if message["replay"] == true => None,
+        ("tick", _) => Some(Report::Tick(Tick::deserialize(message).ok()?)),
         ("risk", Some("kill_switch")) => {
             match (message["halted"].as_bool(), message["halts"].as_u64()) {
                 (Some(halted), Some(halts)) => Some(Report::KillSwitch { halted, halts }),

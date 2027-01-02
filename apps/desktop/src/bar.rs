@@ -131,9 +131,6 @@ impl Bar {
             .xsmall()
             .flex_none()
             .disabled(mode.locked)
-            .when(engine.state().is_some_and(|state| state.replaying), |b| {
-                b.tooltip("Stop the replay to change this")
-            })
             .on_click(move |_, _, cx| {
                 workspace.update(cx, |this, cx| this.switch(cx)).ok();
             });
@@ -338,7 +335,7 @@ fn told(engine: &Engine, event: &EngineEvent) -> Option<String> {
                 format!("{name} has logged you out: log in again from the bar")
             } else {
                 let state = engine.state().filter(|state| state.choice() == Some(id))?;
-                let now = match state.orders_to == PAPER && !state.replaying {
+                let now = match state.orders_to == PAPER {
                     true => "orders go to paper trading",
                     false => "orders to it are refused",
                 };

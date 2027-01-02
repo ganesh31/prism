@@ -182,9 +182,6 @@ impl Engine {
                 }
             }
             Report::State(state) => {
-                quotes::the(cx).update(cx, |quotes, cx| {
-                    quotes.end_replays(state.replayed.as_ref(), cx);
-                });
                 self.compare(&state, cx);
                 (self.said, self.current) = (Some(state), true);
                 self.unreadable = false;
@@ -192,8 +189,8 @@ impl Engine {
                     self.ask_brokers(cx);
                 }
             }
-            Report::Tick { tick, replay } => {
-                return quotes::the(cx).update(cx, |quotes, cx| quotes.set(tick, replay, cx));
+            Report::Tick(tick) => {
+                return quotes::the(cx).update(cx, |quotes, cx| quotes.set(tick, cx));
             }
             Report::Refused(refused) => {
                 return quotes::the(cx).update(cx, |quotes, cx| quotes.set_refused(refused, cx));

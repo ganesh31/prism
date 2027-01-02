@@ -1,6 +1,6 @@
 [package]
 name = "prism-store"
-description = "SQLite storage: migrations, candles behind CandleStore, settings"
+description = "SQLite storage: settings, symbol master, paper book, watchlists"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

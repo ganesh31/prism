@@ -28,9 +28,7 @@ pub enum BrokerError {
     Rejected(String),
     #[error("no broker symbol mapping for {0}")]
     UnknownInstrument(InstrumentKey),
-    #[error(
-        "{0} is not taking orders: its session is over until 09:00 on the next trading day. Replay a past session to trade now"
-    )]
+    #[error("{0} is not taking orders: its session is over until 09:00 on the next trading day")]
     MarketClosed(InstrumentKey),
     #[error("rate limited, retry later")]
     RateLimited,
@@ -102,6 +100,9 @@ pub struct CandlePage {
 #[async_trait]
 pub trait HistorySource: Send + Sync {
     fn id(&self) -> &'static str;
+    /// `Unauthorized` without a current login, as `fetch_candles` would
+    /// answer. Asks no one.
+    fn ready(&self) -> BrokerResult<()>;
     /// One bounded request for candles with bar starts in `[from, to)`,
     /// newest first: a range too long for one request gives its newest
     /// part. A daily bar starts at 00:00 UTC of its IST date.

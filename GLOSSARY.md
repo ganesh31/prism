@@ -16,10 +16,6 @@ _Avoid_: Feature, flag
 The one broker you are logged in to for orders; Prism shows its orders, positions and trades. Changing broker means logging in to another one.
 _Avoid_: Order slot, current broker, selected broker
 
-**Usual broker**:
-Where orders go when no replay is running: the active broker or, in paper mode, the paper broker.
-_Avoid_: Default broker, real broker
-
 **Paper mode**:
 The setting that sends orders to the paper broker instead of the active broker.
 _Avoid_: Analyze mode, simulation mode
@@ -58,10 +54,6 @@ _Avoid_: Holiday list, trading hours
 One trading day's hours on the exchange, from the open (09:15 on a normal day) to the close. Not a broker session.
 _Avoid_: Trading day, market hours
 
-**Replay**:
-Playing a past session's stored candles back through the feed as ticks, against a paper broker of its own.
-_Avoid_: Backtest, simulation
-
 ## Orders
 
 **Order book**:
@@ -77,7 +69,7 @@ The one-off id Prism sends with a new order so a retry can find it instead of pl
 _Avoid_: Client order id, correlation id
 
 **Paper broker**:
-Prism's own simulated broker, which fills orders against the live or replayed feed without money moving.
+Prism's own simulated broker, which fills orders against the live feed without money moving.
 _Avoid_: Simulator, mock broker
 
 **Square-off**:

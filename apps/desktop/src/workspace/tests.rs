@@ -1069,8 +1069,6 @@ fn calm() -> EngineState {
         paper_mode: false,
         halted: false,
         halts: 0,
-        replaying: false,
-        replayed: None,
         sessions: ["paper", "dhan_sandbox", "nuvama"]
             .map(|id| (id.into(), Session::LoggedIn))
             .into(),

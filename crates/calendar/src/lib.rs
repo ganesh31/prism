@@ -1,4 +1,4 @@
-//! The NSE market calendar (docs/SPEC.md, Feed bus, candles and replay:
+//! The NSE market calendar (docs/SPEC.md, Feed bus and candles:
 //! Market calendar).
 //!
 //! Answers whether an IST date is a trading day for a segment and, if so,

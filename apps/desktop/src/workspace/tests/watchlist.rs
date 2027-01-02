@@ -114,10 +114,6 @@ impl TestApp {
 }
 
 fn tick(symbol: &str, ltp: &str, close: Option<&str>) -> Report {
-    price(symbol, ltp, close, false)
-}
-
-fn price(symbol: &str, ltp: &str, close: Option<&str>, replay: bool) -> Report {
     let tick = json!({
         "instrument": key(symbol),
         "ltp": ltp,
@@ -125,10 +121,7 @@ fn price(symbol: &str, ltp: &str, close: Option<&str>, replay: bool) -> Report {
         "time": "2026-12-30T04:00:00Z",
         "previous_close": close,
     });
-    Report::Tick {
-        tick: serde_json::from_value(tick).unwrap(),
-        replay,
-    }
+    Report::Tick(serde_json::from_value(tick).unwrap())
 }
 
 async fn with(now: serde_json::Value, dir: &Path, cx: &mut TestAppContext) -> TestApp {
@@ -155,37 +148,6 @@ async fn prices_and_their_change_are_shown(cx: &mut TestAppContext) {
     assert_eq!(app.numbers(0, cx)[0], "1098.40");
     app.engine.tell(Status::Connected);
     assert_eq!(app.numbers(0, cx)[0], "–");
-}
-
-#[gpui_kit::test]
-async fn a_replayed_price_goes_with_its_replay(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let both = json!([list(1, "IT", &["INFY", "TCS"])]);
-    let app = with(both, dir.path(), cx).await;
-    let send = |report| app.engine.reports.send(report).unwrap();
-    let replaying = |symbol| EngineState {
-        replaying: true,
-        replayed: Some(key(symbol)),
-        ..said(1)
-    };
-    send(tick("TCS", "3000", None));
-    send(price("INFY", "900", None, true));
-    app.say(replaying("INFY"), cx);
-    assert_eq!(app.numbers(0, cx)[0], "900.00");
-    // No live price is known to follow it.
-    app.say(said(1), cx);
-    assert_eq!(app.numbers(0, cx)[0], "–");
-    assert_eq!(app.numbers(1, cx)[0], "3000.00");
-
-    // One replay after another, and a live price that did follow.
-    send(price("INFY", "900", None, true));
-    send(price("TCS", "2500", None, true));
-    app.say(replaying("TCS"), cx);
-    assert_eq!(app.numbers(0, cx)[0], "–");
-    assert_eq!(app.numbers(1, cx)[0], "2500.00");
-    send(tick("TCS", "3001", None));
-    app.say(said(1), cx);
-    assert_eq!(app.numbers(1, cx)[0], "3001.00");
 }
 
 #[gpui_kit::test]

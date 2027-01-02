@@ -125,7 +125,7 @@ impl ActiveBroker {
             }
             None => {
                 tracing::warn!("the registry has no paper broker; keeping the current route");
-                let id = oms.usual_broker().id();
+                let id = oms.broker().id();
                 Switch {
                     previous: id,
                     current: id,
@@ -154,7 +154,7 @@ impl ActiveBroker {
     /// How many orders at the current broker would leave Prism's view with
     /// `next`; the app warns while that is not 0. Changes nothing.
     pub async fn preview(&self, next: &BrokerSettings, oms: &Oms) -> Result<usize, ActiveError> {
-        let current = oms.usual_broker().id();
+        let current = oms.broker().id();
         let next = self.target(next).map_or(current, |b| b.id());
         if next == current {
             return Ok(0);

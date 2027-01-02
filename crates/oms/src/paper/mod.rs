@@ -19,7 +19,7 @@ use prism_broker::{
     BrokerError, BrokerPlugin, BrokerResult, Capabilities, ExecutionBroker, SessionStatus,
 };
 use prism_core::*;
-use prism_feed::{FeedBus, GRACE};
+use prism_feed::FeedBus;
 use prism_store::{PaperOrder, PaperPosition, PaperStore, StoreResult};
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError, Weak};
 use std::time::Duration;
@@ -37,7 +37,7 @@ const DRAIN: Duration = Duration::from_secs(2);
 const LAST_SAVES: u32 = 5;
 const SAVE_AGAIN: Duration = Duration::from_millis(200);
 
-/// The time the broker goes by: the wall clock, or one that is set.
+/// The time the broker goes by: the wall clock, or in tests one that is set.
 struct Clock(Option<SyncMutex<DateTime<Utc>>>);
 
 impl Clock {
@@ -53,20 +53,12 @@ impl Clock {
     }
 
     /// Does nothing to the wall clock.
+    #[cfg(test)]
     fn set(&self, now: DateTime<Utc>) {
         if let Some(set) = &self.0 {
             *set.lock().unwrap_or_else(PoisonError::into_inner) = now;
         }
     }
-}
-
-/// The session a replay plays.
-#[derive(Debug, Clone, Copy)]
-pub struct ReplayDay {
-    pub open: DateTime<Utc>,
-    pub close: DateTime<Utc>,
-    /// How many ticks it has; the session closes after the last.
-    pub ticks: u64,
 }
 
 /// The book, and what of it is not saved yet.
@@ -135,14 +127,12 @@ impl State {
 }
 
 pub struct PaperBroker {
-    id: &'static str,
     me: Weak<Self>,
     /// Numbers the ticks, so an order knows which came after it.
     bus: Arc<FeedBus>,
     clock: Clock,
     /// `None`: nothing outlives the broker.
     store: Option<Arc<dyn PaperStore>>,
-    replay: Option<ReplayDay>,
     state: Mutex<State>,
     /// The number of the last tick handled.
     handled: watch::Sender<u64>,
@@ -151,20 +141,16 @@ pub struct PaperBroker {
 
 impl PaperBroker {
     fn build(
-        id: &'static str,
         bus: Arc<FeedBus>,
         book: Book,
         clock: Clock,
         store: Option<Arc<dyn PaperStore>>,
-        replay: Option<ReplayDay>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
-            id,
             me: me.clone(),
             bus,
             clock,
             store,
-            replay,
             state: Mutex::new(State::new(book)),
             handled: watch::Sender::new(0),
             updates: broadcast::channel(1024).0,
@@ -193,26 +179,15 @@ impl PaperBroker {
         let since = day_start(paper_day(now));
         let (orders, positions) = store.load_paper(since).await?;
         let book = Book::new(hours, orders, positions, now);
-        let paper = Self::build(PAPER_ID, bus, book, clock, Some(store), None);
+        let paper = Self::build(bus, book, clock, Some(store));
         paper.on_clock(false).await;
         Ok(paper)
-    }
-
-    /// A replay's own paper broker, going by the replayed time; nothing is
-    /// saved. It has another id, so a modify or cancel meant for one of the
-    /// two never reaches the other.
-    pub fn for_replay(bus: Arc<FeedBus>, hours: PaperHours, day: ReplayDay) -> Arc<Self> {
-        let book = Book::new(hours, vec![], vec![], day.open);
-        let clock = Clock::at(day.open);
-        let paper = Self::build(REPLAY_ID, bus, book, clock, None, Some(day));
-        paper.follow_ticks();
-        paper
     }
 
     /// For tests: no tasks and no storage, with the time stopped at `now`.
     pub fn detached(hours: PaperHours, now: DateTime<Utc>) -> Arc<Self> {
         let book = Book::new(hours, vec![], vec![], now);
-        Self::build(PAPER_ID, Arc::default(), book, Clock::at(now), None, None)
+        Self::build(Arc::default(), book, Clock::at(now), None)
     }
 
     /// The tasks below hold the broker weakly: it holds the bus, which would
@@ -246,17 +221,10 @@ impl PaperBroker {
 
     async fn on_tick(&self, number: u64, tick: &Tick) {
         let mut state = self.state.lock().await;
-        if self.replay.is_some() {
-            self.clock.set(tick.time);
-        }
         // First, so that a tick after a long sleep is not taken for the last
         // price of a session that ended meanwhile.
-        let mut done = vec![state.book.advance(self.clock.now(), number)];
-        done.push(state.book.on_tick(number, tick));
-        if let Some(day) = self.replay.filter(|day| number >= day.ticks) {
-            self.clock.set(day.close);
-            done.push(state.book.advance(day.close + GRACE, number));
-        }
+        let due = state.book.advance(self.clock.now(), number);
+        let done = [due, state.book.on_tick(number, tick)];
         for changed in &done {
             state.note(changed);
         }
@@ -279,7 +247,7 @@ impl PaperBroker {
     }
 
     /// Returns once every tick up to `number` has been handled.
-    pub async fn caught_up(&self, number: u64) {
+    async fn caught_up(&self, number: u64) {
         let mut handled = self.handled.subscribe();
         // The sender is `self`'s, so it cannot be gone.
         let _ = handled.wait_for(|n| *n >= number).await;
@@ -380,7 +348,7 @@ impl PaperBroker {
 #[async_trait]
 impl ExecutionBroker for PaperBroker {
     fn id(&self) -> &'static str {
-        self.id
+        PAPER_ID
     }
 
     async fn place_order(&self, tag: &OrderTag, req: &OrderRequest) -> BrokerResult<BrokerOrderId> {
@@ -437,8 +405,6 @@ impl ExecutionBroker for PaperBroker {
 }
 
 pub const PAPER_ID: &str = "paper";
-/// The paper broker of a running replay.
-pub const REPLAY_ID: &str = "replay";
 
 /// The paper broker as a plugin, for paper mode. Always logged in.
 pub struct PaperPlugin {
@@ -686,12 +652,10 @@ mod tests {
     async fn a_shutdown_waits_for_no_tick_from_before_paper_began() {
         let bus = Arc::new(FeedBus::default());
         bus.publish(tick(dec!(99), t(9, 59, 0)));
-        let day = ReplayDay {
-            open: t(9, 15, 0),
-            close: t(15, 30, 0),
-            ticks: 100,
-        };
-        let paper = PaperBroker::for_replay(bus, hours(), day);
+        let store = Flaky::new(0, Duration::ZERO);
+        let clock = Clock::at(t(10, 0, 0));
+        let paper = PaperBroker::load(bus, hours(), store, clock).await.unwrap();
+        paper.follow_ticks();
         assert!(paper.shut_down().await);
     }
 

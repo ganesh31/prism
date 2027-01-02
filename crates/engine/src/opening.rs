@@ -1,5 +1,5 @@
 //! The first price of the stocks the app asks for (docs/SPEC.md, Nuvama
-//! data and history store, Live ticks). Nuvama's feed is silent about a
+//! data and history, Live ticks). Nuvama's feed is silent about a
 //! symbol until its quote changes, so the prices are asked for once, and the
 //! feed goes on from there. They are only shown: they reach the app, never
 //! the feed bus, so they fill no order and build no candle.
@@ -108,7 +108,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::live::tests::{heard, nse, tick, ticks};
+    use crate::live::tests::{nse, tick, ticks};
     use rust_decimal_macros::dec;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -173,7 +173,7 @@ mod tests {
         }
         soon().await;
         assert_eq!(nuvama.asked(), [["INFY", "SMALLCO", "TCS"]]);
-        let known = [heard("INFY", "100", false), heard("TCS", "100", false)];
+        let known = ["INFY", "TCS"].map(|symbol| (symbol.to_owned(), "100".to_owned()));
         assert_eq!(ticks(&mut feeds), known);
 
         hold.add(nse("SBIN"));
@@ -236,7 +236,7 @@ mod tests {
         assert_eq!(nuvama.asked(), [["INFY", "TCS"]]);
 
         sleep(Duration::from_secs(5 * 60)).await;
-        let both = [heard("INFY", "100", false), heard("TCS", "100", false)];
+        let both = ["INFY", "TCS"].map(|symbol| (symbol.to_owned(), "100".to_owned()));
         assert_eq!(ticks(&mut feeds), both);
         nuvama.asked();
         sleep(Duration::from_secs(5 * 60)).await;

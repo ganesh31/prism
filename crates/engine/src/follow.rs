@@ -106,7 +106,6 @@ fn status(st: &AppState, (broker, books): Followed) -> Value {
         "books": books,
         "halted": switch.halted,
         "halts": switch.halts,
-        "replay": st.replay.summary(),
         "brokers": st.brokers.all().iter().map(session).collect::<Vec<_>>(),
         "symbols": {
             "count": st.symbols.current().len(),
@@ -165,7 +164,7 @@ async fn follow_route(st: &AppState, statuses: &Statuses) {
     }
 }
 
-/// Follows one broker, or one replay, until dropped or no longer in use.
+/// Follows one broker until dropped or no longer in use.
 async fn follow(
     st: &AppState,
     (broker, books): Followed,
@@ -270,10 +269,10 @@ mod tests {
     use crate::live::Feeds;
     use crate::live::tests::account;
     use crate::tests::state;
-    use prism_broker::{BrokerPlugin, Registry, SessionStatus};
+    use prism_broker::{BrokerPlugin, ExecutionBroker, Registry, SessionStatus};
     use prism_core::{BrokerOrder, BrokerOrderId, InstrumentKey, OrderStatus, OrderUpdate};
     use prism_feed::LastPrice;
-    use prism_oms::{Oms, ReplayRoute, RiskLimits};
+    use prism_oms::{ActiveBroker, BrokerSettings, Oms, RiskLimits};
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use serde_json::{Value, json};
@@ -327,14 +326,13 @@ mod tests {
             all
         }
 
-        async fn replay(&self, broker: Arc<Fake>) {
-            let quiet = self.st.oms.quiesce().await.unwrap();
-            let route = ReplayRoute {
-                broker,
-                prices: self.price.clone(),
-                instrument: InstrumentKey::new(prism_core::Exchange::Nse, "INFY"),
+        fn switch(&self, broker: Arc<Fake>) {
+            let saved = BrokerSettings {
+                active: Some(broker.id().into()),
+                paper_mode: false,
             };
-            self.st.oms.start_replay(&quiet, route);
+            let registry = Registry::new(vec![Arc::new(Orders(broker))]);
+            ActiveBroker::restore(registry, saved, &self.st.oms);
         }
     }
 
@@ -444,7 +442,7 @@ mod tests {
         let first = desk.heard("status");
         assert_eq!(first.last().unwrap()["orders_to"], "first");
         let other = Fake::new("other", vec![open("SBIN")], vec![]);
-        desk.replay(other.clone()).await;
+        desk.switch(other.clone());
         soon().await;
         let status = desk.heard("status");
         assert_eq!(status.last().unwrap()["orders_to"], "other");
@@ -459,8 +457,8 @@ mod tests {
         assert_eq!(ids(&sent), ["WIPRO"]);
         assert_eq!(sent[0]["data"]["broker"], "other");
 
-        // Another replay: the same name, another book.
-        desk.replay(Fake::new("other", vec![], vec![])).await;
+        // The same name, another book.
+        desk.switch(Fake::new("other", vec![], vec![]));
         soon().await;
         let again = desk.heard("status");
         assert_eq!(again.last().unwrap()["orders_to"], "other");
@@ -477,7 +475,7 @@ mod tests {
         sleep(Duration::from_secs(1)).await;
         account(&mut desk.feeds);
         let other = Fake::new("other", vec![], vec![position("TCS", 1)]);
-        desk.replay(other).await;
+        desk.switch(other);
         sleep(Duration::from_secs(1)).await;
         let sent = account(&mut desk.feeds);
         let at = |kind: &str, broker: &str| {
@@ -517,7 +515,7 @@ mod tests {
         let other = Fake::new("other", vec![open("SBIN")], vec![]);
         // Its book can't be read while the switch is followed.
         let book = other.book.lock().unwrap().take();
-        desk.replay(other.clone()).await;
+        desk.switch(other.clone());
         soon().await;
         let status = desk.heard("status");
         assert_eq!(status.last().unwrap()["orders_to"], "other");
@@ -533,7 +531,7 @@ mod tests {
         let mut desk = follow(Fake::new("first", vec![], vec![])).await;
         let other = Fake::new("other", vec![open("SBIN")], vec![]);
         *other.slow.lock().unwrap() = Duration::from_millis(500);
-        desk.replay(other.clone()).await;
+        desk.switch(other.clone());
         soon().await;
         // The answer under way does not have this.
         edit(&other, |o| o[0].status = OrderStatus::Complete);
@@ -551,7 +549,7 @@ mod tests {
         let other = Fake::new("other", vec![], vec![]);
         other.stalled.store(true, Ordering::Relaxed);
         desk.heard("status");
-        desk.replay(other).await;
+        desk.switch(other);
         desk.st.oms.halt();
         sleep(Duration::from_millis(1100)).await;
         let status = desk.heard("status");
@@ -566,7 +564,7 @@ mod tests {
         desk.broker.stalled.store(true, Ordering::Relaxed);
         announce(&desk.broker);
         soon().await;
-        desk.replay(Fake::new("other", vec![], vec![])).await;
+        desk.switch(Fake::new("other", vec![], vec![]));
         soon().await;
         let status = desk.heard("status");
         assert_eq!(status.last().unwrap()["orders_to"], "other");
@@ -626,6 +624,30 @@ mod tests {
         desk.feeds = desk.st.live.subscribe();
         sleep(Duration::from_secs(1)).await;
         assert_eq!(desk.heard("position").len(), 1);
+    }
+
+    /// A broker that only takes orders.
+    struct Orders(Arc<Fake>);
+
+    impl BrokerPlugin for Orders {
+        fn id(&self) -> &'static str {
+            self.0.id()
+        }
+        fn display_name(&self) -> &'static str {
+            self.0.id()
+        }
+        fn capabilities(&self) -> prism_broker::Capabilities {
+            prism_broker::Capabilities {
+                orders: true,
+                ..Default::default()
+            }
+        }
+        fn session_status(&self) -> SessionStatus {
+            SessionStatus::LoggedIn
+        }
+        fn execution(&self) -> Option<Arc<dyn ExecutionBroker>> {
+            Some(self.0.clone())
+        }
     }
 
     /// A broker whose session the test sets.
@@ -714,7 +736,6 @@ mod tests {
         let st = Arc::new(AppState {
             oms: Oms::new(broker, RiskLimits::default()),
             brokers: Registry::new(vec![Arc::new(Login(session.clone()))]),
-            replay: crate::replay::tests::stored().await,
             ..state("key")
         });
         let mut feeds = st.live.subscribe();
@@ -736,7 +757,6 @@ mod tests {
             "books": 0,
             "halted": false,
             "halts": 0,
-            "replay": { "state": "off" },
             "brokers": [{ "broker": "login", "session": "logged_in" }],
             "symbols": { "count": 0, "downloaded_at": null, "error": null },
             "watchlists": 0,
@@ -754,28 +774,6 @@ mod tests {
         st.symbol_health.note(&Err(anyhow::anyhow!("no answer")));
         assert_eq!(next().await.unwrap()["symbols"]["error"], "no answer");
 
-        let infy = open("INFY").request.instrument;
-        let start = st.replay.start(&st.oms, infy, None, Default::default());
-        start.await.unwrap();
-        let playing = next().await.unwrap();
-        let replay = json!({
-            "state": "playing",
-            "instrument": { "exchange": "NSE", "symbol": "INFY" },
-            "date": "2026-12-23",
-            "speed": 1,
-        });
-        assert_eq!(playing["replay"], replay);
-        assert_eq!(playing["orders_to"], "replay");
-        // Its ticks change nothing here.
-        assert_eq!(next().await, None);
-        st.replay.step().await.unwrap();
-        assert_eq!(next().await.unwrap()["replay"]["state"], "paused");
-        st.replay.stop(&st.oms).unwrap();
-        let after = next().await.unwrap();
-        assert_eq!(
-            (&after["replay"]["state"], &after["orders_to"]),
-            (&json!("off"), &json!("first"))
-        );
         assert!(st.live.last_status().is_some());
     }
 }

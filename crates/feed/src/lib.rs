@@ -1,9 +1,7 @@
-//! The feed bus (docs/SPEC.md, Feed bus, candles and replay).
+//! The feed bus (docs/SPEC.md, Feed bus and candles).
 //!
-//! Every tick is published once to a bus (live ticks to one, a replay's to
-//! another of its own), so the candle
-//! builder, the paper broker, the risk checks and the app's WebSocket all
-//! see the same prices. It is one tokio broadcast channel plus the latest
+//! Every tick is published once to the bus, so the paper broker, the risk
+//! checks and the app's WebSocket all see the same prices. It is one tokio broadcast channel plus the latest
 //! price per instrument.
 //!
 //! The sender never waits for a consumer. A consumer that falls more than
@@ -12,10 +10,8 @@
 //! still held.
 
 mod candles;
-mod replay;
 
-pub use candles::{CandleBuilder, DayTicks, GRACE, aggregate, day_stamp, to_minute, whole_day};
-pub use replay::{Playback, TICK_GAP, TICKS_PER_CANDLE};
+pub use candles::aggregate;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
 use prism_calendar::{Calendar, Day, Segment};
@@ -32,6 +28,9 @@ pub const DEFAULT_CAPACITY: usize = 4096;
 /// During a session a last price values an order only if it is younger
 /// than this.
 pub const FRESH_FOR: Duration = Duration::seconds(60);
+
+/// How long after a session ends its last ticks may still arrive.
+pub const GRACE: Duration = Duration::seconds(5);
 
 /// The last price seen for an instrument, and the tick time it came with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,16 +195,6 @@ impl LastPrice for NoPrices {
 }
 
 type InSession = dyn Fn(&InstrumentKey, DateTime<Utc>) -> bool + Send + Sync;
-
-/// A replay's prices: the last tick played, whatever the clock on the wall
-/// says. Its bus has no other instrument.
-pub struct ReplayPrices(pub Arc<FeedBus>);
-
-impl LastPrice for ReplayPrices {
-    fn last_price(&self, key: &InstrumentKey) -> Option<Decimal> {
-        self.0.latest(key).map(|l| l.price)
-    }
-}
 
 /// The bus's prices for orders, judged by the wall clock and `in_session`.
 pub struct OrderPrices {

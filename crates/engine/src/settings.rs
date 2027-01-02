@@ -67,8 +67,7 @@ fn refused(e: &ActiveError) -> Answer {
     }
 }
 
-/// The settings in force. `orders_to` leaves a running replay aside: it
-/// says where orders go once the replay stops.
+/// The settings in force, and where orders go now.
 fn current(st: &AppState, active: &ActiveBroker) -> Answer {
     let saved = active.settings();
     let data = json!({
@@ -76,7 +75,7 @@ fn current(st: &AppState, active: &ActiveBroker) -> Answer {
         "broker": {
             "active": saved.active,
             "paper_mode": saved.paper_mode,
-            "orders_to": st.oms.usual_broker().id(),
+            "orders_to": st.oms.broker().id(),
         },
     });
     let body = json!({ "status": "success", "data": data });
@@ -129,7 +128,7 @@ async fn make(st: &AppState, change: SettingsChange) -> Result<Answer, Answer> {
             let open = active.preview(next, &st.oms).await;
             match open.map_err(|e| refused(&e))? {
                 0 => {}
-                open => return Err(open_orders(open, st.oms.usual_broker().id())),
+                open => return Err(open_orders(open, st.oms.broker().id())),
             }
         }
     }
@@ -166,7 +165,7 @@ fn needs_confirm(open: Option<usize>, message: impl ToString) -> Answer {
 mod tests {
     use super::*;
     use crate::orders::tests::{keyed, parsed, read as answered};
-    use crate::replay::tests::paper;
+    use crate::tests::paper;
     use crate::tests::state;
     use async_trait::async_trait;
     use prism_broker::{
