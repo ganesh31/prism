@@ -958,3 +958,76 @@ async fn every_chart_has_the_sync_menu_once_there_are_two(cx: &mut TestAppContex
     let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(saved["sync_interval"], true);
 }
+
+#[gpui_kit::test]
+async fn candles_that_ended_while_it_slept_before_the_open_are_asked_for(cx: &mut TestAppContext) {
+    // In the session, and after it.
+    for woken in ["10:02:00", "18:00:00"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = open_app(dir.path(), cx).await;
+        clock("08:00:00", cx);
+        app.connect(calm(), cx);
+        app.choose("INFY", cx);
+        app.chart_gets(INFY, page(&[("2026-12-25", 100)], None), cx);
+        app.waits(600, cx);
+        app.charts_ask_nothing(cx);
+        clock(woken, cx);
+        let at = app.candle(0, cx);
+        app.points_at(at, cx);
+        app.chart_asks(INFY, cx);
+        app.quit(cx);
+    }
+}
+
+#[gpui_kit::test]
+async fn a_chart_first_seen_later_shows_the_time_of_the_others(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = with_two(dir.path(), None, cx).await;
+    cx.update_window(app.window, |_, window, cx| {
+        let tabs = window.find_all(0usize);
+        let (from, onto) = (tabs[2].bounds(), window.find_all("chart")[0].bounds());
+        window.drag(from.center(), onto.center(), cx);
+    })
+    .unwrap();
+    app.draw(cx);
+    assert_eq!(app.plots(cx).len(), 1, "one behind the other");
+    app.add(Chart, cx);
+    app.quit(cx);
+
+    let mut app = open_app(dir.path(), cx).await;
+    app.connect(calm(), cx);
+    for _ in 0..3 {
+        app.asks_nothing(cx);
+        let ask = app.engine.history.pop_front().expect("one for each chart");
+        ask.answer.send(days(900, "2026-12-28", None)).unwrap();
+    }
+    let last = app.plots(cx).len() - 1;
+    app.drags_chart(last, 160., cx);
+    // In front now, for the first time.
+    cx.update_window(app.window, |_, window, cx| {
+        let tab = window.find_all(0usize)[1].bounds();
+        click(window, tab.center(), cx);
+    })
+    .unwrap();
+    let ends: Vec<_> = app.stretches(cx).iter().map(|s| s.unwrap().end).collect();
+    let late = ends.iter().filter(|end| matches!(end, End::Latest(_)));
+    assert_eq!(late.count(), 0, "{ends:?}");
+}
+
+#[gpui_kit::test]
+async fn turned_off_time_sync_moves_nothing_later(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_two(dir.path(), None, cx).await;
+    app.clicks_interval(0, "1h", cx);
+    let hour = INFY.replace("5m", "1h");
+    let few = [("2026-12-25", 1), ("2026-12-28", 2)];
+    app.chart_gets(&hour, page(&few, Some("2026-12-24")), cx);
+    let older = app.chart_asks(&format!("{hour}&end_date=2026-12-24"), cx);
+    app.drags_chart(1, 400., cx);
+    app.toggles("Time range", cx);
+    let before = app.stretches(cx)[0].unwrap();
+    older.answer.send(days(600, "2026-12-24", None)).unwrap();
+    app.draw(cx);
+    let after = app.stretches(cx)[0].unwrap();
+    assert_eq!(after.end, before.end);
+}

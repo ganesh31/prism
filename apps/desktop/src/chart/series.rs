@@ -127,9 +127,16 @@ impl Series {
         }
     }
 
-    /// When the candle forming now ends.
-    pub fn end(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.around(now).map(|(_, end)| end)
+    /// When the first candle ends that had not ended at a time; `None` for an
+    /// exchange whose hours are not known.
+    pub fn next_end(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        // No exchange is closed for a month.
+        let mut days = ist_date(at).iter_days().take(31);
+        days.find_map(|day| {
+            let (open, close) = self.hours.session_on(&self.key, day)?;
+            let (_, end) = self.around(at.max(open)).filter(|_| at < close)?;
+            Some(end)
+        })
     }
 
     /// Ticks were missed: what was traded meanwhile is not for the next one's
@@ -494,12 +501,15 @@ mod tests {
     }
 
     #[test]
-    fn a_candle_ends_on_time_or_at_the_close() {
-        let end = |interval, time: &str| series(interval).end(at(time));
-        assert_eq!(end(Interval::Minutes(5), "10:03"), Some(at("10:05")));
-        assert_eq!(end(Interval::Minutes(60), "15:20"), Some(at("15:30")));
-        assert_eq!(end(Interval::Day, "10:03"), Some(at("15:30")));
-        assert_eq!(end(Interval::Minutes(5), "15:30"), None);
-        assert_eq!(end(Interval::Day, "09:00"), None);
+    fn the_next_candle_ends_on_time_or_at_the_close() {
+        let end = |interval, time: &str| series(interval).next_end(at(time)).unwrap();
+        let five = Interval::Minutes(5);
+        assert_eq!(end(five, "10:03"), at("10:05"));
+        assert_eq!(end(Interval::Minutes(60), "15:20"), at("15:30"));
+        assert_eq!(end(Interval::Day, "10:03"), at("15:30"));
+        // Outside a session it is the first one of the next.
+        assert_eq!(end(five, "15:30"), at("29 09:20"));
+        assert_eq!(end(Interval::Day, "09:00"), at("15:30"));
+        assert_eq!(end(five, "27 12:00"), at("09:20"));
     }
 }

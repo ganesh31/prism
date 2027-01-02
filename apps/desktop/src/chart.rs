@@ -61,8 +61,9 @@ pub struct Chart {
     /// Whether the broker prices come from was logged in, if that is known.
     logged_in: Option<bool>,
     view: View,
-    /// Where the chart was last drawn, with its axes.
-    place: Bounds<Pixels>,
+    /// Where the chart was last drawn, with its axes. `None` while it never
+    /// was, as in a tab behind another.
+    place: Option<Bounds<Pixels>>,
     pointer: Pointer,
     _heard: [Subscription; 2],
 }
@@ -94,7 +95,7 @@ struct Shown {
     series: Series,
     newest: Newest,
     older: Older,
-    /// What another chart shows, while this one may still miss candles for it.
+    /// What another chart shows, while this one can't show all of it yet.
     follows: Option<Stretch>,
 }
 
@@ -108,8 +109,9 @@ enum Newest {
         _answer: Task<()>,
     },
     Here {
-        /// Asks again when the candle that was forming has ended. `None`
-        /// outside a session, until one has begun.
+        /// Asks again when the next candle has ended that was not final when
+        /// the page was asked for. `None` if the exchange's hours are not
+        /// known.
         next: Option<Next>,
     },
     Failed {
@@ -212,7 +214,7 @@ impl Chart {
             connection: engine::of(cx).connection(),
             logged_in: logged_in(cx),
             view: View::default(),
-            place: Bounds::default(),
+            place: None,
             pointer: Pointer::Away,
             _heard: [
                 cx.observe(&engine::the(cx), |this, _, cx| this.look(cx)),
@@ -220,7 +222,7 @@ impl Chart {
                     let shown = this.shown.as_mut();
                     if let Some(shown) = shown.filter(|shown| shown.symbol == tick.instrument) {
                         shown.keep_place(&mut this.view, |series| series.tick(tick));
-                        this.wait_for_end(cx);
+                        this.catch_up_with_time(cx);
                         cx.notify();
                     }
                 }),
@@ -345,7 +347,7 @@ impl Chart {
                 self.view.ahead = View::default().ahead;
             }
             // A candle that has ended since is not final yet.
-            let end = shown.series.end(asked);
+            let end = shown.series.next_end(asked);
             shown.newest = Newest::Here {
                 next: end.map(|end| Self::after(end, cx)),
             };
@@ -400,19 +402,15 @@ impl Chart {
         }
     }
 
-    /// Asks again once the candle forming now has ended, and with it whatever
-    /// a break in the feed left out. Its timer stands still while the computer
-    /// sleeps, so this also looks at the clock.
-    fn wait_for_end(&mut self, cx: &mut Context<Self>) {
+    /// Asks again if a candle has ended since the newest page. The timer for it
+    /// stands still while the computer sleeps, so this looks at the clock.
+    fn catch_up_with_time(&mut self, cx: &mut Context<Self>) {
         let now = clock::now(cx);
-        let Some(shown) = &mut self.shown else { return };
-        let Newest::Here { next } = &mut shown.newest else {
-            return;
-        };
-        match next {
-            Some(next) if now > next.at => self.ask(None, cx),
-            Some(_) => {}
-            None => *next = shown.series.end(now).map(|end| Self::after(end, cx)),
+        if let Some(shown) = &self.shown
+            && let Newest::Here { next: Some(next) } = &shown.newest
+            && now > next.at
+        {
+            self.ask(None, cx);
         }
     }
 }
@@ -491,7 +489,8 @@ impl Chart {
 impl Chart {
     /// The width and the height of the plot.
     fn size(&self) -> (f32, f32) {
-        let size = draw::plot(self.place).size;
+        let size = self.place.map(|place| draw::plot(place).size);
+        let size = size.unwrap_or_default();
         (size.width.as_f32(), size.height.as_f32())
     }
 
@@ -502,9 +501,12 @@ impl Chart {
     /// It was drawn here. This must not draw it again: for a moment two
     /// windows can draw the same chart, each in its own place.
     fn placed(&mut self, place: Bounds<Pixels>, cx: &mut Context<Self>) {
-        self.place = place;
+        let first = self.place.replace(place).is_none();
+        if first {
+            self.catch_up();
+        }
         self.view.stop(self.size().0, self.count());
-        self.wait_for_end(cx);
+        self.catch_up_with_time(cx);
         self.fill(cx);
     }
 
@@ -538,12 +540,23 @@ impl Chart {
     /// Goes where the other chart is, as far as there are candles.
     fn catch_up(&mut self) {
         let width = self.size().0;
-        if let Some(shown) = &self.shown
+        if let Some(shown) = &mut self.shown
             && let Some(stretch) = &shown.follows
             && width > 0.
         {
             let bars = shown.series.bars();
             self.view.follow(stretch, width, bars, self.interval);
+            let all = bars.first().is_some_and(|bar| bar.time <= stretch.start);
+            if all || matches!(shown.older, Older::End) {
+                shown.follows = None;
+            }
+        }
+    }
+
+    /// Time range sync was turned off: candles still to come move nothing.
+    pub fn stop_following(&mut self) {
+        if let Some(shown) = &mut self.shown {
+            shown.follows = None;
         }
     }
 
@@ -622,7 +635,8 @@ impl Chart {
     }
 
     fn zoomed(&mut self, factor: f32, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let x = (at.x - self.place.origin.x).as_f32();
+        let Some(place) = self.place else { return };
+        let x = (at.x - place.origin.x).as_f32();
         let zoom = |view: &mut View, width, count| view.zoom(factor, x, width, count);
         self.look_at(zoom, cx);
     }
@@ -649,10 +663,10 @@ impl Chart {
             }
             Pointer::Over(at) | Pointer::Drags(at) => *at,
         };
-        let plot = draw::plot(self.place);
-        if !plot.contains(&at) {
+        let plot = self.place.map(draw::plot);
+        let Some(plot) = plot.filter(|plot| plot.contains(&at)) else {
             return Cross::default();
-        }
+        };
         let (width, height) = self.size();
         let (x, y) = (at.x - plot.origin.x, at.y - plot.origin.y);
         let scale = Scale::fit(&bars[self.view.visible(width, bars.len())]);

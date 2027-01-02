@@ -134,6 +134,11 @@ pub fn set_sync(sync: Sync, cx: &mut App) {
     {
         interval_chosen(&chart, chart.read(cx).interval(), cx);
     }
+    if before.time && !sync.time {
+        for chart in contents(cx) {
+            chart.update(cx, |chart, _| chart.stop_following());
+        }
+    }
     if before.crosshair && !sync.crosshair {
         for chart in contents(cx) {
             chart.update(cx, |chart, cx| chart.point(None, cx));
