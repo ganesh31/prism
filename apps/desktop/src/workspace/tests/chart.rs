@@ -342,3 +342,216 @@ async fn the_interval_comes_back_after_a_restart(cx: &mut TestAppContext) {
     app.connect(calm(), cx);
     app.chart_asks(INFY, cx);
 }
+
+const DAY: &str = "/api/v1/history?symbol=INFY&exchange=NSE&interval=D";
+
+/// This many daily candles up to a date, each a point higher than the one
+/// before it. The last one is at 1000.
+fn days(count: usize, last: &str, older: Option<&str>) -> Answered {
+    let last: chrono::NaiveDate = last.parse().unwrap();
+    let days: Vec<_> = (0..count)
+        .rev()
+        .map(|back| {
+            let day = last - chrono::Days::new(back as u64);
+            (day.to_string(), 1000 - back as u32)
+        })
+        .collect();
+    let days: Vec<_> = days.iter().map(|(day, price)| (&**day, *price)).collect();
+    page(&days, older)
+}
+
+impl TestApp {
+    fn plot(&self, cx: &mut TestAppContext) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, _| window.find("plot").bounds())
+            .unwrap()
+    }
+
+    /// Where the candle this many before the last one is, at the normal zoom
+    /// and place.
+    fn candle(&self, back: usize, cx: &mut TestAppContext) -> gpui_kit::Point<gpui_kit::Pixels> {
+        let plot = self.plot(cx);
+        let axis = crate::chart::draw::PRICE_AXIS;
+        let right = plot.origin.x + plot.size.width - px(axis);
+        gpui_kit::point(right - px((back as f32 + 4.5) * 8.), plot.center().y)
+    }
+
+    fn points_at(&self, at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| {
+            let event = gpui_kit::MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Default::default(),
+            };
+            window.dispatch_event(gpui_kit::InputEvent::to_platform_input(event), cx);
+        })
+        .unwrap();
+        self.draw(cx);
+    }
+
+    /// Drags the candles this far to the right.
+    fn drags(&self, by: f32, cx: &mut TestAppContext) {
+        let from = self.plot(cx).center();
+        cx.update_window(self.window, |_, window, cx| {
+            window.drag(from, gpui_kit::point(from.x + px(by), from.y), cx);
+        })
+        .unwrap();
+        self.draw(cx);
+    }
+
+    fn scrolls(&self, x: f32, y: f32, cx: &mut TestAppContext) {
+        let delta = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(x), px(y)));
+        cx.update_window(self.window, |_, window, cx| {
+            window.scroll("plot", delta, cx)
+        })
+        .unwrap();
+        self.draw(cx);
+    }
+
+    /// The open of the candle at this point.
+    fn open_at(&self, at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut TestAppContext) -> String {
+        self.points_at(at, cx);
+        let readout = self.readout(cx);
+        readout.split(' ').nth(1).unwrap().to_owned()
+    }
+}
+
+/// With INFY's daily candles, more than fit.
+async fn with_days(dir: &Path, older: Option<&str>, cx: &mut TestAppContext) -> TestApp {
+    let mut app = with_infy(dir, cx).await;
+    app.click("1D", cx);
+    app.chart_asks(INFY, cx);
+    app.chart_gets(DAY, days(900, "2026-12-28", older), cx);
+    app
+}
+
+#[gpui_kit::test]
+async fn the_readout_is_the_candle_under_the_pointer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = with_days(dir.path(), None, cx).await;
+    let (last, tenth) = (app.candle(0, cx), app.candle(10, cx));
+    assert!(app.readout(cx).starts_with("O 1000.00"));
+    assert_eq!(app.open_at(tenth, cx), "990.00");
+    assert_eq!(app.open_at(last, cx), "1000.00");
+    app.open_at(tenth, cx);
+    // Off the chart it is the last one's again.
+    let out = gpui_kit::point(px(1.), px(1.));
+    assert_eq!(app.open_at(out, cx), "1000.00");
+}
+
+#[gpui_kit::test]
+async fn a_chart_pans_zooms_and_comes_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = with_days(dir.path(), None, cx).await;
+    let (last, tenth) = (app.candle(0, cx), app.candle(10, cx));
+    app.drags(160., cx);
+    assert_eq!(app.open_at(last, cx), "980.00");
+    // A sideways scroll pans too.
+    app.scrolls(-80., 3., cx);
+    assert_eq!(app.open_at(last, cx), "990.00");
+    let middle = app.plot(cx).center();
+    let under = app.open_at(middle, cx);
+    app.scrolls(0., 60., cx);
+    assert_eq!(app.open_at(middle, cx), under, "zooms at the pointer");
+    assert_ne!(app.open_at(last, cx), "990.00");
+    // Beyond the plot's edge a drag goes on, and ends with the button.
+    app.drags(3000., cx);
+    app.points_at(tenth, cx);
+    let at = app.open_at(last, cx);
+    app.points_at(tenth, cx);
+    assert_eq!(app.open_at(last, cx), at);
+    cx.update_window(app.window, |_, window, cx| window.double_click("plot", cx))
+        .unwrap();
+    assert_eq!(app.open_at(last, cx), "1000.00");
+    assert_eq!(app.open_at(tenth, cx), "990.00");
+}
+
+#[gpui_kit::test]
+async fn a_new_candle_moves_only_a_chart_at_the_latest(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.click("1D", cx);
+    app.chart_asks(INFY, cx);
+    app.chart_gets(DAY, days(900, "2026-12-27", None), cx);
+    let last = app.candle(0, cx);
+    assert_eq!(app.open_at(last, cx), "1000.00");
+    app.chart_hears(tick("10:00:31", "1234", 50), cx);
+    assert_eq!(app.open_at(last, cx), "1234.00");
+
+    app.click("5m", cx);
+    app.chart_asks(INFY, cx);
+    app.click("1D", cx);
+    app.chart_gets(DAY, days(900, "2026-12-27", None), cx);
+    assert_eq!(app.open_at(last, cx), "1234.00", "the last price is known");
+}
+
+#[gpui_kit::test]
+async fn a_chart_panned_back_keeps_its_place(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.click("1D", cx);
+    app.chart_asks(INFY, cx);
+    app.chart_gets(DAY, days(900, "2026-12-27", None), cx);
+    let last = app.candle(0, cx);
+    app.drags(160., cx);
+    assert_eq!(app.open_at(last, cx), "980.00");
+    app.chart_hears(tick("10:00:31", "1234", 50), cx);
+    assert_eq!(app.open_at(last, cx), "980.00");
+}
+
+#[gpui_kit::test]
+async fn older_pages_are_loaded_as_they_are_needed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_days(dir.path(), Some("2024-07-12"), cx).await;
+    app.charts_ask_nothing(cx);
+    let last = app.candle(0, cx);
+    for _ in 0..8 {
+        app.drags(790., cx);
+    }
+    let older = format!("{DAY}&end_date=2024-07-12");
+    let ask = app.chart_asks(&older, cx);
+    app.drags(50., cx);
+    app.charts_ask_nothing(cx);
+    let at = app.open_at(last, cx);
+    // It fails, and is asked for again after 5 s.
+    ask.answer
+        .send(refusal(502, "broker_unavailable", "no answer"))
+        .unwrap();
+    app.waits(4, cx);
+    app.charts_ask_nothing(cx);
+    app.waits(1, cx);
+    app.chart_gets(&older, days(50, "2024-07-12", None), cx);
+    assert_eq!(app.open_at(last, cx), at, "the candles stay in place");
+    app.waits(600, cx);
+    app.drags(790., cx);
+    app.charts_ask_nothing(cx);
+}
+
+#[gpui_kit::test]
+async fn an_empty_page_is_not_the_end(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_gets(INFY, page(&[], Some("2026-12-20")), cx);
+    assert_eq!(app.chart_note(cx).unwrap(), "Loading…");
+    let older = format!("{INFY}&end_date=2026-12-20");
+    app.chart_gets(&older, page(&[], Some("2026-12-10")), cx);
+    let older = format!("{INFY}&end_date=2026-12-10");
+    app.chart_gets(&older, page(&[], None), cx);
+    let note = app.chart_note(cx).unwrap();
+    assert_eq!(note, "No candles for this symbol");
+}
+
+#[gpui_kit::test]
+async fn another_symbol_drops_an_older_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_gets(INFY, page(&[("10:00", 100)], Some("2026-12-20")), cx);
+    let older = app.chart_asks(&format!("{INFY}&end_date=2026-12-20"), cx);
+    app.choose("TCS", cx);
+    let tcs = INFY.replace("INFY", "TCS");
+    app.chart_gets(&tcs, page(&[("10:00", 7)], None), cx);
+    older.answer.send(days(900, "2026-12-20", None)).ok();
+    app.charts_ask_nothing(cx);
+    let first = app.candle(1, cx);
+    assert_eq!(app.open_at(first, cx), "7.00", "there is one candle");
+}

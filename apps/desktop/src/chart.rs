@@ -8,8 +8,10 @@ use chrono::{DateTime, NaiveDate};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _};
 use gpui_kit::{
-    Context, EventEmitter, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Task, Window, div,
+    Bounds, Context, DispatchPhase, EventEmitter, HitboxBehavior, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Styled as _,
+    Subscription, Task, Window, canvas, div,
 };
 use prism_calendar::Calendar;
 use prism_core::{Candle, InstrumentKey};
@@ -24,10 +26,13 @@ use crate::quotes::{self, Ticked};
 use crate::state::{self, Session};
 
 pub mod clock;
+pub mod draw;
 pub mod series;
 pub mod view;
 
+use draw::{Cross, picture};
 use series::{Interval, Joined, Series};
+use view::{Scale, View};
 
 const WAIT: Duration = Duration::from_secs(10);
 /// How long after its end a candle is asked for.
@@ -35,6 +40,8 @@ const AFTER_END: Duration = Duration::from_secs(1);
 /// Until history that failed is asked for again; doubled each time.
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const LAST_RETRY: Duration = Duration::from_secs(60);
+/// How much a point of scrolling zooms.
+const ZOOM: f32 = 0.005;
 
 /// The interval changed, which is saved.
 pub struct IntervalChosen;
@@ -48,7 +55,20 @@ pub struct Chart {
     shown: Option<Shown>,
     /// The connection to the engine that the candles are kept up with.
     connection: Option<u64>,
+    view: View,
+    /// Where the chart was last drawn, with its axes.
+    place: Bounds<Pixels>,
+    pointer: Pointer,
     _heard: [Subscription; 2],
+}
+
+/// Where the pointer is.
+#[derive(Clone, Copy)]
+enum Pointer {
+    Away,
+    Over(Point<Pixels>),
+    /// The button was pressed on the chart and is still down.
+    Drags(Point<Pixels>),
 }
 
 /// A symbol in the chart. Another symbol or interval replaces all of it, and
@@ -90,8 +110,15 @@ enum Newest {
 enum Older {
     /// The newest page will say.
     Unknown,
-    /// There are more, up to this day.
+    /// There are more, up to this day. Asked for when they are needed.
     More(NaiveDate),
+    Asking {
+        _answer: Task<()>,
+    },
+    Failed {
+        until: NaiveDate,
+        _again: Task<()>,
+    },
     End,
 }
 
@@ -101,8 +128,18 @@ struct Page {
     older: Option<NaiveDate>,
 }
 
+impl Older {
+    fn after(older: Option<NaiveDate>) -> Self {
+        older.map_or(Self::End, Self::More)
+    }
+}
+
 impl Page {
-    fn read(body: &Value) -> Option<Self> {
+    fn read(answered: &Answered) -> Option<Self> {
+        let body = match answered {
+            Ok(reply) if reply.status == 200 => &reply.body,
+            _ => return None,
+        };
         let candle = |row: &Value| {
             let price = |name: &str| row[name].as_str()?.parse().ok();
             Some(Candle {
@@ -148,12 +185,15 @@ impl Chart {
             hours: Arc::new(MarketHours::new(Calendar::nse())),
             shown: None,
             connection: engine::of(cx).connection(),
+            view: View::default(),
+            place: Bounds::default(),
+            pointer: Pointer::Away,
             _heard: [
                 cx.observe(&engine::the(cx), |this, _, cx| this.look(cx)),
                 cx.subscribe(&quotes::the(cx), |this, _, Ticked(tick), cx| {
                     let shown = this.shown.as_mut();
                     if let Some(shown) = shown.filter(|shown| shown.symbol == tick.instrument) {
-                        shown.series.tick(tick);
+                        shown.keep_place(&mut this.view, |series| series.tick(tick));
                         this.wait_for_end(cx);
                         cx.notify();
                     }
@@ -200,6 +240,7 @@ impl Chart {
             newest: Newest::Offline,
             older: Older::Unknown,
         });
+        self.view.ahead = View::default().ahead;
         if self.connection.is_some() {
             self.ask(None, cx);
         }
@@ -253,17 +294,22 @@ impl Chart {
         let now = clock::now(cx);
         let Some(shown) = &mut self.shown else { return };
         cx.notify();
-        let page = match &answered {
-            Ok(reply) if reply.status == 200 => Page::read(&reply.body),
-            _ => None,
-        };
-        if let Some(page) = page {
-            let joined = shown.series.newest(page.candles, now);
-            if joined == Joined::Restarted || matches!(shown.older, Older::Unknown) {
-                shown.older = page.older.map_or(Older::End, Older::More);
+        if let Some(page) = Page::read(&answered) {
+            let newest = |series: &mut Series| series.newest(page.candles, now);
+            let joined = shown.keep_place(&mut self.view, newest);
+            if joined == Joined::Restarted {
+                self.view.ahead = View::default().ahead;
+            }
+            match &shown.older {
+                _ if joined == Joined::Restarted => shown.older = Older::after(page.older),
+                Older::Unknown => shown.older = Older::after(page.older),
+                // The engine answers again.
+                Older::Failed { until, .. } => shown.older = Older::More(*until),
+                _ => {}
             }
             shown.newest = Newest::Here { end: None };
-            return self.wait_for_end(cx);
+            self.wait_for_end(cx);
+            return self.fill(cx);
         }
         let code = answered.as_ref().ok().and_then(|r| r.body["code"].as_str());
         shown.newest = match (&answered, code) {
@@ -277,7 +323,7 @@ impl Chart {
             // The next connection asks.
             (Err(AskError::NotConnected), _) => Newest::Offline,
             _ => {
-                let wait = waited.map_or(FIRST_RETRY, |waited| LAST_RETRY.min(waited * 2));
+                let wait = next_wait(waited);
                 Newest::Failed {
                     _again: Self::later(wait, Some(wait), cx),
                 }
@@ -306,7 +352,192 @@ impl Chart {
     }
 }
 
+/// How long to wait after a request failed, if so long was waited before it.
+fn next_wait(waited: Option<Duration>) -> Duration {
+    waited.map_or(FIRST_RETRY, |waited| LAST_RETRY.min(waited * 2))
+}
+
+/// The pages before the first candle.
+impl Chart {
+    /// Asks for the next one if the view comes near its first candle.
+    fn fill(&mut self, cx: &mut Context<Self>) {
+        let width = self.size().0;
+        if let Some(shown) = &self.shown
+            && let Older::More(until) = shown.older
+            && self.connection.is_some()
+            && width > 0.
+            && self.view.wants_older(width, shown.series.bars().len())
+        {
+            self.ask_older(until, None, cx);
+        }
+    }
+
+    fn ask_older(&mut self, until: NaiveDate, waited: Option<Duration>, cx: &mut Context<Self>) {
+        let Some(shown) = &mut self.shown else { return };
+        let path = path(&shown.symbol, self.interval, Some(until));
+        let answered = engine::of(cx).ask(Method::GET, &path, None, WAIT);
+        shown.older = Older::Asking {
+            _answer: cx.spawn(async move |this, cx| {
+                let answered = answered.await;
+                this.update(cx, |this, cx| this.take_older(&answered, until, waited, cx))
+                    .ok();
+            }),
+        };
+        cx.notify();
+    }
+
+    fn take_older(
+        &mut self,
+        answered: &Answered,
+        until: NaiveDate,
+        waited: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shown) = &mut self.shown else { return };
+        cx.notify();
+        if let Some(page) = Page::read(answered) {
+            shown.series.older(page.candles);
+            shown.older = Older::after(page.older.filter(|day| *day < until));
+            return self.fill(cx);
+        }
+        let wait = next_wait(waited);
+        shown.older = Older::Failed {
+            until,
+            _again: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |this, cx| this.ask_older(until, Some(wait), cx))
+                    .ok();
+            }),
+        };
+    }
+}
+
+/// The view and the mouse.
+impl Chart {
+    /// The width and the height of the plot.
+    fn size(&self) -> (f32, f32) {
+        let size = draw::plot(self.place).size;
+        (size.width.as_f32(), size.height.as_f32())
+    }
+
+    fn count(&self) -> usize {
+        self.shown.as_ref().map_or(0, |s| s.series.bars().len())
+    }
+
+    /// It was drawn here. This must not draw it again: for a moment two
+    /// windows can draw the same chart, each in its own place.
+    fn placed(&mut self, place: Bounds<Pixels>, cx: &mut Context<Self>) {
+        self.place = place;
+        self.view.stop(self.size().0, self.count());
+        self.fill(cx);
+    }
+
+    /// Changes what is in view.
+    fn look_at(&mut self, change: impl FnOnce(&mut View, f32, usize), cx: &mut Context<Self>) {
+        let (width, count) = (self.size().0, self.count());
+        if width > 0. {
+            change(&mut self.view, width, count);
+            self.fill(cx);
+            cx.notify();
+        }
+    }
+
+    fn pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.pointer = Pointer::Drags(event.position);
+        if event.click_count == 2 {
+            self.look_at(|view, _, _| *view = View::default(), cx);
+        }
+        cx.notify();
+    }
+
+    fn released(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.pointer = Pointer::Over(at);
+        cx.notify();
+    }
+
+    /// The pointer moved, `over` the chart or not.
+    fn moved(&mut self, event: &MouseMoveEvent, over: bool, cx: &mut Context<Self>) {
+        let at = event.position;
+        match self.pointer {
+            Pointer::Drags(from) if event.pressed_button == Some(MouseButton::Left) => {
+                self.pointer = Pointer::Drags(at);
+                let dx = (at.x - from.x).as_f32();
+                self.look_at(|view, width, count| view.pan(dx, width, count), cx);
+            }
+            _ if over => {
+                self.pointer = Pointer::Over(at);
+                cx.notify();
+            }
+            Pointer::Away => {}
+            _ => self.left(cx),
+        }
+    }
+
+    fn left(&mut self, cx: &mut Context<Self>) {
+        self.pointer = Pointer::Away;
+        cx.notify();
+    }
+
+    /// Up and down zooms at the pointer, sideways pans.
+    fn scrolled(&mut self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
+        let by = event.delta.pixel_delta(window.line_height());
+        let (x, y) = (by.x.as_f32(), by.y.as_f32());
+        if x.abs() > y.abs() {
+            self.look_at(|view, width, count| view.pan(x, width, count), cx);
+        } else {
+            self.zoomed((y * ZOOM).exp(), event.position, cx);
+        }
+    }
+
+    fn zoomed(&mut self, factor: f32, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let x = (at.x - self.place.origin.x).as_f32();
+        let zoom = |view: &mut View, width, count| view.zoom(factor, x, width, count);
+        self.look_at(zoom, cx);
+    }
+
+    /// What the pointer is on.
+    fn cross(&self) -> Cross {
+        let (Pointer::Over(at) | Pointer::Drags(at)) = self.pointer else {
+            return Cross::default();
+        };
+        let plot = draw::plot(self.place);
+        let Some(shown) = self.shown.as_ref().filter(|_| plot.contains(&at)) else {
+            return Cross::default();
+        };
+        let bars = shown.series.bars();
+        let (width, height) = self.size();
+        let (x, y) = (at.x - plot.origin.x, at.y - plot.origin.y);
+        let scale = Scale::fit(&bars[self.view.visible(width, bars.len())]);
+        Cross {
+            candle: self.view.index_at(x.as_f32(), width, bars.len()),
+            price: scale.map(|scale| scale.price_at(y.as_f32(), height)),
+        }
+    }
+}
+
 impl Shown {
+    /// Changes the candles. A view that was panned back stays where it is.
+    fn keep_place<R>(&mut self, view: &mut View, change: impl FnOnce(&mut Series) -> R) -> R {
+        let bars = self.series.bars();
+        // Of the candles in view, the last one.
+        let back = (-view.ahead).max(0.) as usize;
+        let at = bars.len().checked_sub(back + 1).map(|i| bars[i].time);
+        let after = |series: &Series| {
+            let bars = series.bars();
+            bars.len() - bars.partition_point(|bar| Some(bar.time) <= at)
+        };
+        let before = after(&self.series);
+        let changed = change(&mut self.series);
+        view.added(after(&self.series).saturating_sub(before));
+        changed
+    }
+
+    /// Whether the first page is still on its way.
+    fn loading(&self) -> bool {
+        matches!(self.newest, Newest::Asking { waited: None, .. })
+            && matches!(self.older, Older::Unknown)
+    }
+
     /// What to say above the candles, or in place of them.
     fn note(&self) -> Option<String> {
         let none = self.series.bars().is_empty();
@@ -318,8 +549,12 @@ impl Shown {
             Newest::NoLogin => "Log in to Nuvama to see candles",
             Newest::Refused { why, .. } => why,
             Newest::Offline if none => "Waiting for the engine",
-            Newest::Asking { .. } if none => "Loading…",
-            Newest::Here { .. } if none => "No candles for this symbol",
+            _ if self.loading() => "Loading…",
+            Newest::Here { .. } | Newest::Asking { .. } if none => match self.older {
+                Older::Failed { .. } => "History unavailable",
+                Older::End => "No candles for this symbol",
+                _ => "Loading…",
+            },
             _ => return None,
         };
         Some(said.to_owned())
@@ -360,7 +595,8 @@ impl Chart {
                 .selected(interval == self.interval)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_interval(interval, cx)))
         };
-        let last = shown.and_then(|shown| shown.series.bars().last());
+        let bars = shown.map_or(&[][..], |shown| shown.series.bars());
+        let pointed = self.cross().candle.and_then(|i| bars.get(i));
         div()
             .flex()
             .flex_none()
@@ -371,11 +607,81 @@ impl Chart {
             .py_1()
             .children(symbol)
             .child(div().flex().children(Interval::CHOICES.map(button)))
-            .children(last.map(|candle| {
+            .children(pointed.or(bars.last()).map(|candle| {
                 div()
                     .text_color(cx.theme().muted_foreground)
                     .child(said_plain("readout", readout(candle)))
             }))
+    }
+}
+
+impl Chart {
+    fn canvas(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (this, drawn) = (cx.entity(), cx.entity());
+        let canvas = canvas(
+            move |place, window, cx| {
+                // Drawing can't change what is drawn.
+                let placed = this.clone();
+                cx.defer(move |cx| placed.update(cx, |this, cx| this.placed(place, cx)));
+                window.insert_hitbox(place, HitboxBehavior::Normal)
+            },
+            move |place, hitbox, window, cx| {
+                if let Some(picture) = drawn.read(cx).picture(place) {
+                    let live = drawn.read(cx).connection.is_some();
+                    draw::paint(&picture, place, live, window, cx);
+                }
+                // A drag goes on outside the chart, so these are heard for
+                // the whole window.
+                let this = drawn.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let over = hitbox.is_hovered(window);
+                        this.update(cx, |this, cx| this.moved(event, over, cx));
+                    }
+                });
+                let this = drawn.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture
+                        && matches!(this.read(cx).pointer, Pointer::Drags(_))
+                    {
+                        this.update(cx, |this, cx| this.released(event.position, cx));
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, _, _, cx| {
+                    if matches!(drawn.read(cx).pointer, Pointer::Over(_)) {
+                        drawn.update(cx, |this, cx| this.left(cx));
+                    }
+                });
+            },
+        );
+        let plot = div().id("plot");
+        #[cfg(test)]
+        let plot = gpui_kit::TestSupportExt::test_support(plot);
+        plot.size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, cx| this.pressed(event, cx)),
+            )
+            .on_scroll(cx.listener(|this, event, window, cx| {
+                this.scrolled(event, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                this.zoomed(1. + event.delta, event.position, cx);
+                cx.stop_propagation();
+            }))
+            .child(canvas.size_full())
+    }
+
+    /// What to draw here, if there is anything.
+    fn picture(&self, place: Bounds<Pixels>) -> Option<draw::Picture> {
+        let shown = self.shown.as_ref().filter(|shown| !shown.loading())?;
+        let size = draw::plot(place).size;
+        let size = (size.width.as_f32(), size.height.as_f32());
+        let bars = shown.series.bars();
+        let mut view = self.view;
+        view.stop(size.0, bars.len());
+        Some(picture(bars, self.interval, &view, size, self.cross()))
     }
 }
 
@@ -398,6 +704,6 @@ impl Render for Chart {
                     .text_color(muted)
                     .child(said_plain("chart-note", note))
             }))
-            .child(div().flex_1().min_h_0())
+            .child(div().flex_1().min_h_0().child(self.canvas(cx)))
     }
 }

@@ -67,7 +67,7 @@ impl View {
     }
 
     /// Leaves some candles in view.
-    fn stop(&mut self, width: f32, count: usize) {
+    pub fn stop(&mut self, width: f32, count: usize) {
         let fits = self.fits(width);
         let left = (LEFT_IN_VIEW.min(count) as f64).min(fits.floor());
         let most = (fits - left).max(0.);
