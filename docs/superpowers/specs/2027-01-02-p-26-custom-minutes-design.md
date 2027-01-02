@@ -24,7 +24,9 @@ Approved by Ganesh on 2 January 2027.
 
 ## How
 
-`Chart` holds the text box of the window it is in, as the watchlist does with its search box. Choosing an interval and leaving the box both drop it, and the next drawing makes one that says what the chart shows. So the chart's interval is the only thing remembered, and whether the text is allowed is worked out from the text.
+`Chart` knows whether minutes are being typed: `typing` holds the text box and its window, or nothing. While nothing is typed the box is a button that says what the chart shows, so what is shown and what is typed can't be mixed up. Choosing an interval, Escape and leaving the box all end the typing. Whether the text is allowed is worked out from the text.
+
+The text box has no right-click menu: on Linux that menu takes the focus, which would end the typing. Pasting with the keyboard works.
 
 ## Tests
 

@@ -68,17 +68,17 @@ pub struct Chart {
     /// was, as in a tab behind another.
     place: Option<Bounds<Pixels>>,
     pointer: Pointer,
-    /// Dropped when an interval is chosen and when the box is left. The next
-    /// drawing makes one that says what the chart shows.
-    minutes: Option<MinutesBox>,
+    /// Minutes being typed. Otherwise the box is a button that says what the
+    /// chart shows.
+    typing: Option<Typing>,
     _heard: [Subscription; 2],
 }
 
-/// The box to type minutes in. Like any text box it belongs to one window.
-struct MinutesBox {
+/// A text box for minutes. Like any text box it belongs to one window.
+struct Typing {
     window: AnyWindowHandle,
     input: Entity<InputState>,
-    _typed: Subscription,
+    _heard: Subscription,
 }
 
 /// A candle and a price under the pointer, for the other charts.
@@ -228,7 +228,7 @@ impl Chart {
             logged_in: logged_in(cx),
             view: View::default(),
             place: None,
-            minutes: None,
+            typing: None,
             pointer: Pointer::Away,
             _heard: [
                 cx.observe(&engine::the(cx), |this, _, cx| this.look(cx)),
@@ -270,9 +270,9 @@ impl Chart {
     }
 
     pub fn set_interval(&mut self, interval: Interval, cx: &mut Context<Self>) {
+        self.stop_typing(cx);
         if self.interval != interval {
             self.interval = interval;
-            self.minutes = None;
             if let Some(shown) = self.shown.take() {
                 self.show(shown.symbol, cx);
             }
@@ -842,44 +842,36 @@ impl Chart {
             .unwrap_or(24 * 60)
     }
 
-    fn minutes_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
-        let here = window.window_handle();
-        if let Some(minutes) = self.minutes.as_ref().filter(|it| it.window == here) {
-            return minutes.input.clone();
-        }
-        let now = self.typed_interval().map(Interval::title);
+    fn type_minutes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("min");
-            input.set_value(now.unwrap_or_default(), window, cx);
-            input
+            // Where the system has no menu of its own, one on a right click
+            // takes the focus, which ends the typing.
+            InputState::new(window, cx)
+                .placeholder("min")
+                .context_menu(false)
         });
-        let typed = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
-            match event {
-                InputEvent::Change => cx.notify(),
-                // What it says is not the start of the next number.
-                InputEvent::Focus => {
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let heard = cx.subscribe(&input, |this, input, event, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => {
+                let most = this.most_minutes(cx);
+                if let Some(interval) = Interval::typed(&input.read(cx).value(), most) {
+                    this.choose_interval(interval, cx);
                 }
-                InputEvent::PressEnter { .. } => {
-                    let most = this.most_minutes(cx);
-                    if let Some(interval) = Interval::typed(&input.read(cx).value(), most) {
-                        this.leave_minutes(cx);
-                        this.choose_interval(interval, cx);
-                    }
-                }
-                InputEvent::Blur => this.leave_minutes(cx),
             }
+            InputEvent::Blur => this.stop_typing(cx),
+            InputEvent::Focus => {}
         });
-        self.minutes = Some(MinutesBox {
-            window: here,
-            input: input.clone(),
-            _typed: typed,
+        self.typing = Some(Typing {
+            window: window.window_handle(),
+            input,
+            _heard: heard,
         });
-        input
+        cx.notify();
     }
 
-    fn leave_minutes(&mut self, cx: &mut Context<Self>) {
-        self.minutes = None;
+    fn stop_typing(&mut self, cx: &mut Context<Self>) {
+        self.typing = None;
         cx.notify();
     }
 
@@ -890,29 +882,51 @@ impl Chart {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (impl IntoElement + use<>, Option<impl IntoElement + use<>>) {
-        let input = self.minutes_input(window, cx);
-        let text = input.read(cx).value();
-        let most = (!text.trim().is_empty()).then(|| self.most_minutes(cx));
-        let most = most.filter(|most| Interval::typed(&text, *most).is_none());
+        let here = window.window_handle();
+        // It was being typed in the other window.
+        self.typing.take_if(|typing| typing.window != here);
+        let danger = cx.theme().danger;
         let now = self.typed_interval().map(Interval::title);
-        let (on, danger) = (cx.theme().secondary_active, cx.theme().danger);
+        let label = match &now {
+            Some(now) => format!("Minutes {now}"),
+            None => "Minutes".into(),
+        };
+        let (inside, hint) = match &self.typing {
+            Some(Typing { input, .. }) => {
+                let text = input.read(cx).value();
+                let most = (!text.trim().is_empty()).then(|| self.most_minutes(cx));
+                let most = most.filter(|most| Interval::typed(&text, *most).is_none());
+                let input = Input::new(input)
+                    .xsmall()
+                    .appearance(false)
+                    .when(most.is_some(), |input| input.text_color(danger));
+                let hint = most.map(|most| format!("1 to {most} minutes"));
+                (input.into_any_element(), hint)
+            }
+            None => {
+                let button = Button::new("type-minutes")
+                    .selected(now.is_some())
+                    .label(now.unwrap_or_else(|| "min".into()))
+                    .ghost()
+                    .xsmall()
+                    .w_full()
+                    .on_click(cx.listener(|this, _, window, cx| this.type_minutes(window, cx)));
+                (button.into_any_element(), None)
+            }
+        };
         let part = div().id("minutes");
         #[cfg(test)]
         let part = gpui_kit::TestSupportExt::test_support(part);
         let part = part
             .w_12()
             .flex_none()
-            .rounded(cx.theme().radius)
-            .when(now.is_some(), |part| part.bg(on))
-            .when(most.is_some(), |part| part.text_color(danger))
-            .aria_label(match now {
-                Some(now) => format!("Minutes {now}"),
-                None => "Minutes".into(),
-            })
-            .on_action(cx.listener(|this, _: &Escape, _, cx| this.leave_minutes(cx)))
-            .child(Input::new(&input).xsmall().appearance(false));
-        let hint = most.map(|most| said_plain("minutes-hint", format!("1 to {most} minutes")));
-        let hint = hint.map(|hint| div().flex_none().text_color(danger).child(hint));
+            .aria_label(label)
+            .on_action(cx.listener(|this, _: &Escape, _, cx| this.stop_typing(cx)))
+            .child(inside);
+        let hint = hint.map(|hint| {
+            let hint = said_plain("minutes-hint", hint);
+            div().flex_none().text_color(danger).child(hint)
+        });
         (part, hint)
     }
 

@@ -1334,3 +1334,55 @@ async fn nothing_moves_under_the_pointer_while_minutes_are_typed(cx: &mut TestAp
         cx.run_until_parked();
     }
 }
+
+#[gpui_kit::test]
+async fn only_typed_text_is_judged(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    let future = InstrumentKey::new(prism_core::Exchange::Nfo, "NIFTY28JAN27FUT");
+    cx.update(|cx| crate::charts::choose(&future, cx));
+    let path = "/api/v1/history?symbol=NIFTY28JAN27FUT&exchange=NFO&interval=5m";
+    app.chart_asks(path, cx);
+    app.types_minutes(0, "390", cx);
+    app.press("enter", cx);
+    app.chart_asks(&path.replace("5m", "390m"), cx);
+    // More than a share trades in a day, but nobody is typing it.
+    cx.update(|cx| crate::charts::choose(&key("INFY"), cx));
+    app.chart_asks(&INFY.replace("5m", "390m"), cx);
+    assert_eq!(app.minutes(cx), "Minutes 390m");
+    assert_eq!(app.minutes_hint(cx), None);
+}
+
+#[gpui_kit::test]
+async fn the_button_of_the_interval_it_has_ends_typing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    app.types_minutes(0, "400", cx);
+    assert!(app.minutes_hint(cx).is_some());
+    app.click("5m", cx);
+    assert_eq!(app.minutes_hint(cx), None);
+    app.types(" 7", cx);
+    app.press("enter", cx);
+    app.charts_ask_nothing(cx);
+}
+
+#[gpui_kit::test]
+async fn a_right_click_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.chart_asks(INFY, cx);
+    app.types_minutes(0, "75", cx);
+    let at = cx
+        .update_window(app.window, |_, window, _| window.find("minutes").bounds())
+        .unwrap()
+        .center();
+    let mut window = gpui_kit::VisualTestContext::from_window(app.window, cx);
+    let none = gpui_kit::Modifiers::default();
+    window.simulate_mouse_down(at, gpui_kit::MouseButton::Right, none);
+    window.simulate_mouse_up(at, gpui_kit::MouseButton::Right, none);
+    app.draw(cx);
+    app.press("enter", cx);
+    app.chart_asks(&INFY.replace("5m", "75m"), cx);
+}

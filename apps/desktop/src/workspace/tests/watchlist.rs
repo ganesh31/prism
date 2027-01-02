@@ -80,7 +80,7 @@ impl TestApp {
         self.click(item, cx);
     }
 
-    fn types(&self, text: &str, cx: &mut TestAppContext) {
+    pub(super) fn types(&self, text: &str, cx: &mut TestAppContext) {
         cx.update_window(self.window, |_, window, cx| window.input(text, cx))
             .unwrap();
         self.draw(cx);
