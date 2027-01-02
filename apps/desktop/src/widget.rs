@@ -13,12 +13,12 @@ use gpui_kit::component::{ActiveTheme as _, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window, div, px,
 };
 use prism_core::InstrumentKey;
 use std::sync::Arc;
 
+use crate::chart::{Chart, IntervalChosen};
 use crate::charts::{self, Charts};
 use crate::engine::{self, Need};
 use crate::kind::WidgetKind;
@@ -67,8 +67,18 @@ impl Widget {
     }
 
     fn content(kind: WidgetKind, state: &WidgetState, cx: &mut Context<Self>) -> AnyView {
-        if kind != WidgetKind::Watchlist {
-            return placeholder::content(kind, cx);
+        match kind {
+            WidgetKind::Watchlist => {}
+            WidgetKind::Chart => {
+                let chart = cx.new(|cx| Chart::new(state.symbol.clone(), &state.settings, cx));
+                cx.subscribe(&chart, |this, chart, _: &IntervalChosen, cx| {
+                    this.state.settings = chart.read(cx).settings();
+                    cx.emit(WidgetEvent::Changed);
+                })
+                .detach();
+                return chart.into();
+            }
+            _ => return placeholder::content(kind, cx),
         }
         let list = cx.new(|cx| Watchlist::new(&state.settings, cx));
         cx.subscribe(&list, |this, list, _: &ListChosen, cx| {
@@ -112,10 +122,17 @@ impl Widget {
     }
 
     pub fn set_symbol(&mut self, symbol: InstrumentKey, cx: &mut Context<Self>) {
-        self.state.symbol = Some(symbol);
+        self.state.symbol = Some(symbol.clone());
         self.ask_engine(cx);
+        if let Some(chart) = self.chart() {
+            chart.update(cx, |chart, cx| chart.set_symbol(symbol, cx));
+        }
         cx.emit(WidgetEvent::Changed);
         cx.notify();
+    }
+
+    pub fn chart(&self) -> Option<Entity<Chart>> {
+        self.content.clone().downcast().ok()
     }
 
     /// Makes this the chart that watchlists drive. Other widgets can't be.
@@ -244,27 +261,11 @@ impl Render for Widget {
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.activate(cx)))
             .when(chart, |body| {
                 // Always there, so that nothing moves when it is seen.
-                body.border_1()
-                    .border_color(match framed {
-                        true => cx.theme().blue,
-                        false => cx.theme().transparent,
-                    })
-                    .child(self.header())
+                body.border_1().border_color(match framed {
+                    true => cx.theme().blue,
+                    false => cx.theme().transparent,
+                })
             })
             .child(div().flex_1().min_h_0().child(self.content.clone()))
-    }
-}
-
-impl Widget {
-    /// The symbol. It is part of the widget and not of the dock's title, so a
-    /// popped-out window has it too.
-    fn header(&self) -> impl IntoElement + use<> {
-        let symbol = self.symbol().map(|symbol| symbol.to_string());
-        let shown = div().id("symbol").px_2().py_1();
-        #[cfg(test)]
-        let shown = gpui_kit::TestSupportExt::test_support(shown);
-        shown
-            .children(symbol.clone())
-            .when_some(symbol, |shown, symbol| shown.aria_label(symbol))
     }
 }

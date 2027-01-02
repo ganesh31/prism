@@ -38,6 +38,8 @@ struct TestApp {
 struct Link {
     commands: mpsc::UnboundedReceiver<Command>,
     asks: mpsc::UnboundedReceiver<Ask>,
+    /// What the charts asked for, which most tests leave unanswered.
+    history: std::collections::VecDeque<Ask>,
     wanted: watch::Receiver<Wanted>,
     reports: mpsc::UnboundedSender<Report>,
 }
@@ -47,9 +49,15 @@ impl Link {
         self.reports.send(Report::Status(status)).unwrap();
     }
 
-    /// The next request, which the test answers.
+    /// The next request that is not a chart's, which the test answers.
     fn asked(&mut self) -> Option<Ask> {
-        self.asks.try_recv().ok()
+        while let Ok(ask) = self.asks.try_recv() {
+            if !ask.path.starts_with("/api/v1/history") {
+                return Some(ask);
+            }
+            self.history.push_back(ask);
+        }
+        None
     }
 }
 
@@ -62,6 +70,7 @@ fn link(cx: &mut TestAppContext) -> Link {
     Link {
         commands,
         asks,
+        history: Default::default(),
         wanted,
         reports,
     }

@@ -1,4 +1,4 @@
-//! What a widget shows until its own ticket builds it (P-25, P-31).
+//! What a widget shows until its own ticket builds it (P-31).
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
@@ -12,9 +12,8 @@ struct Placeholder(&'static str);
 
 pub fn content(kind: WidgetKind, cx: &mut App) -> AnyView {
     let text = match kind {
-        // It has its own part.
-        WidgetKind::Watchlist => "",
-        WidgetKind::Chart => "The chart will be here",
+        // They have their own part.
+        WidgetKind::Watchlist | WidgetKind::Chart => "",
         WidgetKind::Orders => "Open orders will be here",
         WidgetKind::Positions => "Positions will be here",
         WidgetKind::Trades => "Today’s trades will be here",

@@ -128,6 +128,12 @@ impl Series {
         self.around(now).map(|(_, end)| end)
     }
 
+    /// Ticks were missed: what was traded meanwhile is not for the next one's
+    /// candle alone.
+    pub fn lost(&mut self) {
+        self.volume = None;
+    }
+
     /// Takes the newest page. Its finished candles replace ours. Of the one
     /// still forming, both count: the page knows its start, and the ticks
     /// the latest prices. A candle the page lacks stays.

@@ -23,6 +23,8 @@ pub struct Engine {
     said: Option<EngineState>,
     /// and whether it was said on this connection.
     current: bool,
+    /// How many connections there have been.
+    connections: u64,
     /// What it said last can't be read.
     unreadable: bool,
     brokers: Vec<BrokerRow>,
@@ -85,6 +87,7 @@ pub(crate) fn attach(
         status: Status::Starting,
         said: None,
         current: false,
+        connections: 0,
         unreadable: false,
         brokers: Vec::new(),
         asking: None,
@@ -133,6 +136,12 @@ impl Engine {
         self.said.as_ref().filter(|_| self.current)
     }
 
+    /// The number of this connection, while [`Self::state`] is known. One
+    /// lost and back at once has another.
+    pub fn connection(&self) -> Option<u64> {
+        self.state().map(|_| self.connections)
+    }
+
     /// It is connected, but this app can't read what it says of itself.
     pub fn unreadable(&self) -> bool {
         self.unreadable
@@ -176,6 +185,7 @@ impl Engine {
                 self.unreadable = false;
                 self.status = status;
                 if self.status == Status::Connected {
+                    self.connections += 1;
                     // The engine sends what it has.
                     quotes::the(cx).update(cx, Quotes::clear);
                     self.ask_brokers(cx);
