@@ -628,6 +628,8 @@ fn report(message: &Value) -> Option<Report> {
             Some(state) => Report::State(state),
             None => Report::Unreadable,
         }),
+        // An engine from before P-45 may still replay a past session.
+        ("tick", _) if message["replay"] == true => None,
         ("tick", _) => Some(Report::Tick(Tick::deserialize(message).ok()?)),
         ("risk", Some("kill_switch")) => {
             match (message["halted"].as_bool(), message["halts"].as_u64()) {

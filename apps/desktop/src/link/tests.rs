@@ -471,6 +471,30 @@ async fn a_price_reaches_the_app() {
 }
 
 #[tokio::test]
+async fn an_older_engines_replay_is_not_a_price() {
+    let engine = stand_in(0, "prism-engine").await;
+    let mut link = link(engine.port, Ok("right"), None);
+    while link.next().await != Status::Connected {}
+    // An engine from before P-45 marks every tick.
+    for (ltp, replay) in [("900", true), ("1098.40", false)] {
+        let tick = json!({
+            "type": "tick",
+            "instrument": { "exchange": "NSE", "symbol": "INFY" },
+            "ltp": ltp,
+            "volume": null,
+            "time": "2026-12-30T04:00:00Z",
+            "previous_close": null,
+            "replay": replay,
+        });
+        engine.say.send(tick.to_string()).unwrap();
+    }
+    let Report::Tick(heard) = link.report().await else {
+        panic!("not a tick");
+    };
+    assert_eq!(heard.ltp.to_string(), "1098.40");
+}
+
+#[tokio::test]
 async fn an_engine_that_went_away_is_not_running_until_it_is_back() {
     let engine = stand_in(0, "prism-engine").await;
     let port = engine.port;
