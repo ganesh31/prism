@@ -5751,6 +5751,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
+name = "prism-calendar"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "prism-core"
 version = "0.1.0"
 dependencies = [
@@ -5765,19 +5775,35 @@ name = "prism-desktop"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "clap",
  "directories",
  "futures-util",
  "gpui-kit",
+ "prism-calendar",
  "prism-core",
+ "prism-feed",
  "prism-secrets",
  "reqwest",
  "rust_decimal",
+ "rust_decimal_macros",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "prism-feed"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "prism-calendar",
+ "prism-core",
+ "rust_decimal",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -6493,6 +6519,16 @@ dependencies = [
  "serde",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "rust_decimal_macros"
+version = "1.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74a5a6f027e892c7a035c6fddb50435a1fbf5a734ffc0c2a9fed4d0221440519"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

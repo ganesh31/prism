@@ -11,13 +11,16 @@ name = "prism"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 # GPUI Kit pins the matching GPUI release; GPUI API changes only arrive in
 # Kit minor releases, so a caret on 1.x is safe. Commit Cargo.lock.
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 gpui-kit = { version = "1", features = ["decimal"] }
+prism-calendar = { path = "../../crates/calendar" }
 prism-core = { path = "../../crates/core" }
+prism-feed = { path = "../../crates/feed" }
 prism-secrets = { path = "../../crates/secrets" }
 # Only to 127.0.0.1, so neither needs TLS. The versions are the engine's.
 rust_decimal = "1"
@@ -30,4 +33,5 @@ tokio-tungstenite = "0.29"
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
 gpui-kit = { version = "1", features = ["decimal", "test-support"] }
+rust_decimal_macros = "1"
 tempfile = "3"

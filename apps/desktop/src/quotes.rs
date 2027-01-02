@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use gpui_kit::{App, AppContext as _, Context, Entity, Global};
+use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global};
 use prism_core::{InstrumentKey, Tick};
 use rust_decimal::{Decimal, RoundingStrategy};
 
@@ -14,6 +14,12 @@ pub struct Quotes {
     last: HashMap<InstrumentKey, Tick>,
     refused: Refused,
 }
+
+/// Each tick, in order. Who only watches `Quotes` sees the last of several
+/// that came together.
+pub struct Ticked(pub Tick);
+
+impl EventEmitter<Ticked> for Quotes {}
 
 struct TheQuotes(Entity<Quotes>);
 
@@ -39,7 +45,8 @@ impl Quotes {
     }
 
     pub fn set(&mut self, tick: Tick, cx: &mut Context<Self>) {
-        self.last.insert(tick.instrument.clone(), tick);
+        self.last.insert(tick.instrument.clone(), tick.clone());
+        cx.emit(Ticked(tick));
         cx.notify();
     }
 

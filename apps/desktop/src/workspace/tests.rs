@@ -19,6 +19,7 @@ use crate::layout::WindowState;
 use crate::link::{self, Answered, Ask, Command, Reply, Report, Status, Wanted};
 use crate::state::{BrokerRow, EngineState, Session};
 
+mod chart;
 mod kill_switch;
 mod prices;
 mod start;
