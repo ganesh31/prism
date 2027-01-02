@@ -8,6 +8,7 @@ use prism_core::InstrumentKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::charts::Sync;
 use crate::kind::WidgetKind;
 
 /// Raise it when an older app could no longer read the file.
@@ -83,9 +84,8 @@ pub struct Layout {
     /// The main window's place.
     #[serde(default)]
     pub window: Option<Frame>,
-    /// Every chart shows the same symbol.
-    #[serde(default)]
-    pub sync_symbol: bool,
+    #[serde(flatten)]
+    pub sync: Sync,
     pub dock: DockAreaState,
 }
 
@@ -167,7 +167,10 @@ mod tests {
         Layout {
             version: VERSION,
             window: Some(FRAME),
-            sync_symbol: true,
+            sync: Sync {
+                symbol: true,
+                ..Sync::default()
+            },
             dock: DockAreaState {
                 center: PanelState::new("chart"),
                 ..Default::default()

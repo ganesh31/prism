@@ -24,6 +24,7 @@ use gpui_kit::{
     Subscription, WeakEntity, Window, div, px,
 };
 
+use crate::charts::Sync;
 use crate::engine::{self, Engine, EngineEvent};
 use crate::kind::WidgetKind;
 use crate::link::Status;
@@ -142,11 +143,26 @@ impl Bar {
 
     /// What the charts have in common, as in OpenAlgo.
     fn sync(&self, cx: &App) -> impl IntoElement + use<> {
-        let (on, several) = (charts::sync_symbol(cx), charts::several(cx));
-        let tip = match (several, on) {
-            (false, _) => "Chart sync needs more than one chart",
-            (true, true) => "Chart sync is on",
-            (true, false) => "Chart sync is off",
+        let (now, several) = (charts::sync(cx), charts::several(cx));
+        type Of = fn(&mut Sync) -> &mut bool;
+        let kinds: [(&str, Of); 4] = [
+            ("Symbol", |sync| &mut sync.symbol),
+            ("Interval", |sync| &mut sync.interval),
+            ("Crosshair", |sync| &mut sync.crosshair),
+            ("Time range", |sync| &mut sync.time),
+        ];
+        let kinds = kinds.map(|(title, of)| {
+            let (mut is, mut turned) = (now, now);
+            let on = *of(&mut is);
+            *of(&mut turned) = !on;
+            (title, on, turned)
+        });
+        let on = kinds.iter().filter(|(_, on, _)| *on);
+        let on: Vec<_> = on.map(|(title, ..)| *title).collect();
+        let tip = match (several, on.is_empty()) {
+            (false, _) => "Chart sync needs more than one chart".into(),
+            (true, true) => "Chart sync is off".into(),
+            (true, false) => format!("Same in every chart: {}", on.join(", ")),
         };
         let workspace = self.workspace.clone();
         Button::new("chart-sync")
@@ -155,17 +171,19 @@ impl Bar {
             .tooltip(tip)
             .small()
             .flex_none()
-            .selected(on && several)
+            .selected(!on.is_empty() && several)
             .disabled(!several)
             .dropdown_menu(move |menu, _, _| {
-                let workspace = workspace.clone();
-                let symbol = PopupMenuItem::new("Symbol").checked(on);
-                menu.label("Same in every chart")
-                    .item(symbol.on_click(move |_, _, cx| {
+                let menu = menu.label("Same in every chart");
+                kinds.into_iter().fold(menu, |menu, (title, on, turned)| {
+                    let workspace = workspace.clone();
+                    let item = PopupMenuItem::new(title).checked(on);
+                    menu.item(item.on_click(move |_, _, cx| {
                         workspace
-                            .update(cx, |this, cx| this.set_sync_symbol(!on, cx))
+                            .update(cx, |this, cx| this.set_sync(turned, cx))
                             .ok();
                     }))
+                })
             })
     }
 

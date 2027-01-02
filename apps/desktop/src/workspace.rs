@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 
 use crate::bar::Bar;
+use crate::charts::Sync;
 use crate::kind::WidgetKind;
 use crate::layout::{self, Frame, Layout, WindowState};
 use crate::prices::Prices;
@@ -145,7 +146,7 @@ impl Workspace {
             dock.set_center_emptiable(true, window, cx);
         });
         let loaded = saved.is_some_and(|layout| {
-            charts::set_sync_symbol(layout.sync_symbol, cx);
+            charts::set_sync(layout.sync, cx);
             this.dock
                 .update(cx, |dock, cx| dock.load(layout.dock, window, cx))
                 .is_ok()
@@ -235,9 +236,9 @@ impl Workspace {
         added.update(cx, |widget, cx| widget.activate(cx));
     }
 
-    /// Shows one symbol in every chart, or lets each have its own.
-    pub fn set_sync_symbol(&mut self, on: bool, cx: &mut Context<Self>) {
-        charts::set_sync_symbol(on, cx);
+    /// Changes what is the same in every chart.
+    pub fn set_sync(&mut self, sync: Sync, cx: &mut Context<Self>) {
+        charts::set_sync(sync, cx);
         self.save_soon(cx);
         self.bar.update(cx, |_, cx| cx.notify());
     }
@@ -375,7 +376,7 @@ impl Workspace {
         Layout {
             version: layout::VERSION,
             window: Some(self.frame.clone()),
-            sync_symbol: charts::sync_symbol(cx),
+            sync: charts::sync(cx),
             dock: self.dock.read(cx).dump(cx),
         }
     }

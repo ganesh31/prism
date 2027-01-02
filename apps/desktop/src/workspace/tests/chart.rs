@@ -5,6 +5,8 @@ use std::rc::Rc;
 
 use super::*;
 use crate::chart::clock::TestClock;
+use crate::chart::view::{End, Stretch};
+use crate::charts::Sync;
 use crate::quotes::{self, Ticked};
 
 const INFY: &str = "/api/v1/history?symbol=INFY&exchange=NSE&interval=5m";
@@ -554,4 +556,230 @@ async fn another_symbol_drops_an_older_page(cx: &mut TestAppContext) {
     app.charts_ask_nothing(cx);
     let first = app.candle(1, cx);
     assert_eq!(app.open_at(first, cx), "7.00", "there is one candle");
+}
+
+impl TestApp {
+    fn readouts(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, _| {
+            let all = window.find_all("readout");
+            all.iter().map(|one| one.label().unwrap().into()).collect()
+        })
+        .unwrap()
+    }
+
+    fn plots(&self, cx: &mut TestAppContext) -> Vec<gpui_kit::Bounds<gpui_kit::Pixels>> {
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, _| {
+            window.find_all("plot").iter().map(|p| p.bounds()).collect()
+        })
+        .unwrap()
+    }
+
+    fn drags_chart(&self, at: usize, by: f32, cx: &mut TestAppContext) {
+        let from = self.plots(cx)[at].center();
+        cx.update_window(self.window, |_, window, cx| {
+            window.drag(from, gpui_kit::point(from.x + px(by), from.y), cx);
+        })
+        .unwrap();
+        self.draw(cx);
+    }
+
+    /// The time in view of each chart.
+    fn stretches(&self, cx: &TestAppContext) -> Vec<Option<Stretch>> {
+        let charts = self.charts(cx);
+        let chart = |w: &Entity<Widget>| w.read_with(cx, |w, _| w.chart().unwrap());
+        let charts = charts.iter().map(chart);
+        charts
+            .map(|c| c.read_with(cx, |c, _| c.stretch()))
+            .collect()
+    }
+
+    /// Clicks an interval in one chart.
+    fn clicks_interval(&self, at: usize, title: &str, cx: &mut TestAppContext) {
+        self.draw(cx);
+        cx.update_window(self.window, |_, window, cx| {
+            let button = window.find_all_by_label(title)[at].bounds();
+            click(window, button.center(), cx);
+        })
+        .unwrap();
+        self.draw(cx);
+    }
+}
+
+/// Two charts with INFY's daily candles, the second one active.
+async fn with_two(dir: &Path, older: Option<&str>, cx: &mut TestAppContext) -> TestApp {
+    let mut app = with_days(dir, None, cx).await;
+    app.add(Chart, cx);
+    app.chart_asks(INFY, cx);
+    app.clicks_interval(1, "1D", cx);
+    app.chart_gets(DAY, days(900, "2026-12-28", older), cx);
+    app
+}
+
+#[gpui_kit::test]
+async fn the_others_show_the_same_time(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = with_two(dir.path(), None, cx).await;
+    let before = app.stretches(cx);
+    app.drags_chart(1, 160., cx);
+    let after = app.stretches(cx);
+    assert_ne!(after[1], before[1]);
+    let End::At(end) = after[1].unwrap().end else {
+        panic!("panned back")
+    };
+    let Some(Stretch {
+        end: End::At(other),
+        ..
+    }) = after[0]
+    else {
+        panic!("it went along")
+    };
+    assert!((end - other).num_minutes().abs() < 5);
+
+    app.toggles("Time range", cx);
+    app.drags_chart(0, 160., cx);
+    assert_eq!(app.stretches(cx)[1], after[1]);
+    assert_ne!(app.stretches(cx)[0], after[0]);
+}
+
+#[gpui_kit::test]
+async fn a_chart_behind_the_others_loads_what_they_show(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_two(dir.path(), None, cx).await;
+    // The first chart has less than the second one shows soon.
+    app.clicks_interval(0, "1h", cx);
+    let hour = INFY.replace("5m", "1h");
+    let few = [("2026-12-25", 1), ("2026-12-28", 2)];
+    app.chart_gets(&hour, page(&few, Some("2026-12-24")), cx);
+    let older = format!("{hour}&end_date=2026-12-24");
+    app.chart_gets(&older, days(600, "2026-12-24", Some("2025-05-03")), cx);
+    app.charts_ask_nothing(cx);
+    app.drags_chart(1, 790., cx);
+    for _ in 0..7 {
+        app.drags_chart(1, 790., cx);
+    }
+    let older = format!("{hour}&end_date=2025-05-03");
+    app.chart_gets(&older, days(600, "2025-05-03", None), cx);
+    let [Some(first), Some(second)] = app.stretches(cx)[..] else {
+        panic!("two charts")
+    };
+    let (End::At(first), End::At(second)) = (first.end, second.end) else {
+        panic!("both are panned back")
+    };
+    assert!((first - second).num_days().abs() <= 1, "{first} {second}");
+}
+
+#[gpui_kit::test]
+async fn the_crosshair_is_in_every_chart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = with_two(dir.path(), None, cx).await;
+    let latest = app.readouts(cx);
+    let plot = app.plots(cx)[1];
+    let axis = px(crate::chart::draw::PRICE_AXIS);
+    let right = plot.origin.x + plot.size.width - axis;
+    let tenth = gpui_kit::point(right - px(14.5 * 8.), plot.center().y);
+    app.points_at(tenth, cx);
+    let both = app.readouts(cx);
+    assert!(both[1].starts_with("O 990.00"));
+    assert_eq!(both[0], both[1]);
+    let crosses = |cx: &TestAppContext| {
+        let charts = app.charts(cx);
+        let cross = |w: &Entity<Widget>| {
+            let chart = w.read_with(cx, |w, _| w.chart().unwrap());
+            chart.read_with(cx, |c, _| c.cross())
+        };
+        charts.iter().map(cross).collect::<Vec<_>>()
+    };
+    assert_eq!(crosses(cx)[0].price, crosses(cx)[1].price);
+    app.points_at(gpui_kit::point(px(1.), px(1.)), cx);
+    assert_eq!(app.readouts(cx), latest);
+
+    app.points_at(tenth, cx);
+    app.toggles("Crosshair", cx);
+    app.points_at(tenth, cx);
+    assert_eq!(app.readouts(cx)[0], latest[0]);
+}
+
+#[gpui_kit::test]
+async fn a_price_is_marked_only_for_the_same_symbol(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_two(dir.path(), None, cx).await;
+    app.choose("TCS", cx);
+    let tcs = DAY.replace("INFY", "TCS");
+    app.chart_gets(&tcs, days(900, "2026-12-28", None), cx);
+    let at = app.plots(cx)[1].center();
+    app.points_at(at, cx);
+    let chart = app.charts(cx)[0].read_with(cx, |w, _| w.chart().unwrap());
+    let cross = chart.read_with(cx, |c, _| c.cross());
+    assert!(cross.candle.is_some());
+    assert_eq!(cross.price, None);
+}
+
+#[gpui_kit::test]
+async fn interval_sync_gives_every_chart_one_interval(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = with_infy(dir.path(), cx).await;
+    app.add(Chart, cx);
+    for _ in 0..2 {
+        app.chart_asks(INFY, cx);
+    }
+    app.clicks_interval(1, "1h", cx);
+    let hour = INFY.replace("5m", "1h");
+    app.chart_asks(&hour, cx);
+    app.charts_ask_nothing(cx);
+    // Turned on, the active one's goes to the other.
+    app.toggles("Interval", cx);
+    app.chart_asks(&hour, cx);
+    app.charts_ask_nothing(cx);
+    app.clicks_interval(0, "1D", cx);
+    for _ in 0..2 {
+        app.chart_asks(DAY, cx);
+    }
+    app.toggles("Interval", cx);
+    app.clicks_interval(0, "1m", cx);
+    app.chart_asks(&INFY.replace("5m", "1m"), cx);
+    app.charts_ask_nothing(cx);
+}
+
+#[gpui_kit::test]
+async fn chart_sync_comes_back_after_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_app(dir.path(), cx).await;
+    let first = Sync {
+        symbol: false,
+        interval: false,
+        crosshair: true,
+        time: true,
+    };
+    assert_eq!(cx.update(|cx| charts::sync(cx)), first);
+    app.add(Chart, cx);
+    app.toggles("Interval", cx);
+    app.toggles("Crosshair", cx);
+    app.quit(cx);
+
+    let app = open_app(dir.path(), cx).await;
+    let now = Sync {
+        interval: true,
+        crosshair: false,
+        ..first
+    };
+    assert_eq!(cx.update(|cx| charts::sync(cx)), now);
+    app.quit(cx);
+
+    // Saved before there was more than symbol sync.
+    let path = dir.path().join("layout.json");
+    let saved = std::fs::read(&path).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    for name in ["sync_interval", "sync_crosshair", "sync_time"] {
+        saved.as_object_mut().unwrap().remove(name).unwrap();
+    }
+    saved["sync_symbol"] = true.into();
+    std::fs::write(&path, saved.to_string()).unwrap();
+    open_app(dir.path(), cx).await;
+    let old = Sync {
+        symbol: true,
+        ..first
+    };
+    assert_eq!(cx.update(|cx| charts::sync(cx)), old);
 }

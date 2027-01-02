@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, NaiveDate, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _};
 use gpui_kit::{
@@ -17,13 +17,14 @@ use prism_calendar::Calendar;
 use prism_core::{Candle, InstrumentKey};
 use prism_feed::MarketHours;
 use reqwest::Method;
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use crate::bar::said_plain;
-use crate::engine;
 use crate::link::{Answered, AskError};
 use crate::quotes::{self, Ticked};
 use crate::state::{self, Session};
+use crate::{charts, engine};
 
 pub mod clock;
 pub mod draw;
@@ -32,7 +33,7 @@ pub mod view;
 
 use draw::{Cross, picture};
 use series::{Interval, Joined, Series};
-use view::{Scale, View};
+use view::{Scale, Stretch, View, same_time};
 
 const WAIT: Duration = Duration::from_secs(10);
 /// How long after its end a candle is asked for.
@@ -62,10 +63,21 @@ pub struct Chart {
     _heard: [Subscription; 2],
 }
 
+/// A candle and a price under the pointer, for the other charts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pointed {
+    symbol: InstrumentKey,
+    interval: Interval,
+    time: DateTime<Utc>,
+    price: Option<Decimal>,
+}
+
 /// Where the pointer is.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Pointer {
     Away,
+    /// On another chart.
+    Elsewhere(Pointed),
     Over(Point<Pixels>),
     /// The button was pressed on the chart and is still down.
     Drags(Point<Pixels>),
@@ -78,6 +90,8 @@ struct Shown {
     series: Series,
     newest: Newest,
     older: Older,
+    /// What another chart shows, while this one may still miss candles for it.
+    follows: Option<Stretch>,
 }
 
 /// How the newest page stands. What comes next is in the task of each.
@@ -217,6 +231,16 @@ impl Chart {
         }
     }
 
+    pub fn interval(&self) -> Interval {
+        self.interval
+    }
+
+    /// An interval was clicked in this chart.
+    fn choose_interval(&mut self, interval: Interval, cx: &mut Context<Self>) {
+        self.set_interval(interval, cx);
+        charts::interval_chosen(&cx.entity(), interval, cx);
+    }
+
     pub fn set_interval(&mut self, interval: Interval, cx: &mut Context<Self>) {
         if self.interval != interval {
             self.interval = interval;
@@ -239,6 +263,7 @@ impl Chart {
             series,
             newest: Newest::Offline,
             older: Older::Unknown,
+            follows: None,
         });
         self.view.ahead = View::default().ahead;
         if self.connection.is_some() {
@@ -300,14 +325,20 @@ impl Chart {
             if joined == Joined::Restarted {
                 self.view.ahead = View::default().ahead;
             }
+            shown.newest = Newest::Here { end: None };
             match &shown.older {
-                _ if joined == Joined::Restarted => shown.older = Older::after(page.older),
-                Older::Unknown => shown.older = Older::after(page.older),
+                _ if joined == Joined::Restarted => {
+                    shown.older = Older::after(page.older);
+                    shown.follows = None;
+                }
+                Older::Unknown => {
+                    shown.older = Older::after(page.older);
+                    self.catch_up();
+                }
                 // The engine answers again.
                 Older::Failed { until, .. } => shown.older = Older::More(*until),
                 _ => {}
             }
-            shown.newest = Newest::Here { end: None };
             self.wait_for_end(cx);
             return self.fill(cx);
         }
@@ -398,6 +429,7 @@ impl Chart {
         if let Some(page) = Page::read(answered) {
             shown.series.older(page.candles);
             shown.older = Older::after(page.older.filter(|day| *day < until));
+            self.catch_up();
             return self.fill(cx);
         }
         let wait = next_wait(waited);
@@ -432,14 +464,64 @@ impl Chart {
         self.fill(cx);
     }
 
-    /// Changes what is in view.
+    /// You change what is in view.
     fn look_at(&mut self, change: impl FnOnce(&mut View, f32, usize), cx: &mut Context<Self>) {
         let (width, count) = (self.size().0, self.count());
         if width > 0. {
             change(&mut self.view, width, count);
+            if let Some(shown) = &mut self.shown {
+                shown.follows = None;
+            }
+            self.fill(cx);
+            cx.notify();
+            if let Some(stretch) = self.stretch() {
+                charts::moved(&cx.entity(), stretch, cx);
+            }
+            self.tell_pointer(cx);
+        }
+    }
+
+    /// Shows the stretch of time that another chart does.
+    pub fn follow(&mut self, stretch: Stretch, cx: &mut Context<Self>) {
+        if let Some(shown) = &mut self.shown {
+            shown.follows = Some(stretch);
+            self.catch_up();
             self.fill(cx);
             cx.notify();
         }
+    }
+
+    /// Goes where the other chart is, as far as there are candles.
+    fn catch_up(&mut self) {
+        let width = self.size().0;
+        if let Some(shown) = &self.shown
+            && let Some(stretch) = &shown.follows
+            && width > 0.
+        {
+            let bars = shown.series.bars();
+            self.view.follow(stretch, width, bars, self.interval);
+        }
+    }
+
+    /// Marks what another chart has under the pointer.
+    pub fn point(&mut self, at: Option<Pointed>, cx: &mut Context<Self>) {
+        self.pointer = at.map_or(Pointer::Away, Pointer::Elsewhere);
+        cx.notify();
+    }
+
+    /// Lets the other charts mark what is under the pointer here.
+    fn tell_pointer(&self, cx: &mut Context<Self>) {
+        let cross = self.cross();
+        let bar = |i: usize| self.shown.as_ref()?.series.bars().get(i);
+        let at = cross.candle.and_then(|i| {
+            Some(Pointed {
+                symbol: self.shown.as_ref()?.symbol.clone(),
+                interval: self.interval,
+                time: bar(i)?.time,
+                price: cross.price,
+            })
+        });
+        charts::pointed(&cx.entity(), at, cx);
     }
 
     fn pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -452,6 +534,7 @@ impl Chart {
 
     fn released(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.pointer = Pointer::Over(at);
+        self.tell_pointer(cx);
         cx.notify();
     }
 
@@ -466,15 +549,17 @@ impl Chart {
             }
             _ if over => {
                 self.pointer = Pointer::Over(at);
+                self.tell_pointer(cx);
                 cx.notify();
             }
-            Pointer::Away => {}
-            _ => self.left(cx),
+            Pointer::Away | Pointer::Elsewhere(_) => {}
+            Pointer::Over(_) | Pointer::Drags(_) => self.left(cx),
         }
     }
 
     fn left(&mut self, cx: &mut Context<Self>) {
         self.pointer = Pointer::Away;
+        charts::pointed(&cx.entity(), None, cx);
         cx.notify();
     }
 
@@ -495,16 +580,32 @@ impl Chart {
         self.look_at(zoom, cx);
     }
 
+    /// The time in view.
+    pub fn stretch(&self) -> Option<Stretch> {
+        let bars = self.shown.as_ref()?.series.bars();
+        self.view.stretch(self.size().0, bars, self.interval)
+    }
+
     /// What the pointer is on.
-    fn cross(&self) -> Cross {
-        let (Pointer::Over(at) | Pointer::Drags(at)) = self.pointer else {
-            return Cross::default();
-        };
-        let plot = draw::plot(self.place);
-        let Some(shown) = self.shown.as_ref().filter(|_| plot.contains(&at)) else {
+    pub fn cross(&self) -> Cross {
+        let Some(shown) = &self.shown else {
             return Cross::default();
         };
         let bars = shown.series.bars();
+        let at = match &self.pointer {
+            Pointer::Away => return Cross::default(),
+            Pointer::Elsewhere(at) => {
+                return Cross {
+                    candle: same_time(bars, self.interval, (at.time, at.interval)),
+                    price: at.price.filter(|_| at.symbol == shown.symbol),
+                };
+            }
+            Pointer::Over(at) | Pointer::Drags(at) => *at,
+        };
+        let plot = draw::plot(self.place);
+        if !plot.contains(&at) {
+            return Cross::default();
+        }
         let (width, height) = self.size();
         let (x, y) = (at.x - plot.origin.x, at.y - plot.origin.y);
         let scale = Scale::fit(&bars[self.view.visible(width, bars.len())]);
@@ -593,7 +694,7 @@ impl Chart {
                 .xsmall()
                 .flex_none()
                 .selected(interval == self.interval)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_interval(interval, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_interval(interval, cx)))
         };
         let bars = shown.map_or(&[][..], |shown| shown.series.bars());
         let pointed = self.cross().candle.and_then(|i| bars.get(i));

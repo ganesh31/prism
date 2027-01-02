@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use prism_core::{Candle, ist};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive as _, ToPrimitive as _};
@@ -228,6 +228,98 @@ fn periods(time: DateTime<Utc>) -> [u32; 8] {
     ]
 }
 
+/// A stretch of time that one chart shows, for the others to show too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stretch {
+    pub start: DateTime<Utc>,
+    pub end: End,
+    /// Of the chart it is from.
+    pub interval: Interval,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum End {
+    At(DateTime<Utc>),
+    /// The latest candle and this much room after it, in candles.
+    Latest(f64),
+}
+
+/// How long a candle is. A day's holds its whole session.
+fn length(interval: Interval) -> Duration {
+    Duration::minutes(match interval {
+        Interval::Minutes(n) => n.into(),
+        Interval::Day => 24 * 60,
+    })
+}
+
+/// The time at a place, counted in candles; `None` without any.
+fn time_at(place: f64, bars: &[Candle], interval: Interval) -> Option<DateTime<Utc>> {
+    let i = (place.max(0.) as usize).min(bars.len().checked_sub(1)?);
+    let into = (place - i as f64).clamp(0., 1.) * length(interval).num_milliseconds() as f64;
+    Some(bars[i].time + Duration::milliseconds(into as i64))
+}
+
+/// The place of a time, counted in candles. One between two candles is where
+/// they meet.
+fn place_at(time: DateTime<Utc>, bars: &[Candle], interval: Interval) -> f64 {
+    let begun = bars.partition_point(|bar| bar.time <= time);
+    let Some(last) = begun.checked_sub(1) else {
+        return 0.;
+    };
+    let into = (time - bars[last].time).num_milliseconds() as f64;
+    last as f64 + (into / length(interval).num_milliseconds() as f64).min(1.)
+}
+
+impl View {
+    /// The time in view; `None` without candles.
+    pub fn stretch(&self, width: f32, bars: &[Candle], interval: Interval) -> Option<Stretch> {
+        let at = |x| time_at(self.place(x, width, bars.len()), bars, interval);
+        Some(Stretch {
+            start: at(0.)?,
+            end: match self.follows() {
+                true => End::Latest(self.ahead),
+                false => End::At(at(width)?),
+            },
+            interval,
+        })
+    }
+
+    /// Shows another chart's stretch of time, as near as this one can. What is
+    /// before the first candle is left out.
+    pub fn follow(&mut self, stretch: &Stretch, width: f32, bars: &[Candle], interval: Interval) {
+        let count = bars.len();
+        let mut start = place_at(stretch.start, bars, interval);
+        let mut end = match stretch.end {
+            End::Latest(room) => count as f64 + room,
+            End::At(time) => place_at(time, bars, interval),
+        };
+        // A part of a longer candle shows all of it.
+        if length(interval) > length(stretch.interval) {
+            (start, end) = (start.floor(), end.ceil());
+        }
+        // There may be no candles for it here, or not yet.
+        if end - start >= 1. {
+            return self.show(start..end, width, count);
+        }
+        self.ahead = end - count as f64;
+        self.stop(width, count);
+    }
+}
+
+/// The candle that another chart's candle of this time is part of, or else
+/// the first one that is part of it.
+pub fn same_time(
+    bars: &[Candle],
+    interval: Interval,
+    (time, of): (DateTime<Utc>, Interval),
+) -> Option<usize> {
+    let next = bars.partition_point(|bar| bar.time <= time);
+    let around = next.checked_sub(1);
+    let around = around.filter(|i| time < bars[*i].time + length(interval));
+    let within = || bars.get(next).filter(|bar| bar.time < time + length(of));
+    around.or_else(|| within().map(|_| next))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +518,115 @@ mod tests {
         assert!(labels.contains(&(11, "Dec".into())), "{labels:?}");
         assert!(labels.contains(&(73, "Feb".into())), "{labels:?}");
         assert!(time_labels(&[], 0..0, Interval::Day, |_| 0.).is_empty());
+    }
+
+    const ONE: Interval = Interval::Minutes(1);
+    const FIVE: Interval = Interval::Minutes(5);
+
+    /// Candles of both sessions on 28 and 29 December 2026.
+    fn sessions(interval: Interval) -> Vec<Candle> {
+        let day = |day: &str| {
+            let open: DateTime<Utc> = format!("2026-12-{day}T09:15:00+05:30").parse().unwrap();
+            let times: Vec<_> = match interval {
+                Interval::Day => vec![format!("2026-12-{day}T00:00:00Z").parse().unwrap()],
+                Interval::Minutes(n) => (0..375 / i64::from(n))
+                    .map(|i| open + chrono::Duration::minutes(i * i64::from(n)))
+                    .collect(),
+            };
+            times.into_iter().map(|time| Candle {
+                time,
+                open: dec!(1),
+                high: dec!(1),
+                low: dec!(1),
+                close: dec!(1),
+                volume: 1,
+            })
+        };
+        ["28", "29"].into_iter().flat_map(day).collect()
+    }
+
+    fn view(bar: f32, ahead: f64) -> View {
+        View { bar, ahead }
+    }
+
+    #[test]
+    fn another_chart_shows_the_same_time() {
+        // 29 Dec 09:15 to 10:15, and an hour before it on the 28th.
+        let five = sessions(FIVE);
+        let shown = view(20., 12. - 75.).stretch(480., &five, FIVE).unwrap();
+        // As it is, in a chart like it.
+        let mut same = View::default();
+        same.follow(&shown, 480., &five, FIVE);
+        assert_eq!(same, view(20., 12. - 75.));
+        // Half as wide, each candle is too.
+        same.follow(&shown, 240., &five, FIVE);
+        assert_eq!(same, view(10., 12. - 75.));
+        // Five times the candles, each a fifth.
+        let one = sessions(ONE);
+        let mut finer = View::default();
+        finer.follow(&shown, 480., &one, ONE);
+        assert_eq!(finer, view(4., 60. - 375.));
+    }
+
+    #[test]
+    fn a_coarse_chart_shows_whole_candles_up_to_its_zoom_limit() {
+        let one = sessions(ONE);
+        // 11:00 to 12:00 on the 28th.
+        let shown = view(8., 165. - 750.).stretch(480., &one, ONE).unwrap();
+        let mut daily = View::default();
+        daily.follow(&shown, 480., &sessions(Interval::Day), Interval::Day);
+        assert_eq!(daily.bar, WIDEST);
+        // Both are kept in view; the 28th is the last whole one otherwise.
+        assert_eq!(daily.visible(480., 2), 0..2);
+    }
+
+    #[test]
+    fn a_chart_at_the_latest_candle_takes_the_others_along() {
+        let five = sessions(FIVE);
+        let shown = view(8., 4.).stretch(480., &five, FIVE).unwrap();
+        assert_eq!(shown.end, End::Latest(4.));
+        let mut daily = view(8., -1.);
+        daily.follow(&shown, 480., &sessions(Interval::Day), Interval::Day);
+        assert!(daily.follows());
+        assert_eq!(daily.ahead, 4.);
+    }
+
+    #[test]
+    fn a_time_without_candles_changes_no_zoom() {
+        let early = Stretch {
+            start: "2026-01-01T04:00:00Z".parse().unwrap(),
+            end: End::At("2026-01-02T04:00:00Z".parse().unwrap()),
+            interval: FIVE,
+        };
+        let five = sessions(FIVE);
+        let mut shown = view(8., 4.);
+        shown.follow(&early, 480., &five, FIVE);
+        assert_eq!(shown.bar, 8.);
+        assert_eq!(shown.visible(480., five.len()), 0..LEFT_IN_VIEW);
+        assert!(shown.wants_older(480., five.len()));
+        assert_eq!(shown.stretch(480., &[], FIVE), None);
+        shown.follow(&early, 480., &[], FIVE);
+        assert!(shown.ahead.is_finite());
+    }
+
+    #[test]
+    fn the_same_time_is_found_in_any_interval() {
+        let (one, five) = (sessions(ONE), sessions(FIVE));
+        let day = sessions(Interval::Day);
+        let at = |bars: &[Candle], i: usize| bars[i].time;
+        assert_eq!(same_time(&five, FIVE, (at(&one, 7), ONE)), Some(1));
+        assert_eq!(same_time(&one, ONE, (at(&five, 1), FIVE)), Some(5));
+        assert_eq!(
+            same_time(&day, Interval::Day, (at(&one, 380), ONE)),
+            Some(1)
+        );
+        let second = (at(&day, 1), Interval::Day);
+        assert_eq!(same_time(&one, ONE, second), Some(375));
+        // After the last candle, or in a gap, there is none.
+        let late = at(&one, 749) + chrono::Duration::minutes(1);
+        assert_eq!(same_time(&one, ONE, (late, ONE)), None);
+        let night = at(&one, 374) + chrono::Duration::minutes(9);
+        assert_eq!(same_time(&one, ONE, (night, ONE)), None);
+        assert_eq!(same_time(&[], ONE, (night, ONE)), None);
     }
 }
